@@ -1,0 +1,56 @@
+# session: start3.sh
+# env: ZOHARA_LOCK=sh /tmp/wmtest/autolock.sh
+# The lock screen: nothing else is seen or reachable; it holds when the lock program dies.
+go = lambda n: sh(ENV + f" LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so setsid python3 -u locker.py {n} > {n}.log 2>&1 < /dev/null &")
+alive = lambda: sh('timeout 5 systemctl is-active zt').strip() == 'active'
+all_pink = lambda n: all(pixel(n, x, y) == 'D02090' for x, y in ((5, 5), (392, 400), (1275, 795), (640, 100)))
+all_black = lambda n: all(pixel(n, x, y) == '000000' for x, y in ((5, 5), (392, 400), (200, 200), (1000, 600)))
+sh('rm -rf ~/Pictures/Screenshots /tmp/wmtest/ran; mkdir -p ~/.config/zohara; printf "[programs]\\nterminal = \\"echo ran >> /tmp/wmtest/ran\\"\\n" > ~/.config/zohara/compositor.toml'); nap(2.5)
+try:
+    click(392, 220); typ('a'); check("before the lock typing reaches the window", last('two', 'text').endswith('a'), last('two', 'text'))
+    go('first'); nap(5); shot('140-locked')
+    check("the screen shows only the lock", all_pink('140-locked'), [pixel('140-locked', *p) for p in ((5, 5), (392, 400), (1275, 795))])
+    check("the lock program is told it is locked", last('first', 'lock locked') != '', log('first'))
+    typ('xyz'); check("typing goes to the lock", last('first', 'text').endswith('xyz') and last('two', 'text').endswith('a'), (last('first', 'text'), last('two', 'text')))
+    for combo in (('meta_l', 'q'), ('alt', 'f4'), ('alt', 'tab'), ('meta_l', 'ret'), ('meta_l', 'm'), ('print',), ('ctrl', 'alt', 'backspace')):
+        key(*combo)
+    nap(1)
+    check("shortcuts do nothing while locked", alive() and last('two', 'closed') == '' and sh('cat /tmp/wmtest/ran 2>/dev/null') == '' and sh('ls ~/Pictures/Screenshots 2>/dev/null') == '', (alive(), log('two')[-3:]))
+    click(651, 115); finger('tap 651 115'); drag(392, 115, 700, 400); shot('141-clicks')
+    check("clicks, touches and drags reach nothing behind", all_pink('141-clicks') and last('two', 'closed') == '', log('two')[-3:])
+    sh(ENV + " setsid python3 -u win.py FIVE > five.log 2>&1 < /dev/null &"); sh(ENV + " LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so setsid python3 -u bar.py launcher > launcher.log 2>&1 < /dev/null &"); nap(5); shot('142-new')
+    click(640, 400); typ('q'); check("new windows and launchers stay behind the lock", all_pink('142-new') and last('five', 'text') == '' and last('launcher', 'text') == '', (log('five')[-2:], log('launcher')))
+    check("and typing still goes to the lock", 'q' in last('first', 'text'), last('first', 'text'))
+    sh("pkill -f 'bar.py launcher'")
+    go('second'); nap(4); check("a second lock program is refused", last('second', 'lock failed') != '' or last('second', 'refused') != '', log('second'))
+    typ('r'); check("the first keeps the lock", 'r' in last('first', 'text'), last('first', 'text'))
+    sh('sudo chvt 1'); nap(2); sh('sudo chvt 3'); nap(2); vm.move(700, 500); nap(1.5); shot('143-vt'); check("still locked after switching consoles", all_pink('143-vt'), pixel('143-vt', 392, 400))
+    sh('touch /tmp/wmtest/no-auto')  # the revived lock program is held back for a moment
+    sh("pkill -9 -f 'locker.py first'"); nap(2); shot('144-dead')
+    check("when the lock program dies the screen stays locked and black", all_black('144-dead'), [pixel('144-dead', *p) for p in ((5, 5), (392, 400))])
+    typ('s'); key('alt', 'tab'); click(392, 220); typ('t')
+    check("and nothing behind gets input", last('two', 'text').endswith('a') and last('five', 'text') == '' and alive(), (last('two', 'text'), last('five', 'text')))
+    go('third'); nap(4); shot('145-third')
+    check("another program cannot take over a dead lock", all_black('145-third') and last('third', 'lock locked') == '', log('third'))
+    sh('rm /tmp/wmtest/no-auto'); sh("pkill -f 'sleep 61'"); nap(8); shot('145-auto')
+    check("the compositor starts the lock program again and it takes over", all_pink('145-auto') and last('auto', 'lock locked') != '', (log('auto'), pixel('145-auto', 392, 400)))
+    typ('open'); key('ret'); nap(2); shot('146-open')
+    check("and can unlock", last('auto', 'lock unlocking') != '' and not all_pink('146-open') and pixel('146-open', 392, 400) != '000000', (log('auto')[-3:], pixel('146-open', 392, 400)))
+    typ('b'); check("the keyboard is back with a window", last('five', 'text').endswith('b') or last('two', 'text').endswith('b'), (last('two', 'text'), last('five', 'text')))
+    # a finger held down while the screen locks
+    sh(ENV + " setsid python3 -u touches.py > touches.log 2>&1 < /dev/null &"); nap(4)
+    tlog = lambda: sh('cat /tmp/wmtest/touches.log').split('\n')
+    finger('hold 300 300'); key('meta_l', 'l'); nap(4); finger('move 320 320', 'move 360 360', 'up'); nap(1)
+    after = tlog()
+    check("a finger held across the lock is taken back, and nothing follows", 'touch cancel' in after and after.index('touch cancel') == len([l for l in after if l]) - 1, after[-8:])
+    typ('open'); key('ret'); nap(2); sh("pkill -f touches.py"); nap(1)
+    # locking while a menu is open and while a window is being dragged
+    sh("pkill -f 'win.py FIVE'"); nap(1.5); click(660, 430); click(158, 115); check("a menu is open", last('two', 'menu visible').endswith('True'), last('two', 'menu visible'))
+    go('fourth'); nap(5); shot('147-menu'); check("locking closes menus", all_pink('147-menu') and last('two', 'menu visible').endswith('False'), last('two', 'menu visible'))
+    typ('open'); key('ret'); nap(2)
+    vm.move(470, 115); nap(0.5); button(True); nap(0.3); vm.move(520, 160); nap(0.5)
+    go('fifth'); nap(5); vm.move(900, 600); nap(0.5); button(False); typ('open'); key('ret'); nap(2); shot('148-drag')
+    vm.move(1100, 700); nap(1); shot('149-after-move'); check("a drag begun before the lock does not carry on", subprocess.run(['magick', 'compare', '-metric', 'AE', '-fuzz', '4%', f'{SHOTS}/148-drag.png', f'{SHOTS}/149-after-move.png', 'null:'], capture_output=True, text=True).stderr.split()[0] and float(subprocess.run(['magick', 'compare', '-metric', 'AE', '-fuzz', '4%', f'{SHOTS}/148-drag.png', f'{SHOTS}/149-after-move.png', 'null:'], capture_output=True, text=True).stderr.split()[0]) < 1500)
+    errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
+finally:
+    sh('rm -f ~/.config/zohara/compositor.toml')

@@ -1,0 +1,3 @@
+#%PAM-1.0
+# Zohara's lock screen checks the password as the system does everywhere (with its limit on wrong tries).
+auth      include   system-auth

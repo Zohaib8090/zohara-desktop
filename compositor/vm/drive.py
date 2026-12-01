@@ -1,0 +1,148 @@
+"""Driving the test VM: sessions, mouse, keyboard, touch, screenshots and the test programs' logs."""
+import contextlib, io, os, re, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+D = os.environ.get('ZVM_DIR', os.path.expanduser('~/zohara-vm/touch-test'))
+os.environ['ZOHARA_VM_DIR'] = D
+sys.path.insert(0, HERE)
+import qmp as vm  # noqa: E402
+
+G = [os.path.join(HERE, 'vm.sh'), 'ssh']
+SHOTS = os.path.join(D, 'wm')
+os.makedirs(SHOTS, exist_ok=True)
+BINARY = os.path.join(HERE, 'out', 'zohara-session')
+results = []
+# the VM has a virtual graphics card that draws with the host's (`ZVM_GL=1 vm.sh start`)
+GPU = bool(os.environ.get('ZVM_GL'))
+# the environment of a program started by a test inside the running session
+ENV = ("cd /tmp/wmtest; export XDG_RUNTIME_DIR=/run/user/1000 GSK_RENDERER=cairo GDK_BACKEND=wayland NO_AT_BRIDGE=1 "
+       "WAYLAND_DISPLAY=$(sudo journalctl _COMM=zohara-session --no-pager | grep -o 'ready on wayland-[0-9]*' | tail -1 "
+       "| grep -o 'wayland-[0-9]*');")
+
+def sh(command, data=None):
+    r = subprocess.run(G + [command], input=data, capture_output=True, timeout=90)
+    return r.stdout.decode(errors='replace')
+
+def nap(t=1.2):
+    time.sleep(t)
+
+def wait_for(what, timeout=30, step=0.5):
+    end = time.time() + timeout
+    while time.time() < end:
+        if what():
+            return True
+        time.sleep(step)
+    return False
+
+def prepare():
+    """Copies the compositor and the test programs into the VM and starts the virtual touchscreen."""
+    sh('cat > /tmp/zohara-session && sudo install -m755 /tmp/zohara-session /usr/local/bin/zohara-session', open(BINARY, 'rb').read())
+    tar = subprocess.run(['tar', '-C', os.path.join(HERE, 'guest'), '-c', '.'], capture_output=True, check=True).stdout
+    sh('rm -rf /tmp/wmtest; mkdir -p /tmp/wmtest && tar -C /tmp/wmtest -x', tar)
+    # the screenshot program of this machine, when it has one, so the VM needs no download
+    if os.path.exists('/usr/bin/grim'):
+        sh('cat > /tmp/grim && sudo install -m755 /tmp/grim /usr/local/bin/grim', open('/usr/bin/grim', 'rb').read())
+    lock = os.path.join(HERE, 'out', 'zohara-lock')
+    if os.path.exists(lock):
+        sh('cat > /tmp/zohara-lock && sudo install -m755 /tmp/zohara-lock /usr/local/bin/zohara-lock', open(lock, 'rb').read())
+    shell = os.path.join(HERE, 'out', 'zohara-shell')
+    if os.path.exists(shell):
+        sh('cat > /tmp/wmtest/zohara-shell && chmod 755 /tmp/wmtest/zohara-shell', open(shell, 'rb').read())
+    runner = os.path.join(HERE, 'out', 'zohara-surface-runner')
+    if os.path.exists(runner):
+        sh('cat > /tmp/wmtest/zohara-surface-runner && chmod 755 /tmp/wmtest/zohara-surface-runner', open(runner, 'rb').read())
+    sh('sudo pkill -f "^python3 /tmp/wmtest/finger.py"; sudo pkill -f "^python3 /tmp/finger.py"; sudo rm -f /tmp/finger.fifo; '
+       'sudo sh -c "setsid python3 /tmp/wmtest/finger.py /tmp/finger.fifo >/tmp/finger.log 2>&1 </dev/null &"')
+    if not wait_for(lambda: 'ok' in sh('test -p /tmp/finger.fifo && echo ok')):
+        raise RuntimeError('the virtual touchscreen did not start')
+
+_prepared = False
+
+def session(run, env=()):
+    """A fresh compositor on console 3, running `run`; returns once its programs are on the screen."""
+    global _prepared
+    sh('sudo systemctl stop zt 2>/dev/null')
+    if not _prepared:
+        prepare()
+        _prepared = True
+    sh("sudo chvt 1; sleep 1; sudo systemctl reset-failed zt 2>/dev/null; rm -f /tmp/wmtest/*.log; "
+       "sudo systemd-run --unit=zt --collect -p User=tester -p PAMName=zohara-test -p TTYPath=/dev/tty3 -p TTYReset=yes "
+       "-p TTYVHangup=yes -p TTYVTDisallocate=yes -p StandardInput=tty-fail -p StandardOutput=journal -p StandardError=journal "
+       "-E XDG_SESSION_TYPE=wayland -E LIBSEAT_BACKEND=logind -E RUST_BACKTRACE=1 "
+       f"{'' if GPU else '-E MESA_LOADER_DRIVER_OVERRIDE=kms_swrast '}"
+       + ''.join(f"-E '{e}' " for e in env) +
+       f"/usr/local/bin/zohara-session --drm --run '{run}' >/dev/null 2>&1; sleep 3; sudo chvt 3")
+    if not wait_for(lambda: state('two') != {}, 40):
+        raise RuntimeError('the test programs did not appear:\n' + sh('sudo journalctl -u zt --no-pager | tail -20'))
+    if 'start2' in run and not wait_for(lambda: 'dock up' in last('dock', 'up'), 30):
+        raise RuntimeError('the second bar did not appear')
+    # a slow machine may show the window well before it can be typed into
+    if not wait_for(lambda: state('two').get('active'), 30):
+        raise RuntimeError('the front window never became active')
+    nap(3)
+
+def log(n):
+    return sh(f"grep -a '^[A-Za-z]* ' /tmp/wmtest/{n}.log").splitlines()
+
+def state(n):
+    s = [l for l in log(n) if ' state ' in l]
+    if not s:
+        return {}
+    return {k: (int(v) if v.isdigit() else v == 'True') for k, v in re.findall(r'(\w+)=(\w+)', s[-1])}
+
+def last(n, what):
+    s = [l for l in log(n) if what in l]
+    return s[-1] if s else ''
+
+def shot(n):
+    nap(0.5)
+    with contextlib.redirect_stdout(io.StringIO()):
+        vm.shot(f'{SHOTS}/{n}.png')
+
+def check(name, ok, info=''):
+    results.append(bool(ok))
+    print(('PASS ' if ok else 'FAIL ') + name + ('' if ok else '   -> ' + str(info)), flush=True)
+
+def click(x, y):
+    vm.click(x, y)
+    nap()
+
+def key(*codes):
+    vm.press(*codes)
+    nap()
+
+def typ(text):
+    vm.type_text(text)
+    nap()
+
+def button(down):
+    vm.qmp('input-send-event', {'events': [{'type': 'btn', 'data': {'button': 'left', 'down': down}}]})
+
+def drag(x1, y1, x2, y2, n=12):
+    vm.move(x1, y1)
+    nap(0.2)
+    button(True)
+    nap(0.2)
+    for i in range(1, n + 1):
+        vm.move(x1 + (x2 - x1) * i // n, y1 + (y2 - y1) * i // n)
+        time.sleep(0.05)
+    nap(0.3)
+    button(False)
+    nap()
+
+def finger(*lines):
+    for line in lines:
+        sh(f"echo '{line}' > /tmp/finger.fifo")
+        nap(0.1)
+    nap(1.4)
+
+def fetch(command, name):
+    """The bytes a command prints in the VM, saved among the screenshots."""
+    r = subprocess.run(G + [command], capture_output=True, timeout=90)
+    path = f'{SHOTS}/{name}'
+    open(path, 'wb').write(r.stdout)
+    return path
+
+def pixel(name, x, y):
+    r = subprocess.run(['magick', f'{SHOTS}/{name}.png', '-format', f'%[hex:p{{{x},{y}}}]', 'info:'], capture_output=True, text=True)
+    return r.stdout[:6].upper()

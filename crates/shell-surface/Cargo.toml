@@ -1,0 +1,31 @@
+[package]
+name = "shell-surface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zohara-bar-prototype"
+path = "src/bin/zohara_bar_prototype.rs"
+
+[[bin]]
+name = "zohara-surface-runner"
+path = "src/bin/zohara_surface_runner.rs"
+
+[dependencies]
+ui-sizes = { path = "../ui-sizes" }
+shell-model = { path = "../shell-model" }
+shell-adapter = { path = "../shell-adapter" }
+shell-services = { path = "../shell-services" }
+shell-parts = { path = "../shell-parts" }
+preset = { path = "../preset" }
+gtk4 = { version = "0.11", features = ["v4_12"] }
+gtk4-layer-shell = { version = "0.9", features = ["v1_3"] }
+gdk4-wayland = "0.11"
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+libc = "0.2"
+
+[lints.rust]
+unsafe_code = "deny"

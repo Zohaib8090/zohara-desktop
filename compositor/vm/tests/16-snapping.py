@@ -1,0 +1,25 @@
+# session: start3.sh
+# Halves of the screen by keys and by dragging to an edge, with the pointer and with a finger.
+ground = lambda n, x, y: pixel(n, x, y) == '1A1C24'
+size = lambda: (state('two').get('w'), state('two').get('h'))
+normal = lambda: size() == (560, 360) and not state('two').get('max')
+click(392, 250)
+key('meta_l', 'left'); shot('110-left'); check("Super+Left takes the left half", size() == (640, 800) and ground('110-left', 960, 600) and not ground('110-left', 320, 600), size())
+key('meta_l', 'right'); shot('111-right'); check("Super+Right moves it to the right half", size() == (640, 800) and ground('111-right', 320, 600) and not ground('111-right', 960, 600), size())
+key('meta_l', 'up'); check("Super+Up maximises a snapped window", size() == (1280, 800) and state('two').get('max'), state('two'))
+key('meta_l', 'down'); check("and one step back is the first size", normal(), state('two'))
+key('meta_l', 'left'); key('meta_l', 'down'); check("Super+Down gives a snapped window its old size", normal(), state('two'))
+drag(392, 115, 0, 300); shot('112-drag-left'); check("dragged to the left edge it takes the left half", size() == (640, 800) and ground('112-drag-left', 960, 600), size())
+drag(320, 23, 500, 200); check("dragged away it has its old size again", normal(), state('two'))
+# it now hangs under the pointer: 320/640 along the title
+drag(500, 200, 1279, 300); shot('113-drag-right'); check("dragged to the right edge: the right half", size() == (640, 800) and ground('113-drag-right', 320, 600), size())
+drag(960, 23, 700, 0); check("dragged to the top it is maximised", size() == (1280, 800) and state('two').get('max'), state('two'))
+drag(640, 23, 640, 300); check("and pulled out again", normal(), state('two'))
+drag(640, 300, 1200, 400); check("let go near but not at an edge it stays as it is", normal(), state('two'))
+key('meta_l', 'left'); drag(320, 23, 330, 30); check("a twitch on a snapped title bar does not move it off", size() in ((640, 800), (560, 360)), size())
+key('meta_l', 'left'); key('meta_l', 'down'); key('meta_l', 'left'); typ('s'); check("typing works in a snapped window", state('two').get('active'), state('two'))
+finger('drag 320 23 500 200 15'); check("a finger pulls it out", normal(), state('two'))
+finger('drag 500 200 6 300 20'); check("a finger dragging to the edge snaps", size() == (640, 800), size())
+finger('drag 320 23 640 6 20'); check("a finger dragging to the top maximises", state('two').get('max'), state('two'))
+key('meta_l', 'down'); key('meta_l', 'left'); key('meta_l', 'm'); key('alt', 'tab'); check("a snapped window comes back snapped after minimising", size() == (640, 800), size())
+errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)

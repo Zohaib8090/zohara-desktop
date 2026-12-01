@@ -1,0 +1,19 @@
+[package]
+name = "zohara-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+adapter-standard = { path = "../../crates/adapter-standard" }
+adapter-kwin = { path = "../../crates/adapter-kwin" }
+gtk4 = { version = "0.11", features = ["v4_12"] }
+preset = { path = "../../crates/preset" }
+shell-adapter = { path = "../../crates/shell-adapter" }
+shell-model = { path = "../../crates/shell-model" }
+shell-parts = { path = "../../crates/shell-parts" }
+shell-services = { path = "../../crates/shell-services" }
+shell-surface = { path = "../../crates/shell-surface" }
+
+[lints]
+workspace = true

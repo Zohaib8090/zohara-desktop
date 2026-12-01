@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=ZoharaTestApp2
+Exec=sh -c "echo app2 >> /tmp/wmtest/launched.txt"
+Categories=Utility;

@@ -1,0 +1,16 @@
+[package]
+name = "preset"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ui-sizes = { path = "../ui-sizes" }
+shell-model = { path = "../shell-model" }
+shell-adapter = { path = "../shell-adapter" }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = { version = "0.8.23", features = ["parse", "display"] }
+zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
+
+[lints]
+workspace = true

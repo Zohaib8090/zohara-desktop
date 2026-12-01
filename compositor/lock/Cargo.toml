@@ -1,0 +1,15 @@
+[package]
+name = "zohara-lock"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[dependencies]
+ab_glyph = "0.2"
+# without its own keyboard code (the version it wants is not used here: see src/keyboard.rs)
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop"] }
+xkbcommon = "0.9"
+zohara-lock-sys = { path = "../lock-sys" }

@@ -1,0 +1,480 @@
+//! Zohara Desktop shell binary (S7+).
+//!
+//! Picks the real compositor adapter (`KWinAdapter`), loads the active preset
+//! from `$XDG_CONFIG_HOME/zohara/desktop.toml`, syncs live windows into `Tasks`
+//! parts, and reloads when presets are applied or undone (via `--ctl-fifo` or
+//! external changes to `desktop.toml`).
+//!
+//! Flags:
+//!   --test-mode              Fix clock to "12:00" and use deterministic app list.
+//!   --event-log <path>       Append shell events (one per line).
+//!   --ctl-fifo <path>        Named pipe accepting: apply <file>, undo, dump-geometry <file>, open, close, toggle, quit.
+//!   --apps-dir <path>        Override .desktop directory.
+//!   --config-dir <path>      Override config directory (default: $XDG_CONFIG_HOME/zohara).
+
+use std::cell::RefCell;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime};
+
+use adapter_kwin::KWinAdapter;
+use adapter_kwin::settings::PlasmaDesktopSettings;
+use adapter_standard::StandardAdapter;
+use gtk4::Application;
+use gtk4::glib;
+use gtk4::prelude::*;
+use preset::store::PresetStore;
+use shell_adapter::fakes::FakeAppsService;
+use shell_adapter::{AdapterResult, AppsService, CompositorAdapter, DesktopSettings};
+use shell_model::preset::{
+    BarAlign, BarConfig, BarLength, BarScreen, BarVisibility, Edge, FontConfig, GlassConfig,
+    LauncherConfig, LookConfig, PartSpec, Preset, PresetMeta, ThemeMode, TilingMode,
+    WindowButtonsSide, WindowsConfig,
+};
+use shell_model::{DesktopValues, RestoreToken, WindowAction};
+use shell_services::apps::DesktopAppsService;
+use shell_surface::{StartMenuOverlay, SurfaceEventCallback, SurfaceManager};
+
+fn arg_val(args: &[String], flag: &str) -> Option<PathBuf> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| PathBuf::from(&w[1]))
+}
+
+fn default_config_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            home.join(".config")
+        });
+    base.join("zohara")
+}
+
+fn fallback_preset() -> Preset {
+    Preset {
+        schema: 1,
+        meta: PresetMeta {
+            id: "zohara-fallback".to_owned(),
+            name: "Zohara Default".to_owned(),
+            author: "Zohara".to_owned(),
+            description: "Built-in fallback preset".to_owned(),
+        },
+        look: LookConfig {
+            mode: ThemeMode::Dark,
+            accent: "#3584e4".to_owned(),
+            icons: "breeze-dark".to_owned(),
+            motion: 1.0,
+            wallpaper: None,
+            font: FontConfig {
+                family: "Sans".to_owned(),
+                size: 11,
+            },
+            glass: GlassConfig {
+                opacity: 0.85,
+                blur: false,
+                radius: 8,
+            },
+        },
+        windows: WindowsConfig {
+            buttons: WindowButtonsSide::Right,
+            button_style: "fluent".to_owned(),
+            corner_radius: 8,
+            open_animation: "scale".to_owned(),
+            minimize_animation: "glide".to_owned(),
+            tiling: TilingMode::Off,
+            gap: 4,
+        },
+        bar: vec![BarConfig {
+            id: "main-bar".to_owned(),
+            screen: BarScreen::Primary,
+            edge: Edge::Bottom,
+            size: 48,
+            length: BarLength::Fill,
+            align: BarAlign::Center,
+            floating: false,
+            margin: 0,
+            visibility: BarVisibility::Always,
+            part: vec![
+                PartSpec::LauncherButton { icon: None },
+                PartSpec::Tasks {
+                    pinned: vec![],
+                    group: true,
+                },
+                PartSpec::Spacer { flex: true },
+                PartSpec::Clock {
+                    show_date: false,
+                    use_24h: true,
+                },
+            ],
+            sizes: Default::default(),
+        }],
+        launcher: LauncherConfig {
+            style: "grid".to_owned(),
+            width: 520,
+            recommended: true,
+        },
+        ui: Default::default(),
+    }
+}
+
+/// Translates `PresetStore`'s logical keys (`windows.buttons`, `look.accent`, `tiling.mode`)
+/// into `PlasmaDesktopSettings`'s allow-listed keys without altering either crate's contract.
+struct ShellDesktopSettings(PlasmaDesktopSettings);
+
+impl DesktopSettings for ShellDesktopSettings {
+    fn apply(&self, wanted: &DesktopValues) -> AdapterResult<RestoreToken> {
+        let mut mapped = Vec::new();
+        for (k, v) in &wanted.entries {
+            match k.as_str() {
+                "windows.buttons" => {
+                    if v == "left" {
+                        mapped.push(("windows.buttons_left".into(), "XIA".into()));
+                        mapped.push(("windows.buttons_right".into(), "M".into()));
+                    } else {
+                        mapped.push(("windows.buttons_left".into(), "M".into()));
+                        mapped.push(("windows.buttons_right".into(), "IAX".into()));
+                    }
+                }
+                "look.accent" => mapped.push(("look.accent_color".into(), v.clone())),
+                "tiling.mode" => mapped.push(("tiling.layout".into(), v.clone())),
+                _ => mapped.push((k.clone(), v.clone())),
+            }
+        }
+        self.0.apply(&DesktopValues { entries: mapped })
+    }
+
+    fn restore(&self, token: &RestoreToken) -> AdapterResult<()> {
+        self.0.restore(token)
+    }
+}
+
+/// The window list, and what applies desktop settings.
+type Backend = (
+    Rc<RefCell<Box<dyn CompositorAdapter>>>,
+    Rc<dyn DesktopSettings>,
+);
+
+/// Where the compositor takes what it needs from the preset file, there is nothing for the shell to set.
+struct NoDesktopSettings;
+
+impl DesktopSettings for NoDesktopSettings {
+    fn apply(&self, _wanted: &DesktopValues) -> AdapterResult<RestoreToken> {
+        Ok(RestoreToken(String::new()))
+    }
+
+    fn restore(&self, _token: &RestoreToken) -> AdapterResult<()> {
+        Ok(())
+    }
+}
+
+fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let test_mode = args.iter().any(|a| a == "--test-mode");
+    let event_log = arg_val(&args, "--event-log");
+    let ctl_fifo = arg_val(&args, "--ctl-fifo");
+    let apps_dir = arg_val(&args, "--apps-dir");
+    let config_dir = arg_val(&args, "--config-dir").unwrap_or_else(default_config_dir);
+
+    // under Plasma the window list and the desktop settings are KWin's; elsewhere the standard window list, and the
+    // compositor reads the preset by itself
+    let (adapter, desktop_settings): Backend = match KWinAdapter::connect() {
+        Ok(a) => (
+            Rc::new(RefCell::new(Box::new(a))),
+            Rc::new(ShellDesktopSettings(PlasmaDesktopSettings::new())),
+        ),
+        Err(kwin) => match StandardAdapter::connect() {
+            Ok(a) => (
+                Rc::new(RefCell::new(Box::new(a))),
+                Rc::new(NoDesktopSettings),
+            ),
+            Err(e) => {
+                eprintln!("zohara-shell: no window list. KWin: {kwin}. Standard: {e}");
+                std::process::exit(1);
+            }
+        },
+    };
+    let store = Rc::new(RefCell::new(PresetStore::new(&config_dir)));
+
+    let initial_preset = match store.borrow().load_active() {
+        Ok(Some(p)) => p,
+        Ok(None) => fallback_preset(),
+        Err(e) => {
+            eprintln!("zohara-shell: failed to load active preset: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let app = Application::builder()
+        .application_id("org.zohara.Shell")
+        .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+
+    app.connect_activate(move |app| {
+        let cb: Option<SurfaceEventCallback> = event_log.clone().map(|log_path| {
+            Rc::new(move |ev: &str| {
+                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+                    let _ = writeln!(f, "{ev}");
+                }
+            }) as SurfaceEventCallback
+        });
+
+        let apps_svc: Rc<dyn AppsService> = match apps_dir.clone() {
+            Some(dir) => Rc::new(DesktopAppsService::with_dirs(vec![dir])),
+            None if test_mode => Rc::new(FakeAppsService::new(vec![])),
+            // the programs of the whole system, not only the person's own
+            None => Rc::new(DesktopAppsService::system()),
+        };
+
+        let make_menu = {
+            let app_m = app.clone();
+            let apps_m = Rc::clone(&apps_svc);
+            let cb_m = cb.clone();
+            move |p: &Preset| -> Rc<StartMenuOverlay> {
+                let (bar_edge, bar_thickness) = p
+                    .bar
+                    .first()
+                    .map(|b| {
+                        let gap = if b.floating { b.margin } else { 0 };
+                        (b.edge, i32::from(b.size) + i32::from(gap))
+                    })
+                    .unwrap_or((Edge::Bottom, 48));
+                StartMenuOverlay::new(
+                    &app_m,
+                    &p.launcher,
+                    &p.look,
+                    &p.ui.menu,
+                    bar_edge,
+                    bar_thickness,
+                    Rc::clone(&apps_m),
+                    cb_m.clone(),
+                )
+            }
+        };
+
+        let menu: Rc<RefCell<Rc<StartMenuOverlay>>> =
+            Rc::new(RefCell::new(make_menu(&initial_preset)));
+
+        let toggle_menu: Rc<dyn Fn()> = {
+            let m = Rc::clone(&menu);
+            Rc::new(move || m.borrow().toggle())
+        };
+
+        let mgr = SurfaceManager::new_with_launcher(
+            app.clone(),
+            initial_preset.bar.clone(),
+            initial_preset.look.clone(),
+            cb.clone(),
+            Some(toggle_menu),
+        );
+
+        mgr.borrow_mut().set_apps(Rc::clone(&apps_svc));
+
+        let wire_menu_bar_sync = {
+            let mgr_sync = Rc::clone(&mgr);
+            move |m: &StartMenuOverlay| {
+                let mgr_r = Rc::clone(&mgr_sync);
+                let mgr_h = Rc::clone(&mgr_sync);
+                m.set_bar_coordination(
+                    Some(Rc::new(move || mgr_r.borrow().reveal_all())),
+                    Some(Rc::new(move || mgr_h.borrow().allow_hide_all())),
+                );
+            }
+        };
+        wire_menu_bar_sync(&menu.borrow());
+
+        if test_mode {
+            mgr.borrow_mut().set_fixed_clock(Some("12:00".to_owned()));
+        }
+
+        {
+            let adapter_click = Rc::clone(&adapter);
+            mgr.borrow_mut()
+                .set_on_window_click(Some(Rc::new(move |wid| {
+                    let _ = adapter_click.borrow().window(&wid, WindowAction::Activate);
+                })));
+        }
+
+        // Seed initial window list from KWinAdapter.
+        {
+            let wins = adapter.borrow().snapshot().windows;
+            mgr.borrow().set_windows(wins);
+        }
+
+        if let Some(ref emit) = cb {
+            emit("ready");
+        }
+
+        // Poll KWinAdapter snapshot/events -> update live window list in SurfaceManager.
+        {
+            let ad_poll = Rc::clone(&adapter);
+            let rx_events = ad_poll.borrow().subscribe();
+            let mgr_poll = Rc::clone(&mgr);
+            type WinSig = Vec<(String, String)>;
+            let last_sig: Rc<RefCell<WinSig>> = Rc::new(RefCell::new(Vec::new()));
+            glib::timeout_add_local(Duration::from_millis(100), move || {
+                while rx_events.try_recv().is_ok() {}
+                let wins = ad_poll.borrow().snapshot().windows;
+                let sig: WinSig = wins
+                    .iter()
+                    .map(|w| (w.id.0.clone(), w.title.clone()))
+                    .collect();
+                if *last_sig.borrow() != sig {
+                    *last_sig.borrow_mut() = sig;
+                    mgr_poll.borrow().set_windows(wins);
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+
+        let apply_ui_preset = {
+            let mgr_u = Rc::clone(&mgr);
+            let menu_u = Rc::clone(&menu);
+            move |p: &Preset| {
+                mgr_u.borrow_mut().update(p.bar.clone(), p.look.clone());
+                let next_menu = make_menu(p);
+                wire_menu_bar_sync(&next_menu);
+                let old_menu = std::mem::replace(&mut *menu_u.borrow_mut(), next_menu);
+                old_menu.destroy();
+            }
+        };
+
+        // Watch desktop.toml mtime for external apply/undo reloads.
+        let active_path = store.borrow().active_path();
+        let last_mtime = Rc::new(RefCell::new(file_mtime(&active_path)));
+        {
+            let store_watch = Rc::clone(&store);
+            let apply_watch = apply_ui_preset.clone();
+            let cb_watch = cb.clone();
+            let active_path_w = active_path.clone();
+            let last_mtime_w = Rc::clone(&last_mtime);
+            glib::timeout_add_local(Duration::from_millis(400), move || {
+                let cur_mtime = file_mtime(&active_path_w);
+                if cur_mtime != *last_mtime_w.borrow() {
+                    *last_mtime_w.borrow_mut() = cur_mtime;
+                    let loaded = store_watch.borrow().load_active();
+                    match loaded {
+                        Ok(Some(p)) => {
+                            let id = p.meta.id.clone();
+                            apply_watch(&p);
+                            if let Some(ref emit) = cb_watch {
+                                emit(&format!("preset:reloaded:{id}"));
+                            }
+                        }
+                        Ok(None) => {}
+                        // the sizes in use stay, and the person is told what is wrong
+                        Err(e) => eprintln!("zohara-shell: preset not used: {e}"),
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+
+        // Optional control FIFO for tests and automation.
+        if let Some(ref fifo_path) = ctl_fifo {
+            let (tx, rx) = mpsc::channel::<String>();
+            let path = fifo_path.clone();
+            std::thread::spawn(move || {
+                while let Ok(file) = File::open(&path) {
+                    for line in BufReader::new(file).lines().map_while(Result::ok) {
+                        if tx.send(line).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+
+            let app_ctl = app.clone();
+            let mgr_ctl = Rc::clone(&mgr);
+            let menu_ctl = Rc::clone(&menu);
+            let store_ctl = Rc::clone(&store);
+            let settings_ctl = Rc::clone(&desktop_settings);
+            let cb_ctl = cb.clone();
+            glib::timeout_add_local(Duration::from_millis(50), move || {
+                while let Ok(cmd) = rx.try_recv() {
+                    let cmd = cmd.trim();
+                    if let Some(preset_file) = cmd.strip_prefix("apply ") {
+                        let path = preset_file.trim();
+                        match std::fs::read_to_string(path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|s| preset::parse(&s).map_err(|e| e.0))
+                        {
+                            Ok(next_preset) => {
+                                let id = next_preset.meta.id.clone();
+                                let res = store_ctl.borrow_mut().apply(
+                                    &next_preset,
+                                    settings_ctl.as_ref(),
+                                    |p| {
+                                        apply_ui_preset(p);
+                                        Ok(())
+                                    },
+                                );
+                                match res {
+                                    Ok(()) => {
+                                        *last_mtime.borrow_mut() = file_mtime(&active_path);
+                                        if let Some(ref emit) = cb_ctl {
+                                            emit(&format!("preset:applied:{id}"));
+                                        }
+                                    }
+                                    Err(e) => eprintln!("zohara-shell: apply error: {e}"),
+                                }
+                            }
+                            Err(e) => eprintln!("zohara-shell: preset read/parse error: {e}"),
+                        }
+                    } else if cmd == "undo" {
+                        let res = store_ctl.borrow_mut().undo(settings_ctl.as_ref(), |p| {
+                            apply_ui_preset(p);
+                            Ok(())
+                        });
+                        match res {
+                            Ok(restored) => {
+                                *last_mtime.borrow_mut() = file_mtime(&active_path);
+                                let id = restored
+                                    .map(|p| p.meta.id)
+                                    .unwrap_or_else(|| "none".to_owned());
+                                if let Some(ref emit) = cb_ctl {
+                                    emit(&format!("preset:undone:{id}"));
+                                }
+                            }
+                            Err(e) => eprintln!("zohara-shell: undo error: {e}"),
+                        }
+                    } else if let Some(dump_path) = cmd.strip_prefix("dump-geometry ") {
+                        let p = PathBuf::from(dump_path.trim());
+                        if let Err(e) = mgr_ctl.borrow().dump_geometry(&p) {
+                            eprintln!("zohara-shell: dump-geometry error: {e}");
+                        }
+                    } else if cmd == "open" {
+                        menu_ctl.borrow().open();
+                    } else if cmd == "close" {
+                        menu_ctl.borrow().close();
+                    } else if cmd == "toggle" {
+                        menu_ctl.borrow().toggle();
+                    } else if cmd == "quit" {
+                        app_ctl.quit();
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+    });
+
+    app.run_with_args::<String>(&[]);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn fallback_preset_validates() {
+        let p = super::fallback_preset();
+        assert!(preset::validate(&p).is_ok());
+    }
+}

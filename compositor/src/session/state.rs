@@ -1,0 +1,704 @@
+// Parts adapted from Smithay's smallvil and anvil examples (https://github.com/Smithay/smithay, rev 840be4e6).
+// MIT licence, (c) 2017 Victor Berger and Victoria Brekenfeld. See THIRD-PARTY-LICENSES.md.
+//! The state of the compositor and the Wayland protocols it speaks. It does not know whether it draws into a window or
+//! onto a real screen: the backends (`nested`, `drm`) feed it input and ask it for what to draw.
+
+use std::{cell::RefCell, ffi::OsString, rc::Rc, sync::Arc, time::Instant};
+
+use smithay::{
+    delegate_dispatch2,
+    desktop::{
+        PopupGrab, PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Space, Window, WindowSurfaceType,
+        find_popup_root_surface, get_popup_toplevel_coords, layer_map_for_output,
+    },
+    input::{
+        Seat, SeatHandler, SeatState,
+        pointer::{CursorImageStatus, Focus, GrabStartData as PointerGrabStartData},
+    },
+    output::Output,
+    reexports::{
+        calloop::{EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, generic::Generic},
+        wayland_protocols::xdg::{
+            shell::server::{xdg_toplevel, xdg_wm_base},
+        },
+        wayland_server::{
+            Client, Display, DisplayHandle, Resource,
+            backend::{ClientData, ClientId, DisconnectReason},
+            protocol::{wl_buffer, wl_output, wl_seat, wl_surface::WlSurface},
+        },
+    },
+    backend::input::InputTime,
+    utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial},
+    wayland::{
+        buffer::BufferHandler,
+        compositor::{
+            CompositorClientState, CompositorHandler, CompositorState, get_parent, get_role, is_sync_subsurface, with_states,
+        },
+        output::{OutputHandler, OutputManagerState},
+        shell::{
+            wlr_layer::{Layer, LayerSurface as WlrLayerSurface, WlrLayerShellHandler, WlrLayerShellState},
+            xdg::{
+                PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+                XDG_POPUP_ROLE, XdgPopupSurfaceData, XdgToplevelSurfaceData,
+                decoration::XdgDecorationState,
+            },
+        },
+        shm::{ShmHandler, ShmState},
+        socket::ListeningSocketSource,
+    },
+};
+
+use crate::{
+    capture::Capture,
+    config::{self, Config},
+    cursor::Cursors,
+    foreign::Foreign,
+    lock::Lock,
+    wallpaper::Wallpaper,
+    idle::Idle,
+    protocols::{self, DragIcon, Protocols},
+    grabs::{MoveSurfaceGrab, Resize, ResizeSurfaceGrab, TouchMoveSurfaceGrab, TouchResizeSurfaceGrab, resize_grab},
+    windows,
+};
+
+/// What the compositor knows about each connected program.
+#[derive(Default)]
+pub struct ClientState {
+    pub compositor_state: CompositorClientState,
+    /// Started by the compositor itself for a job other programs may not do (reading the screen).
+    pub privileged: bool,
+    /// The lock program the compositor started itself: only such a one may take over a lock whose program died.
+    pub locker: bool,
+}
+
+impl ClientData for ClientState {
+    fn initialized(&self, _client_id: ClientId) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+pub struct State {
+    pub start_time: Instant,
+    pub socket_name: OsString,
+    pub display_handle: DisplayHandle,
+    pub handle: LoopHandle<'static, State>,
+    pub loop_signal: LoopSignal,
+    /// Set when the session cannot work: the program then ends with an error.
+    pub failed: bool,
+
+    pub space: Space<Window>,
+    /// Windows taken off the screen with "minimise", oldest first.
+    pub minimized: Vec<Window>,
+    pub popups: PopupManager,
+    /// The open program menu that holds the input, if one does, and the window or bar it hangs from.
+    pub popup_grab: Option<(WlSurface, PopupGrab<State>)>,
+    /// Keys used as shortcuts, whose release programs must not see either.
+    pub suppressed_keys: std::collections::HashSet<smithay::backend::input::Keycode>,
+    /// The fingers on the screen and where they are, so that they can all be taken back.
+    pub fingers: Vec<(smithay::backend::input::TouchSlot, Point<f64, Logical>)>,
+    pub wallpaper: Wallpaper,
+    pub lock: Lock,
+    pub idle: Idle,
+    /// The person's settings, and the file they come from.
+    pub config: Config,
+    pub config_source: config::Source,
+    /// Screenshots being asked for.
+    pub capture: Capture,
+    /// The window list for taskbars.
+    pub foreign: Foreign,
+    /// Shell surfaces that have a picture on the screen.
+    pub shown_layers: std::collections::HashSet<WlSurface>,
+    /// The screens and free areas last time, to notice changes.
+    pub last_layout: Vec<(Rectangle<i32, Logical>, Rectangle<i32, Logical>)>,
+
+    pub compositor_state: CompositorState,
+    pub shm_state: ShmState,
+    pub xdg_shell_state: XdgShellState,
+    _xdg_decoration: XdgDecorationState,
+    pub layer_shell_state: WlrLayerShellState,
+    _output_manager: OutputManagerState,
+    pub seat_state: SeatState<State>,
+    pub protocols: Protocols,
+    /// Where pointer pictures come from.
+    pub cursors: RefCell<Cursors>,
+    pub sizes_source: crate::sizes::Source,
+    pub frames: crate::frame::Frames,
+    /// What is shown under the pointer or finger during a drag, and where.
+    pub drag_icon: Option<DragIcon>,
+
+    pub seat: Seat<State>,
+    pub cursor_status: CursorImageStatus,
+    pub pointer_location: Point<f64, Logical>,
+    /// Set by the backend that owns the session: switches to another virtual console.
+    pub change_vt: Option<Box<dyn FnMut(i32)>>,
+    /// Programs we started, kept until they end so that the system can forget them.
+    pub children: Vec<std::process::Child>,
+    /// Programs to start as soon as there is a screen to show them on.
+    pub pending_run: Vec<String>,
+    /// The real screen and input devices, when running on them.
+    #[cfg(feature = "drm")]
+    pub drm: Option<crate::drm::DrmBackend>,
+}
+
+impl State {
+    /// Sets up the protocols and registers the Wayland socket and the client dispatching in the event loop.
+    pub fn new(event_loop: &mut EventLoop<'static, State>, mut display: Display<State>) -> Result<State, Box<dyn std::error::Error>> {
+        let dh = display.handle();
+        let handle = event_loop.handle();
+
+        // clients connect through this socket
+        let socket = ListeningSocketSource::new_auto()?;
+        let socket_name = socket.socket_name().to_os_string();
+        handle.insert_source(socket, |stream, _, state| {
+            let _ = state.display_handle.insert_client(stream, Arc::new(ClientState::default()));
+        })?;
+
+        // requests from clients are handled when the display's file descriptor is readable (without unsafe code)
+        let fd = display.backend().poll_fd().try_clone_to_owned()?;
+        let display = Rc::new(RefCell::new(display));
+        handle.insert_source(Generic::new(fd, Interest::READ, Mode::Level), move |_, _, state| {
+            // A panic while handling one program's request must not end everybody's session. The pinned Smithay has
+            // such a panic: `wl_shm_pool.resize(0)` posts the error to the program and then unwraps the zero anyway.
+            let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| display.borrow_mut().dispatch_clients(state)));
+            match handled {
+                Ok(result) => result.map_err(std::io::Error::other)?,
+                Err(_) => {
+                    eprintln!("zohara-session: a program's request caused a fault; carrying on");
+                    0
+                }
+            };
+            Ok(PostAction::Continue)
+        })?;
+
+        let mut seat_state = SeatState::new();
+        let mut seat = seat_state.new_wl_seat(&dh, "seat0");
+        seat.add_keyboard(Default::default(), 200, 25)?;
+        seat.add_pointer();
+        seat.add_touch();
+
+        Ok(State {
+            start_time: Instant::now(),
+            socket_name,
+            display_handle: dh.clone(),
+            handle: handle.clone(),
+            loop_signal: event_loop.get_signal(),
+            failed: false,
+            space: Space::default(),
+            minimized: Vec::new(),
+            popups: PopupManager::default(),
+            popup_grab: None,
+            suppressed_keys: Default::default(),
+            fingers: Vec::new(),
+            wallpaper: Wallpaper::default(),
+            lock: Lock::new(&dh),
+            idle: Idle::new(&dh, handle),
+            config: Config::default(),
+            config_source: config::Source::new(),
+            capture: Capture::new(&dh),
+            foreign: Foreign::new(&dh),
+            shown_layers: Default::default(),
+            last_layout: Vec::new(),
+            compositor_state: CompositorState::new::<State>(&dh),
+            shm_state: ShmState::new::<State>(&dh, vec![]),
+            xdg_shell_state: XdgShellState::new::<State>(&dh),
+            _xdg_decoration: XdgDecorationState::new::<State>(&dh),
+            layer_shell_state: WlrLayerShellState::new::<State>(&dh),
+            _output_manager: OutputManagerState::new_with_xdg_output::<State>(&dh),
+            seat_state,
+            protocols: Protocols::new(&dh),
+            cursors: RefCell::new(Cursors::new()),
+            sizes_source: crate::sizes::Source::new(),
+            frames: crate::frame::Frames::new(),
+            drag_icon: None,
+            seat,
+            cursor_status: CursorImageStatus::default_named(),
+            pointer_location: (0.0, 0.0).into(),
+            change_vt: None,
+            children: Vec::new(),
+            pending_run: Vec::new(),
+            #[cfg(feature = "drm")]
+            drm: None,
+        })
+    }
+
+    /// The surface under a point and where that surface starts, for pointer and touch focus.
+    pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if self.lock.locked {
+            return self.lock_surface_under(pos);
+        }
+        // over a frame no program has the pointer
+        self.hit(pos).filter(|h| !matches!(h.target, windows::Target::Frame(..))).map(|h| (h.surface, h.origin))
+    }
+
+    /// All screens together: where the pointer starts and stays.
+    pub fn bounds(&self) -> Rectangle<i32, Logical> {
+        self.space.outputs().filter_map(|o| self.space.output_geometry(o)).fold(Rectangle::default(), |acc, g| acc.merge(g))
+    }
+
+    /// Called once per round of the event loop.
+    pub fn tick(&mut self) {
+        if !self.pending_run.is_empty() && self.space.outputs().next().is_some() {
+            for command in std::mem::take(&mut self.pending_run) {
+                self.spawn(&command);
+            }
+        }
+        self.space.refresh();
+        self.popups.cleanup();
+        self.forget_dead_pictures();
+        // not from `focus_changed`: that can run while the pointer is locked, and reading it there would hang
+        self.end_stale_pointer_hold();
+        self.minimized.retain(|w| w.alive());
+        self.shown_layers.retain(|s| s.is_alive());
+        if self.popup_grab.as_ref().is_some_and(|(_, g)| g.has_ended()) {
+            self.release_menu();
+        }
+        for output in self.space.outputs() {
+            layer_map_for_output(output).cleanup();
+        }
+        let layout = self.layout();
+        if layout != self.last_layout {
+            self.last_layout = layout;
+            self.refit();
+        }
+        if self.lock.locked {
+            self.sync_lock();
+        } else {
+            self.sync_keyboard();
+        }
+        self.sync_window_list();
+        self.sync_idle();
+        self.sync_wallpaper();
+        let _ = self.display_handle.flush_clients();
+    }
+
+    /// Tells every program on `output` that its frame has been shown, so it draws the next one.
+    pub fn send_frames(&self, output: &Output) {
+        self.send_picture_frames(output);
+        let time = self.start_time.elapsed();
+        if self.lock.locked {
+            // what is hidden is not asked to draw
+            if let Some(surface) = self.lock_surface_on(output) {
+                smithay::desktop::utils::send_frames_surface_tree(&surface, output, time, Some(std::time::Duration::ZERO), |_, _| Some(output.clone()));
+            }
+            return;
+        }
+        self.space.elements().for_each(|w| w.send_frame(output, time, Some(std::time::Duration::ZERO), |_, _| Some(output.clone())));
+        for layer in layer_map_for_output(output).layers() {
+            layer.send_frame(output, time, Some(std::time::Duration::ZERO), |_, _| Some(output.clone()));
+        }
+    }
+
+    pub fn on_real_screen(&self) -> bool {
+        #[cfg(feature = "drm")]
+        return self.drm.is_some();
+        #[cfg(not(feature = "drm"))]
+        false
+    }
+
+    /// Starts a program inside this compositor.
+    pub fn spawn(&mut self, command: &str) {
+        // DISPLAY is removed so a program cannot reach another desktop's X server by mistake
+        let started = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .env("WAYLAND_DISPLAY", &self.socket_name)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("XCURSOR_SIZE", self.cursors.borrow().size().to_string())
+            .env_remove("DISPLAY")
+            .spawn();
+        match started {
+            Ok(child) => self.children.push(child),
+            Err(e) => eprintln!("zohara-session: could not start '{command}': {e}"),
+        }
+    }
+
+    /// Takes note of the programs that have ended; without this each one stays behind as a dead entry.
+    pub fn reap_children(&mut self) {
+        self.children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+    }
+
+    /// Keeps a menu or tooltip on the screen, whether it hangs from a window or from a shell surface.
+    fn unconstrain_popup(&self, popup: &PopupSurface) {
+        if !parents_end(popup.wl_surface()) {
+            return;
+        }
+        let kind = PopupKind::Xdg(popup.clone());
+        let Ok(root) = find_popup_root_surface(&kind) else { return };
+        let (output_geo, root_at) = if let Some(window) = self.window_of(&root) {
+            let Some(output) = self.output_for(&window) else { return };
+            let (Some(output_geo), Some(window_geo)) = (self.space.output_geometry(&output), self.space.element_geometry(&window)) else { return };
+            (output_geo, window_geo.loc)
+        } else {
+            let found = self.space.outputs().find_map(|o| {
+                let map = layer_map_for_output(o);
+                let layer = map.layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)?;
+                let at = map.layer_geometry(layer)?.loc;
+                let geo = self.space.output_geometry(o)?;
+                Some((geo, geo.loc + at))
+            });
+            let Some(found) = found else { return };
+            found
+        };
+        let mut target = output_geo;
+        target.loc -= get_popup_toplevel_coords(&kind);
+        target.loc -= root_at;
+        popup.with_pending_state(|s| s.geometry = s.positioner.get_unconstrained_geometry(target));
+    }
+
+    /// Whether a surface is part of an open menu (its own surface or one inside it).
+    pub fn in_popup(&self, surface: &WlSurface) -> bool {
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        self.popups.find_popup(&root).is_some()
+    }
+
+    /// Closes open program menus. Used when a finger lands outside them: a menu's own grab only sees the pointer.
+    pub fn dismiss_popups(&mut self) {
+        if let Some((_, grab)) = self.popup_grab.as_mut() {
+            let _ = grab.ungrab(PopupUngrabStrategy::All);
+            self.release_menu();
+        }
+    }
+
+    /// The menu is gone: it lets go of the keyboard and the pointer at once. Left to itself the pointer's hold stays
+    /// until the next movement, which is then lost, and a click made without moving goes nowhere.
+    fn release_menu(&mut self) {
+        let Some((root, grab)) = self.popup_grab.take() else { return };
+        let keyboard = self.seat.get_keyboard().unwrap();
+        if keyboard.has_grab(grab.serial()) {
+            keyboard.unset_grab(self);
+            // back to the window or the bar the menu hung from, if it can still take it
+            let window = self.window_of(&root).is_some_and(|w| self.space.element_location(&w).is_some());
+            let layer = self.space.outputs().any(|o| {
+                layer_map_for_output(o)
+                    .layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)
+                    .is_some_and(|l| l.can_receive_keyboard_focus())
+            });
+            if window || layer {
+                keyboard.set_focus(self, Some(root), SERIAL_COUNTER.next_serial());
+            }
+        }
+        let pointer = self.seat.get_pointer().unwrap();
+        if pointer.has_grab(grab.serial()) {
+            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), InputTime::now());
+        }
+        // whatever is under the pointer now gets it
+        self.pointer_to(self.pointer_location, InputTime::now());
+    }
+}
+
+impl CompositorHandler for State {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor_state
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client.get_data::<ClientState>().unwrap().compositor_state
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
+        if !is_sync_subsurface(surface) {
+            let mut root = surface.clone();
+            while let Some(parent) = get_parent(&root) {
+                root = parent;
+            }
+            if let Some(window) = self.window_of(&root) {
+                window.on_commit();
+                self.settle(&window);
+            }
+        }
+
+        // the first configure of a window
+        if let Some(window) = self.window_of(surface) {
+            let sent = with_states(surface, |s| s.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap().initial_configure_sent);
+            if !sent {
+                window.toplevel().unwrap().send_configure();
+            }
+        }
+
+        // popups
+        if parents_end(surface) {
+            self.popups.commit(surface);
+        }
+        if let Some(PopupKind::Xdg(xdg)) = self.popups.find_popup(surface) {
+            if !xdg.is_initial_configure_sent() {
+                let _ = xdg.send_configure();
+            }
+        }
+
+        // layer surfaces (the shell's bars and menus) need their size worked out before the first configure
+        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        for output in outputs {
+            let mut map = layer_map_for_output(&output);
+            if map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL).is_some() {
+                map.arrange();
+                if let Some(layer) = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL) {
+                    layer.layer_surface().send_pending_configure();
+                }
+            }
+        }
+
+        self.commit_pointer_pictures(surface);
+        resize_grab::handle_commit(&mut self.space, surface);
+        self.layer_committed(surface);
+    }
+}
+
+impl BufferHandler for State {
+    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
+}
+
+impl ShmHandler for State {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm_state
+    }
+}
+
+impl OutputHandler for State {
+    fn output_bound(&mut self, output: Output, bound: wl_output::WlOutput) {
+        self.window_list_output_bound(&output, &bound);
+    }
+}
+
+impl SeatHandler for State {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<State> {
+        &mut self.seat_state
+    }
+
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        self.cursor_status = image;
+    }
+
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        protocols::selection_follows_focus(&self.display_handle, seat, focused);
+    }
+}
+
+impl XdgShellHandler for State {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell_state
+    }
+
+    fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        self.place_new(Window::new_wayland_window(surface));
+    }
+
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        let Some(window) = self.window_of(surface.wl_surface()) else { return };
+        let had_keyboard = self.focused_window().as_ref() == Some(&window);
+        self.minimized.retain(|w| w != &window);
+        self.space.unmap_elem(&window);
+        if had_keyboard {
+            self.focus_top();
+        }
+    }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self.window_of(surface.wl_surface()) {
+            self.maximize(&window);
+        }
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self.window_of(surface.wl_surface()) {
+            self.unmaximize(&window);
+        }
+    }
+
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<wl_output::WlOutput>) {
+        if let Some(window) = self.window_of(surface.wl_surface()) {
+            self.fullscreen(&window, output.as_ref().and_then(Output::from_resource));
+        }
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self.window_of(surface.wl_surface()) {
+            self.unfullscreen(&window);
+        }
+    }
+
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self.window_of(surface.wl_surface()) {
+            self.minimize(&window);
+        }
+    }
+
+    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+        // a menu that is its own parent would make every walk up to the window go round for ever
+        if !parents_end(surface.wl_surface()) {
+            surface.xdg_popup().post_error(xdg_wm_base::Error::InvalidPopupParent, "a popup cannot be its own parent");
+            return;
+        }
+        self.unconstrain_popup(&surface);
+        let _ = self.popups.track_popup(PopupKind::Xdg(surface));
+    }
+
+    fn reposition_request(&mut self, surface: PopupSurface, positioner: PositionerState, token: u32) {
+        surface.with_pending_state(|state| {
+            state.geometry = positioner.get_geometry();
+            state.positioner = positioner;
+        });
+        self.unconstrain_popup(&surface);
+        surface.send_repositioned(token);
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        if self.lock.locked {
+            return;
+        }
+        let Some(seat) = Seat::from_resource(&seat) else { return };
+        let wl_surface = surface.wl_surface();
+        // a finger on the title bar
+        if let Some(touch) = seat.get_touch() {
+            if touch.has_grab(serial) {
+                let Some(start_data) = touch.grab_start_data() else { return };
+                // a request for a different program's window is ignored
+                if !start_data.focus.as_ref().is_some_and(|(f, _): &(WlSurface, Point<f64, Logical>)| f.id().same_client_as(&wl_surface.id())) {
+                    return;
+                }
+                let Some(window) = self.window_of(wl_surface) else { return };
+                let Some(initial_window_location) = self.pull_out_of_maximized(&window, start_data.location) else { return };
+                let last = start_data.location;
+                touch.set_grab(self, TouchMoveSurfaceGrab { start_data, window, initial_window_location, last }, serial);
+                return;
+            }
+        }
+        if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
+            let pointer = seat.get_pointer().unwrap();
+            let Some(window) = self.window_of(wl_surface) else { return };
+            let Some(initial_window_location) = self.pull_out_of_maximized(&window, start_data.location) else { return };
+            let grab = MoveSurfaceGrab { start_data, window, initial_window_location };
+            pointer.set_grab(self, grab, serial, Focus::Clear);
+        }
+    }
+
+    fn resize_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial, edges: xdg_toplevel::ResizeEdge) {
+        if self.lock.locked {
+            return;
+        }
+        let Some(seat) = Seat::from_resource(&seat) else { return };
+        let wl_surface = surface.wl_surface();
+        let Some(window) = self.window_of(wl_surface) else { return };
+        // a maximised or full-screen window has the screen's size
+        if windows::mode(&window) != windows::Mode::Normal {
+            return;
+        }
+        let Some(location) = self.space.element_location(&window) else { return };
+        let rect = Rectangle::new(location, window.geometry().size);
+        // a finger on an edge
+        if let Some(touch) = seat.get_touch() {
+            if touch.has_grab(serial) {
+                let Some(start_data) = touch.grab_start_data() else { return };
+                if !start_data.focus.as_ref().is_some_and(|(f, _): &(WlSurface, Point<f64, Logical>)| f.id().same_client_as(&wl_surface.id())) {
+                    return;
+                }
+                let grab = TouchResizeSurfaceGrab { start_data, resize: Resize::begin(window, edges, rect) };
+                touch.set_grab(self, grab, serial);
+                return;
+            }
+        }
+        if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
+            let pointer = seat.get_pointer().unwrap();
+            let grab = ResizeSurfaceGrab { start_data, resize: Resize::begin(window, edges, rect) };
+            pointer.set_grab(self, grab, serial, Focus::Clear);
+        }
+    }
+
+    fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        let Some(seat) = Seat::<State>::from_resource(&seat) else { return };
+        if self.lock.locked || !parents_end(surface.wl_surface()) {
+            return;
+        }
+        let kind = PopupKind::Xdg(surface);
+        let Ok(root) = find_popup_root_surface(&kind) else { return };
+        let Ok(mut grab) = self.popups.grab_popup(root.clone(), kind, &seat, serial) else { return };
+        // both are checked before either is changed
+        let previous = grab.previous_serial().unwrap_or_else(|| grab.serial());
+        let keyboard = seat.get_keyboard();
+        let pointer = seat.get_pointer();
+        let keyboard_taken = keyboard.as_ref().is_some_and(|k| k.is_grabbed() && !(k.has_grab(serial) || k.has_grab(previous)));
+        let pointer_taken = pointer.as_ref().is_some_and(|p| p.is_grabbed() && !(p.has_grab(serial) || p.has_grab(previous)));
+        if keyboard_taken || pointer_taken {
+            grab.ungrab(PopupUngrabStrategy::All);
+            return;
+        }
+        // the pointer first: replacing a menu's pointer hold also drops the keyboard hold with the same serial, which
+        // must be the old one and not the one about to be set
+        if let Some(pointer) = pointer {
+            pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+        }
+        if let Some(keyboard) = keyboard {
+            keyboard.set_focus(self, grab.current_grab(), serial);
+            keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+        }
+        self.popup_grab = Some((root, grab));
+    }
+}
+
+/// Whether walking from a menu up through its parents arrives somewhere.
+fn parents_end(surface: &WlSurface) -> bool {
+    let mut at = surface.clone();
+    // no real menu is this deep
+    for _ in 0..64 {
+        if get_role(&at) != Some(XDG_POPUP_ROLE) {
+            return true;
+        }
+        let parent = with_states(&at, |s| s.data_map.get::<XdgPopupSurfaceData>().and_then(|d| d.lock().unwrap().parent.clone()));
+        match parent {
+            Some(parent) => at = parent,
+            None => return true,
+        }
+    }
+    false
+}
+
+fn check_grab(seat: &Seat<State>, surface: &WlSurface, serial: Serial) -> Option<PointerGrabStartData<State>> {
+    let pointer = seat.get_pointer()?;
+    if !pointer.has_grab(serial) {
+        return None;
+    }
+    let start_data = pointer.grab_start_data()?;
+    let (focus, _) = start_data.focus.as_ref()?;
+    // a request for a different program's window is ignored
+    if !focus.id().same_client_as(&surface.id()) {
+        return None;
+    }
+    Some(start_data)
+}
+
+impl WlrLayerShellHandler for State {
+    fn shell_state(&mut self) -> &mut WlrLayerShellState {
+        &mut self.layer_shell_state
+    }
+
+    fn new_layer_surface(&mut self, surface: WlrLayerSurface, output: Option<wl_output::WlOutput>, _layer: Layer, namespace: String) {
+        let output = output.as_ref().and_then(Output::from_resource).or_else(|| self.space.outputs().next().cloned());
+        if let Some(output) = output {
+            let mut map = layer_map_for_output(&output);
+            let _ = map.map_layer(&smithay::desktop::LayerSurface::new(surface, namespace));
+        }
+    }
+
+    fn new_popup(&mut self, _parent: WlrLayerSurface, popup: PopupSurface) {
+        // the popup learns its parent only now, so it is fitted to the screen again
+        self.unconstrain_popup(&popup);
+    }
+
+    fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        for output in self.space.outputs() {
+            let mut map = layer_map_for_output(output);
+            let found = map.layers().find(|l| l.layer_surface() == &surface).cloned();
+            if let Some(layer) = found {
+                map.unmap_layer(&layer);
+            }
+        }
+    }
+}
+
+delegate_dispatch2!(State);

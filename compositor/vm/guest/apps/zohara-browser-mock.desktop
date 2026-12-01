@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=ZoharaBrowserMock
+Exec=sh -c "echo browser >> /tmp/wmtest/launched.txt"
+Categories=Network;

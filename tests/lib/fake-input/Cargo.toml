@@ -1,0 +1,11 @@
+[workspace]
+
+[package]
+name = "zohara-test-fake-input"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+wayland-client = "0.31.15"
+wayland-protocols-plasma = { version = "0.3.12", features = ["client"] }

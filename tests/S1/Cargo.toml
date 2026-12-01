@@ -1,0 +1,18 @@
+[package]
+name = "zohara-s1-tools"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[[bin]]
+name = "zohara-s1-bg"
+path = "src/bin/bg.rs"
+
+[[bin]]
+name = "zohara-s1-check"
+path = "src/bin/check_blur.rs"
+
+[dependencies]
+gtk4 = { version = "0.9", features = ["v4_12"] }
+

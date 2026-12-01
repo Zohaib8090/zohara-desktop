@@ -1,0 +1,77 @@
+[workspace]
+resolver = "2"
+members = [".", "shm-write", "lock", "lock-sys"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[package]
+name = "zohara-compositor"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[features]
+default = []
+test-ctl = []
+# The compositor with a real screen path (src/session): `nested` runs in a window on another desktop, `drm` on a real screen.
+session = ["smithay/desktop", "dep:bitflags", "dep:xcursor", "dep:zohara-shm-write", "dep:serde", "dep:toml", "dep:png", "dep:zune-jpeg", "dep:ui-sizes", "dep:ab_glyph"]
+nested = ["session", "smithay/backend_winit", "smithay/backend_drm", "smithay/renderer_gl"]
+drm = [
+  "session", "smithay/backend_drm", "smithay/backend_gbm", "smithay/backend_libinput", "smithay/backend_udev",
+  "smithay/backend_session_libseat", "smithay/renderer_gl", "smithay/renderer_multi", "dep:smithay-drm-extras",
+]
+
+[[bin]]
+name = "zohara-session"
+path = "src/session/main.rs"
+required-features = ["session"]
+
+[dependencies]
+smithay = { git = "https://github.com/Smithay/smithay.git", rev = "840be4e6db402d2c3d92e624955e805a68604454", default-features = false, features = ["wayland_frontend"] }
+
+[dependencies.xcursor]
+version = "0.3"
+optional = true
+
+[dependencies.ab_glyph]
+version = "0.2"
+optional = true
+
+[dependencies.ui-sizes]
+path = "../crates/ui-sizes"
+optional = true
+
+[dependencies.zohara-shm-write]
+path = "shm-write"
+optional = true
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+optional = true
+
+[dependencies.toml]
+version = "0.8"
+optional = true
+
+[dependencies.png]
+version = "0.18"
+optional = true
+
+[dependencies.zune-jpeg]
+version = "0.5"
+optional = true
+
+[dependencies.bitflags]
+version = "2"
+optional = true
+
+[dependencies.smithay-drm-extras]
+git = "https://github.com/Smithay/smithay.git"
+rev = "840be4e6db402d2c3d92e624955e805a68604454"
+default-features = false
+optional = true
+
+[lints]
+workspace = true

@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ui-sizes",
+    "crates/shell-model",
+    "crates/shell-adapter",
+    "crates/adapter-kwin",
+    "crates/adapter-standard",
+    "crates/shell-services",
+    "crates/preset",
+    "crates/preset-ui",
+    "crates/shell-surface",
+    "crates/shell-parts",
+    "bins/zohara-shell",
+    "bins/zohara-shell-restore",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

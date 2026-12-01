@@ -1,0 +1,15 @@
+[package]
+name = "zohara-shm-write"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+# The only crate of the compositor with unsafe code (see ../UNSAFE.md), so it does not take the workspace's lints.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+smithay = { git = "https://github.com/Smithay/smithay.git", rev = "840be4e6db402d2c3d92e624955e805a68604454", default-features = false, features = ["wayland_frontend"] }

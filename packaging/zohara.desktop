@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Zohara (experimental)
+Comment=Zohara's own desktop. Plasma stays installed: choose it here to go back.
+Exec=/usr/bin/zohara-session-start
+TryExec=/usr/bin/zohara-session
+Type=Application
+DesktopNames=Zohara

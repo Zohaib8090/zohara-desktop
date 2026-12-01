@@ -1,0 +1,26 @@
+[package]
+name = "adapter-kwin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+shell-model = { path = "../shell-model" }
+shell-adapter = { path = "../shell-adapter" }
+wayland-client = "0.31"
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+
+[[test]]
+name = "a1_window_list"
+path = "tests/a1_window_list.rs"
+
+[[test]]
+name = "a2_desktops_screens"
+path = "tests/a2_desktops_screens.rs"
+
+[[test]]
+name = "a7_desktop_settings"
+path = "tests/a7_desktop_settings.rs"

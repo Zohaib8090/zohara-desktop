@@ -1,0 +1,149 @@
+#!/bin/sh
+# Starts the Zohara desktop session. The display manager runs this as the person who logged in.
+# A session that cannot start a shell still gets a terminal, so the screen is never left without a way to start programs.
+
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=Zohara
+export XDG_SESSION_DESKTOP=Zohara
+export MOZ_ENABLE_WAYLAND=1
+export QT_QPA_PLATFORM="wayland;xcb"
+export SDL_VIDEODRIVER=wayland,x11
+export ELECTRON_OZONE_PLATFORM_HINT=auto
+export _JAVA_AWT_WM_NONREPARENTING=1
+# KDE programs and portals follow the colours, fonts and icons chosen in Plasma
+if [ -e /usr/lib/qt6/plugins/platformthemes/KDEPlasmaPlatformTheme6.so ]; then
+    export QT_QPA_PLATFORMTHEME=kde
+fi
+
+# the same pointer as on Plasma, when one was chosen there
+if [ -z "${XCURSOR_THEME:-}" ] && command -v kreadconfig6 >/dev/null 2>&1; then
+    theme=$(kreadconfig6 --file kcminputrc --group Mouse --key cursorTheme 2>/dev/null)
+    size=$(kreadconfig6 --file kcminputrc --group Mouse --key cursorSize 2>/dev/null)
+    [ -n "$theme" ] && export XCURSOR_THEME="$theme"
+    [ -n "$size" ] && export XCURSOR_SIZE="$size"
+fi
+
+# the same keyboard layouts and screen size as on Plasma, unless the Zohara settings file says otherwise
+kde="${XDG_CONFIG_HOME:-$HOME/.config}"
+if command -v kreadconfig6 >/dev/null 2>&1 && [ "$(kreadconfig6 --file kxkbrc --group Layout --key Use 2>/dev/null)" = "true" ]; then
+    layout=$(kreadconfig6 --file kxkbrc --group Layout --key LayoutList 2>/dev/null)
+    variant=$(kreadconfig6 --file kxkbrc --group Layout --key VariantList 2>/dev/null)
+    options=$(kreadconfig6 --file kxkbrc --group Layout --key Options 2>/dev/null)
+    [ -n "$layout" ] && export XKB_DEFAULT_LAYOUT="$layout"
+    [ -n "$variant" ] && export XKB_DEFAULT_VARIANT="$variant"
+    [ -n "$options" ] && export XKB_DEFAULT_OPTIONS="$options"
+fi
+if [ -r "$kde/kwinoutputconfig.json" ]; then
+    # the size of the laptop's own screen, else of the first one listed
+    scale=$(awk -F'"' '
+        $2 == "connectorName" { own = ($4 ~ /^(eDP|LVDS)/) }
+        $2 == "scale" { v = $3; gsub(/[^0-9.]/, "", v); if (v == "") next; if (first == "") first = v; if (own) { best = v; exit } }
+        END { if (best != "") print best; else print first }' "$kde/kwinoutputconfig.json" 2>/dev/null)
+    [ -n "$scale" ] && export ZOHARA_DEFAULT_SCALE="$scale"
+fi
+
+appletsrc="$kde/plasma-org.kde.plasma.desktop-appletsrc"
+if [ -r "$appletsrc" ]; then
+    # the picture of the desktop on the first screen (in the current activity), only if that desktop shows a picture
+    activity=""
+    command -v kreadconfig6 >/dev/null 2>&1 && activity=$(kreadconfig6 --file kactivitymanagerdrc --group main --key currentActivity 2>/dev/null)
+    picture=$(awk -v current="$activity" '
+        /^\[/ {
+            id = ""; kind = ""
+            if ($0 ~ /^\[Containments\]\[[0-9]+\]$/) { id = $0; kind = "desk" }
+            else if ($0 ~ /^\[Containments\]\[[0-9]+\]\[Wallpaper\]\[org\.kde\.image\]\[General\]$/) { id = $0; sub(/\[Wallpaper\].*/, "", id); kind = "image" }
+            if (kind == "desk") ids[id] = 1
+            next
+        }
+        kind == "desk" && /^lastScreen=/ { screen[id] = substr($0, 12) }
+        kind == "desk" && /^wallpaperplugin=/ { plugin[id] = substr($0, 17) }
+        kind == "desk" && /^activityId=/ { act[id] = substr($0, 12) }
+        kind == "image" && /^Image=/ { image[id] = substr($0, 7) }
+        END {
+            for (i in ids) {
+                if (screen[i] != "0" || plugin[i] != "org.kde.image" || image[i] == "") continue
+                if (current == "" || act[i] == current) { print image[i]; exit }
+                other = image[i]
+            }
+            if (other != "") print other
+        }' "$appletsrc" 2>/dev/null)
+    [ -n "$picture" ] && export ZOHARA_WALLPAPER="$picture"
+fi
+
+# what to start inside the session: ~/.config/zohara/autostart (one command per line), else the shell, else a terminal
+AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/zohara/autostart"
+# Services started over D-Bus or by systemd (the portals among them) must learn which display to use. Run inside the
+# session, where WAYLAND_DISPLAY is set.
+SHARE="dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE"
+[ -n "${QT_QPA_PLATFORMTHEME:-}" ] && SHARE="$SHARE QT_QPA_PLATFORMTHEME"
+
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/zohara"
+mkdir -p "$LOG" 2>/dev/null
+
+# the commands become arguments as they are, so quotes in them are safe
+set --
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    set -- --run "$SHARE"
+fi
+own=0
+if [ -r "$AUTOSTART" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in ''|'#'*) continue ;; esac
+        set -- "$@" --run "$line"
+        own=1
+    done < "$AUTOSTART"
+fi
+if [ "$own" -eq 0 ]; then
+    # a terminal that is really there, so that there is always a way to start programs
+    terminal=""
+    for t in ${ZOHARA_TERMINAL:-} foot konsole xterm; do
+        if command -v "$t" >/dev/null 2>&1; then
+            terminal=$t
+            break
+        fi
+    done
+    if command -v zohara-shell >/dev/null 2>&1; then
+        set -- "$@" --run zohara-shell
+    fi
+    if [ -n "$terminal" ]; then
+        export ZOHARA_TERMINAL="$terminal"
+        set -- "$@" --run "$terminal"
+    elif ! command -v zohara-shell >/dev/null 2>&1; then
+        # nothing to show: an empty screen helps nobody
+        nothing=1
+    fi
+fi
+# the program that asks for the administrator password (Settings needs it, among them to choose Plasma again)
+for agent in /usr/lib/polkit-kde-authentication-agent-1 /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1; do
+    if [ -x "$agent" ]; then
+        set -- "$@" --run "$agent"
+        break
+    fi
+done
+
+# Plasma in place of this session, when this one cannot be used. Returns only if Plasma is not there either.
+plasma_instead() {
+    plasma=$(sed -n 's/^Exec=//p' "${ZOHARA_FALLBACK:-/usr/share/wayland-sessions/plasma.desktop}" 2>/dev/null | head -n 1)
+    [ -n "$plasma" ] || return 1
+    echo "$1: starting Plasma instead" >>"$LOG/session.log"
+    unset ZOHARA_WALLPAPER XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XKB_DEFAULT_OPTIONS ZOHARA_DEFAULT_SCALE QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME SDL_VIDEODRIVER ELECTRON_OZONE_PLATFORM_HINT _JAVA_AWT_WM_NONREPARENTING XCURSOR_THEME XCURSOR_SIZE ZOHARA_TERMINAL
+    export XDG_CURRENT_DESKTOP=KDE XDG_SESSION_DESKTOP=KDE DESKTOP_SESSION=plasma
+    # unquoted on purpose: the line is a program and its arguments
+    exec $plasma
+}
+
+if [ "${nothing:-0}" -eq 1 ]; then
+    : >"$LOG/session.log"
+    plasma_instead "no terminal and no shell to show"
+fi
+
+began=$(date +%s)
+zohara-session --drm "$@" >"$LOG/session.log" 2>&1
+status=$?
+[ "$status" -eq 0 ] && exit 0
+
+# It failed as it started: the person gets Plasma, not a black screen or the sign-in screen again.
+if [ $(($(date +%s) - began)) -lt 30 ]; then
+    plasma_instead "zohara-session ended with $status as it started"
+fi
+exit "$status"

@@ -1,0 +1,59 @@
+schema = 1
+
+[meta]
+id = "s4-test"
+name = "S4 Test"
+author = "Zohara"
+description = "S4 start menu test"
+
+[look]
+mode = "dark"
+accent = "#3584e4"
+icons = "breeze-dark"
+motion = 1.0
+
+[look.font]
+family = "Sans"
+size = 11
+
+[look.glass]
+opacity = 0.85
+blur = false
+radius = 10
+
+[windows]
+buttons = "right"
+button_style = "fluent"
+corner_radius = 8
+open_animation = "scale"
+minimize_animation = "glide"
+tiling = "off"
+gap = 4
+
+[[bar]]
+id = "bottom-bar"
+screen = "primary"
+edge = "bottom"
+size = 48
+length = "fill"
+align = "center"
+floating = false
+margin = 0
+visibility = "always"
+
+[[bar.part]]
+type = "launcher-button"
+
+[[bar.part]]
+type = "spacer"
+flex = true
+
+[[bar.part]]
+type = "clock"
+show_date = true
+use_24h = true
+
+[launcher]
+style = "grid"
+width = 520
+recommended = true
