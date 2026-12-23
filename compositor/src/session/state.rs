@@ -56,9 +56,12 @@ use crate::{
     lock::Lock,
     wallpaper::Wallpaper,
     idle::Idle,
+    input_method::Typing,
+    sleep::Sleep,
     protocols::{self, DragIcon, Protocols},
     grabs::{MoveSurfaceGrab, Resize, ResizeSurfaceGrab, TouchMoveSurfaceGrab, TouchResizeSurfaceGrab, resize_grab},
     windows,
+    x11::{self, X11},
 };
 
 /// What the compositor knows about each connected program.
@@ -67,8 +70,14 @@ pub struct ClientState {
     pub compositor_state: CompositorClientState,
     /// Started by the compositor itself for a job other programs may not do (reading the screen).
     pub privileged: bool,
+    /// Started by the compositor to arrange the screens (`ZOHARA_SCREEN_PROGRAM`): it may, and nothing more.
+    pub screen_program: bool,
     /// The lock program the compositor started itself: only such a one may take over a lock whose program died.
     pub locker: bool,
+    /// Started by the compositor as the input method (`ZOHARA_INPUT_METHOD`): it may read and write what is typed.
+    pub input_method: bool,
+    /// Came through the X11 satellite's socket: it is offered less (`x11::may_use`).
+    pub x11: bool,
 }
 
 impl ClientData for ClientState {
@@ -88,6 +97,17 @@ pub struct State {
     pub space: Space<Window>,
     /// Windows taken off the screen with "minimise", oldest first.
     pub minimized: Vec<Window>,
+    /// The virtual desktop on the screens, counted from 0.
+    pub desktop: usize,
+    /// The windows of the other desktops that are not minimised, the lowest first.
+    pub parked: Vec<Window>,
+    /// The windows Super+D put away, to bring back.
+    pub shown_desktop: Vec<Window>,
+    /// Minimised windows still being drawn on their way out.
+    pub leaving: Vec<crate::animation::Leaving>,
+    pub snap_hint: crate::windows::SnapHint,
+    /// Set while a part of the screen is being chosen for a picture.
+    pub pick: Option<crate::region::Pick>,
     pub popups: PopupManager,
     /// The open program menu that holds the input, if one does, and the window or bar it hangs from.
     pub popup_grab: Option<(WlSurface, PopupGrab<State>)>,
@@ -98,6 +118,9 @@ pub struct State {
     pub wallpaper: Wallpaper,
     pub lock: Lock,
     pub idle: Idle,
+    pub typing: Typing,
+    pub x11: X11,
+    pub sleep: Sleep,
     /// The person's settings, and the file they come from.
     pub config: Config,
     pub config_source: config::Source,
@@ -134,6 +157,15 @@ pub struct State {
     pub children: Vec<std::process::Child>,
     /// Programs to start as soon as there is a screen to show them on.
     pub pending_run: Vec<String>,
+    /// The menu of a window's title bar, when it is open.
+    pub window_menu: Option<crate::frame::WindowMenu>,
+    /// What screen programs are told.
+    #[cfg(feature = "drm")]
+    pub management: crate::output_management::Management,
+    /// What is wanted of the screens: from the settings file, or from a screen program since.
+    pub screen_rules: crate::screens::Rules,
+    /// The `[screens]` of the settings last seen.
+    pub file_screens: crate::screens::Rules,
     /// The real screen and input devices, when running on them.
     #[cfg(feature = "drm")]
     pub drm: Option<crate::drm::DrmBackend>,
@@ -184,6 +216,12 @@ impl State {
             failed: false,
             space: Space::default(),
             minimized: Vec::new(),
+            desktop: 0,
+            parked: Vec::new(),
+            shown_desktop: Vec::new(),
+            leaving: Vec::new(),
+            snap_hint: Default::default(),
+            pick: None,
             popups: PopupManager::default(),
             popup_grab: None,
             suppressed_keys: Default::default(),
@@ -191,6 +229,9 @@ impl State {
             wallpaper: Wallpaper::default(),
             lock: Lock::new(&dh),
             idle: Idle::new(&dh, handle),
+            typing: Typing::new(&dh),
+            x11: X11::default(),
+            sleep: Sleep::default(),
             config: Config::default(),
             config_source: config::Source::new(),
             capture: Capture::new(&dh),
@@ -201,7 +242,7 @@ impl State {
             shm_state: ShmState::new::<State>(&dh, vec![]),
             xdg_shell_state: XdgShellState::new::<State>(&dh),
             _xdg_decoration: XdgDecorationState::new::<State>(&dh),
-            layer_shell_state: WlrLayerShellState::new::<State>(&dh),
+            layer_shell_state: WlrLayerShellState::new_with_filter::<State, _>(&dh, x11::may_use),
             _output_manager: OutputManagerState::new_with_xdg_output::<State>(&dh),
             seat_state,
             protocols: Protocols::new(&dh),
@@ -215,6 +256,11 @@ impl State {
             change_vt: None,
             children: Vec::new(),
             pending_run: Vec::new(),
+            window_menu: None,
+            #[cfg(feature = "drm")]
+            management: crate::output_management::Management::new(&dh),
+            screen_rules: Default::default(),
+            file_screens: Default::default(),
             #[cfg(feature = "drm")]
             drm: None,
         })
@@ -222,6 +268,10 @@ impl State {
 
     /// The surface under a point and where that surface starts, for pointer and touch focus.
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        // while a window menu is open no program has the pointer
+        if self.window_menu.is_some() {
+            return None;
+        }
         if self.lock.locked {
             return self.lock_surface_under(pos);
         }
@@ -236,10 +286,18 @@ impl State {
 
     /// Called once per round of the event loop.
     pub fn tick(&mut self) {
-        if !self.pending_run.is_empty() && self.space.outputs().next().is_some() {
+        if self.x11.to_start() && self.space.outputs().next().is_some() {
+            self.start_x11();
+        }
+        if !self.pending_run.is_empty() && self.space.outputs().next().is_some() && !self.x11.holds_programs() {
             for command in std::mem::take(&mut self.pending_run) {
                 self.spawn(&command);
             }
+            #[cfg(feature = "drm")]
+            self.start_screen_program();
+        }
+        if self.typing.to_start && self.space.outputs().next().is_some() {
+            self.start_input_method();
         }
         self.space.refresh();
         self.popups.cleanup();
@@ -247,6 +305,7 @@ impl State {
         // not from `focus_changed`: that can run while the pointer is locked, and reading it there would hang
         self.end_stale_pointer_hold();
         self.minimized.retain(|w| w.alive());
+        self.parked.retain(|w| w.alive());
         self.shown_layers.retain(|s| s.is_alive());
         if self.popup_grab.as_ref().is_some_and(|(_, g)| g.has_ended()) {
             self.release_menu();
@@ -261,9 +320,12 @@ impl State {
         }
         if self.lock.locked {
             self.sync_lock();
+            self.sync_sleep();
         } else {
             self.sync_keyboard();
         }
+        self.check_window_menu();
+        self.sync_scales();
         self.sync_window_list();
         self.sync_idle();
         self.sync_wallpaper();
@@ -296,14 +358,18 @@ impl State {
 
     /// Starts a program inside this compositor.
     pub fn spawn(&mut self, command: &str) {
-        // DISPLAY is removed so a program cannot reach another desktop's X server by mistake
-        let started = std::process::Command::new("sh")
+        // DISPLAY is ours or none, so a program cannot reach another desktop's X server by mistake
+        let mut shell = std::process::Command::new("sh");
+        match self.x11.display() {
+            Some(display) => shell.env("DISPLAY", display),
+            None => shell.env_remove("DISPLAY"),
+        };
+        let started = shell
             .arg("-c")
             .arg(command)
             .env("WAYLAND_DISPLAY", &self.socket_name)
             .env("XDG_SESSION_TYPE", "wayland")
             .env("XCURSOR_SIZE", self.cursors.borrow().size().to_string())
-            .env_remove("DISPLAY")
             .spawn();
         match started {
             Ok(child) => self.children.push(child),
@@ -407,6 +473,7 @@ impl CompositorHandler for State {
             if let Some(window) = self.window_of(&root) {
                 window.on_commit();
                 self.settle(&window);
+                self.arrive_if_ready(&window);
             }
         }
 
@@ -414,6 +481,9 @@ impl CompositorHandler for State {
         if let Some(window) = self.window_of(surface) {
             let sent = with_states(surface, |s| s.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap().initial_configure_sent);
             if !sent {
+                crate::frame::restate(&window);
+                self.apply_window_rule(&window);
+                self.ask_new_size(&window);
                 window.toplevel().unwrap().send_configure();
             }
         }
@@ -493,6 +563,7 @@ impl XdgShellHandler for State {
         let Some(window) = self.window_of(surface.wl_surface()) else { return };
         let had_keyboard = self.focused_window().as_ref() == Some(&window);
         self.minimized.retain(|w| w != &window);
+        self.parked.retain(|w| w != &window);
         self.space.unmap_elem(&window);
         if had_keyboard {
             self.focus_top();

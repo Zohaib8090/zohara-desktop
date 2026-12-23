@@ -4,5 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+gtk4 = { version = "0.11", features = ["v4_12"] }
+preset = { path = "../preset" }
+
 [lints]
 workspace = true

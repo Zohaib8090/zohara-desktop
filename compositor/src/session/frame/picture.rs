@@ -8,7 +8,7 @@ use smithay::{
     backend::{
         allocator::Fourcc,
         renderer::{
-            Color32F, ImportAll, ImportMem, Renderer,
+            Color32F, ImportAll, ImportMem,
             element::{Id, Kind, memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement}, solid::SolidColorRenderElement},
             utils::CommitCounter,
         },
@@ -18,7 +18,7 @@ use smithay::{
     wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
 };
 
-use super::{Button, Layout, Metrics};
+use super::{Button, Layout, Metrics, Part};
 use crate::{
     render::{Drawn, Elements, Screen},
     state::State,
@@ -36,7 +36,7 @@ const FONTS: [&str; 6] = [
 /// A title longer than this is cut before it is measured.
 const MOST_LETTERS: usize = 200;
 
-type Rgb = [u8; 3];
+pub(super) type Rgb = [u8; 3];
 
 struct Colours {
     bar: Rgb,
@@ -57,7 +57,8 @@ fn colours(light: bool, active: bool) -> Colours {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ButtonKey {
-    button: Button,
+    /// The button's name in the table.
+    button: &'static str,
     under_pointer: bool,
     light: bool,
     pixels: i32,
@@ -66,7 +67,7 @@ struct ButtonKey {
 
 /// Pictures shared by all frames.
 pub struct Pictures {
-    font: Option<FontVec>,
+    pub(super) font: Option<FontVec>,
     buttons: RefCell<HashMap<ButtonKey, MemoryRenderBuffer>>,
 }
 
@@ -79,7 +80,7 @@ impl Pictures {
         Self { font, buttons: RefCell::default() }
     }
 
-    fn button(&self, key: ButtonKey) -> MemoryRenderBuffer {
+    fn button(&self, button: &Button, key: ButtonKey) -> MemoryRenderBuffer {
         let mut cache = self.buttons.borrow_mut();
         // sizes come and go as the preset changes
         if cache.len() > 64 {
@@ -89,7 +90,7 @@ impl Pictures {
             .entry(key)
             .or_insert_with(|| {
                 let side = key.pixels * key.scale;
-                let pixels = draw_button(key.button, key.under_pointer, key.light, side);
+                let pixels = draw_button(button, key.under_pointer, key.light, side);
                 MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (side, side), key.scale, Transform::Normal, None)
             })
             .clone()
@@ -107,25 +108,74 @@ struct TitleKey {
     colour: [u8; 4],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CornerKey {
+    /// Of the outer edge, in points.
+    radius: i32,
+    border: i32,
+    scale: i32,
+    bar: Rgb,
+    edge: Rgb,
+}
+
+/// One corner of a frame (0 top left, 1 top right, 2 bottom left, 3 bottom right): the border follows the arc; inside
+/// it the top corners have the title bar's colour and the bottom ones let the program's picture show.
+fn corner_pixels(key: &CornerKey, which: usize) -> Vec<u8> {
+    let size = (key.radius * key.scale) as usize;
+    let outer = size as f32;
+    let inner = ((key.radius - key.border) * key.scale).max(0) as f32;
+    let top = which < 2;
+    let mut pixels = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            // from the centre of the arc, outwards
+            let dx = if which % 2 == 0 { outer - (x as f32 + 0.5) } else { x as f32 + 0.5 };
+            let dy = if top { outer - (y as f32 + 0.5) } else { y as f32 + 0.5 };
+            let d = dx.hypot(dy);
+            let covered = (outer - d + 0.5).clamp(0.0, 1.0);
+            let within = (inner - d + 0.5).clamp(0.0, 1.0);
+            let bar = if top { within } else { 0.0 };
+            let edge = covered - within;
+            let at = (y * size + x) * 4;
+            // blue, green, red, then how solid: already multiplied
+            for (k, c) in [2, 1, 0].into_iter().enumerate() {
+                pixels[at + k] = (f32::from(key.edge[c]) * edge + f32::from(key.bar[c]) * bar).round() as u8;
+            }
+            pixels[at + 3] = ((edge + bar) * 255.0).round() as u8;
+        }
+    }
+    pixels
+}
+
+fn corner_picture(key: &CornerKey, which: usize) -> MemoryRenderBuffer {
+    let size = key.radius * key.scale;
+    MemoryRenderBuffer::from_slice(&corner_pixels(key, which), Fourcc::Argb8888, (size, size), key.scale, Transform::Normal, None)
+}
+
 /// What is kept for one window's frame, so that only what changes is drawn again.
 struct Kept {
-    /// Bar, left, right, bottom, top.
-    ids: [Id; 5],
+    /// Bar, left, right, bottom, top, and the part of the bar between the round corners.
+    ids: [Id; 6],
+    /// The four round corners, for the radius, border, colours and pixel size they were drawn with.
+    corners: Option<(CornerKey, [MemoryRenderBuffer; 4])>,
     commit: CommitCounter,
     colours: (Rgb, Rgb),
+    /// How solid the frame was drawn last, as bits, to notice a change.
+    alpha: u32,
     title: Option<(TitleKey, MemoryRenderBuffer)>,
 }
 
 impl Default for Kept {
     fn default() -> Self {
-        Self { ids: std::array::from_fn(|_| Id::new()), commit: CommitCounter::default(), colours: Default::default(), title: None }
+        Self { ids: std::array::from_fn(|_| Id::new()), commit: CommitCounter::default(), alpha: 0,
+            colours: Default::default(), title: None, corners: None }
     }
 }
 
-/// The frame of one window on one screen, front to back.
-pub fn elements<R>(renderer: &mut R, state: &State, window: &Window, screen: &Screen, out: &mut Drawn<R>)
+/// The frame of one window on one screen, front to back. `under_pointer` is the frame part the pointer is on, if any.
+pub fn elements<R>(renderer: &mut R, state: &State, window: &Window, screen: &Screen, under_pointer: Option<&(Window, Part)>, look: crate::animation::Look, out: &mut Drawn<R>)
 where
-    R: Renderer + ImportAll + ImportMem,
+    R: crate::render::rounded::Shade + ImportAll + ImportMem,
     R::TextureId: Clone + Send + 'static,
 {
     let Some(layout) = state.frame_of(window) else { return };
@@ -137,23 +187,25 @@ where
     let scale = screen.scale;
     // both corners are rounded to pixels on their own, so neighbouring rectangles leave no gap at 125 per cent
     let pixel = |x: i32, y: i32| -> Point<i32, Physical> {
-        (Point::<f64, Logical>::from((f64::from(x - screen.area.loc.x), f64::from(y - screen.area.loc.y))).to_physical(scale)).to_i32_round()
+        (Point::<f64, Logical>::from((f64::from(x - screen.area.loc.x), f64::from(y + look.down - screen.area.loc.y))).to_physical(scale)).to_i32_round()
     };
     let integer = scale.ceil() as i32;
 
     window.user_data().insert_if_missing(RefCell::<Kept>::default);
     let Some(kept) = window.user_data().get::<RefCell<Kept>>() else { return };
     let mut kept = kept.borrow_mut();
-    if kept.colours != (colour.bar, colour.border) {
+    if kept.colours != (colour.bar, colour.border) || kept.alpha != look.alpha.to_bits() {
         kept.colours = (colour.bar, colour.border);
+        kept.alpha = look.alpha.to_bits();
         kept.commit.increment();
     }
 
-    for (button, area) in layout.buttons {
-        let under_pointer = state.frame_at(state.pointer_location).is_some_and(|(w, part)| &w == window && part == super::Part::Button(button));
-        let picture = state.frames.pictures.button(ButtonKey { button, under_pointer, light: metrics.light, pixels: area.size.w.max(1), scale: integer });
+    for &(button, area) in &layout.buttons {
+        let lit = under_pointer.is_some_and(|(w, part)| w == window && *part == Part::Button(button));
+        let key = ButtonKey { button: button.name, under_pointer: lit, light: metrics.light, pixels: area.size.w.max(1), scale: integer };
+        let picture = state.frames.pictures.button(button, key);
         let at = pixel(area.loc.x, area.loc.y).to_f64();
-        if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(renderer, at, &picture, None, None, None, Kind::Unspecified) {
+        if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(renderer, at, &picture, Some(look.alpha), None, None, Kind::Unspecified) {
             out.push(Elements::Picture(e));
         }
     }
@@ -167,25 +219,49 @@ where
                 kept.title = Some((key, buffer));
             }
             if let Some((_, buffer)) = &kept.title {
-                let x = layout.title.loc.x + room_for_title(&metrics, &layout).0;
+                let x = layout.title.loc.x + room_for_title(&layout).0;
                 let at = pixel(x, layout.title.loc.y).to_f64();
-                if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(renderer, at, buffer, None, None, None, Kind::Unspecified) {
+                if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(renderer, at, buffer, Some(look.alpha), None, None, Kind::Unspecified) {
                     out.push(Elements::Picture(e));
                 }
             }
         }
     }
 
-    let rgb = |c: Rgb| Color32F::new(f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0, 1.0);
+    // the colour is multiplied by how solid it is, as the renderer expects
+    let a = look.alpha;
+    let rgb = |c: Rgb| Color32F::new(f32::from(c[0]) / 255.0 * a, f32::from(c[1]) / 255.0 * a, f32::from(c[2]) / 255.0 * a, a);
     let b = layout.border;
     let (t, c) = (layout.title, layout.client);
-    let rects: [(Rectangle<i32, Logical>, Rgb); 5] = [
-        (t, colour.bar),
-        (Rectangle::new((t.loc.x - b, t.loc.y - b).into(), (b, t.size.h + c.size.h + 2 * b).into()), colour.border),
-        (Rectangle::new((t.loc.x + t.size.w, t.loc.y - b).into(), (b, t.size.h + c.size.h + 2 * b).into()), colour.border),
-        (Rectangle::new((c.loc.x, c.loc.y + c.size.h).into(), (c.size.w, b).into()), colour.border),
-        (Rectangle::new((t.loc.x, t.loc.y - b).into(), (t.size.w, b).into()), colour.border),
+    let outer = Rectangle::<i32, Logical>::new((t.loc.x - b, t.loc.y - b).into(), (t.size.w + 2 * b, t.size.h + c.size.h + 2 * b).into());
+    let r = state.corner_radius(&layout);
+    // inside the border
+    let inner = (r - b).max(0);
+    let rects: [(Rectangle<i32, Logical>, Rgb); 6] = [
+        (Rectangle::new((t.loc.x, t.loc.y + inner).into(), (t.size.w, t.size.h - inner).into()), colour.bar),
+        (Rectangle::new((outer.loc.x, outer.loc.y + r).into(), (b, outer.size.h - 2 * r).into()), colour.border),
+        (Rectangle::new((t.loc.x + t.size.w, outer.loc.y + r).into(), (b, outer.size.h - 2 * r).into()), colour.border),
+        (Rectangle::new((outer.loc.x + r, c.loc.y + c.size.h).into(), (outer.size.w - 2 * r, b).into()), colour.border),
+        (Rectangle::new((outer.loc.x + r, outer.loc.y).into(), (outer.size.w - 2 * r, b).into()), colour.border),
+        (Rectangle::new((outer.loc.x + r, t.loc.y).into(), (outer.size.w - 2 * r, inner).into()), colour.bar),
     ];
+    if r > 0 {
+        let key = CornerKey { radius: r, border: b, scale: integer, bar: colour.bar, edge: colour.border };
+        if kept.corners.as_ref().is_none_or(|(old, _)| *old != key) {
+            kept.corners = Some((key, std::array::from_fn(|i| corner_picture(&key, i))));
+        }
+        if let Some((_, pictures)) = &kept.corners {
+            let (right, bottom) = (outer.loc.x + outer.size.w - r, outer.loc.y + outer.size.h - r);
+            // top left, top right, bottom left, bottom right
+            let places = [(outer.loc.x, outer.loc.y), (right, outer.loc.y), (outer.loc.x, bottom), (right, bottom)];
+            for (buffer, (x, y)) in pictures.iter().zip(places) {
+                let at = pixel(x, y).to_f64();
+                if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(renderer, at, buffer, Some(look.alpha), None, None, Kind::Unspecified) {
+                    out.push(Elements::Picture(e));
+                }
+            }
+        }
+    }
     for (i, (rect, fill)) in rects.into_iter().enumerate() {
         if rect.size.w <= 0 || rect.size.h <= 0 {
             continue;
@@ -204,16 +280,14 @@ fn title_of(window: &Window) -> Option<String> {
 }
 
 /// Where the title may be written: its left edge within the bar, and its width, clear of the buttons.
-fn room_for_title(metrics: &Metrics, layout: &Layout) -> (i32, i32) {
-    let buttons = 3 * (metrics.button + metrics.spacing) + metrics.spacing;
+fn room_for_title(layout: &Layout) -> (i32, i32) {
     let margin = 8;
-    let width = layout.title.size.w - buttons - 2 * margin;
-    let left = if metrics.buttons_left { buttons + margin } else { margin };
-    (left, width)
+    let (left, right) = layout.taken;
+    (left + margin, layout.title.size.w - left - right - 2 * margin)
 }
 
 fn title_key(metrics: &Metrics, layout: &Layout, title: String, scale: i32, colour: &Colours) -> Option<TitleKey> {
-    let (left, width) = room_for_title(metrics, layout);
+    let (left, width) = room_for_title(layout);
     // (a window wider than any screen gets no more than this)
     let width = width.min(4096);
     if width < metrics.text {
@@ -234,7 +308,7 @@ fn title_key(metrics: &Metrics, layout: &Layout, title: String, scale: i32, colo
 }
 
 /// Puts a colour over a pixel; the pixels are premultiplied, blue first.
-fn blend(pixels: &mut [u8], width: i32, x: i32, y: i32, colour: Rgb, alpha: f32) {
+pub(super) fn blend(pixels: &mut [u8], width: i32, x: i32, y: i32, colour: Rgb, alpha: f32) {
     if x < 0 || y < 0 || x >= width || alpha <= 0.0 {
         return;
     }
@@ -299,34 +373,28 @@ fn from_line(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
 }
 
 /// A round button `side` pixels across with its sign.
-fn draw_button(button: Button, under_pointer: bool, light: bool, side: i32) -> Vec<u8> {
+fn draw_button(button: &Button, under_pointer: bool, light: bool, side: i32) -> Vec<u8> {
     let side = side.clamp(1, 512);
     let mut pixels = vec![0u8; (side * side) as usize * 4];
     let ink: Rgb = if light { [24, 24, 28] } else { [255, 255, 255] };
-    let (disc, disc_alpha) = match (under_pointer, button) {
-        (true, Button::Close) => ([224, 72, 72], 1.0),
-        (true, _) => ([127, 127, 127], 0.55),
+    let (disc, disc_alpha) = match (under_pointer, button.warns) {
+        (true, true) => ([224, 72, 72], 1.0),
+        (true, false) => ([127, 127, 127], 0.55),
         (false, _) => ([127, 127, 127], 0.25),
     };
-    let sign = if under_pointer && button == Button::Close { [255, 255, 255] } else { ink };
+    let sign = if under_pointer && button.warns { [255, 255, 255] } else { ink };
     let s = side as f32;
     let middle = s / 2.0;
     // the sign fills the middle two fifths
-    let (low, high) = (s * 0.32, s * 0.68);
+    let (low, wide) = (s * 0.32, s * 0.36);
+    let place = |(x, y): (f32, f32)| (low + x * wide, low + y * wide);
     let half = (s / 24.0).max(0.6);
     for y in 0..side {
         for x in 0..side {
             let p = (x as f32 + 0.5, y as f32 + 0.5);
             let out = ((p.0 - middle).powi(2) + (p.1 - middle).powi(2)).sqrt() - middle;
             blend(&mut pixels, side, x, y, disc, disc_alpha * (0.5 - out).clamp(0.0, 1.0));
-            let away = match button {
-                Button::Close => from_line(p, (low, low), (high, high)).min(from_line(p, (low, high), (high, low))),
-                Button::Minimise => from_line(p, (low, middle), (high, middle)),
-                Button::Maximise => from_line(p, (low, low), (high, low))
-                    .min(from_line(p, (high, low), (high, high)))
-                    .min(from_line(p, (high, high), (low, high)))
-                    .min(from_line(p, (low, high), (low, low))),
-            };
+            let away = button.sign.iter().map(|&(a, b)| from_line(p, place(a), place(b))).fold(f32::MAX, f32::min);
             blend(&mut pixels, side, x, y, sign, (half + 0.5 - away).clamp(0.0, 1.0));
         }
     }
@@ -340,7 +408,7 @@ mod tests {
     #[test]
     fn buttons_and_titles_draw_at_any_size() {
         for side in [1, 8, 20, 96, 4000] {
-            for button in [Button::Close, Button::Maximise, Button::Minimise] {
+            for button in super::super::buttons::BUTTONS {
                 let pixels = draw_button(button, true, false, side);
                 let side = side.clamp(1, 512) as usize;
                 assert_eq!(pixels.len(), side * side * 4);
@@ -354,5 +422,24 @@ mod tests {
             let key = TitleKey { title: text, width, height: 32, text: 13, offset: 150, scale: 2, colour: [255; 4] };
             assert_eq!(draw_title(font, &key).len(), (width * 2 * 64) as usize * 4);
         }
+    }
+}
+
+#[cfg(test)]
+mod corner_tests {
+    use super::*;
+
+    #[test]
+    fn a_corner_is_empty_outside_and_shows_the_program_inside_at_the_bottom() {
+        let key = CornerKey { radius: 10, border: 2, scale: 1, bar: [10, 20, 30], edge: [200, 100, 50] };
+        let at = |pixels: &[u8], x: usize, y: usize| pixels[(y * 10 + x) * 4..][..4].to_vec();
+        let top_left = corner_pixels(&key, 0);
+        assert_eq!(at(&top_left, 0, 0), [0, 0, 0, 0]);
+        assert_eq!(at(&top_left, 9, 9), [30, 20, 10, 255], "the title bar's colour inside");
+        assert_eq!(at(&top_left, 1, 9), [50, 100, 200, 255], "the border along the side");
+        let bottom_right = corner_pixels(&key, 3);
+        assert_eq!(at(&bottom_right, 9, 9), [0, 0, 0, 0]);
+        assert_eq!(at(&bottom_right, 0, 0), [0, 0, 0, 0], "the program shows");
+        assert_eq!(at(&bottom_right, 8, 0), [50, 100, 200, 255]);
     }
 }

@@ -14,6 +14,8 @@ BINARY = os.path.join(HERE, 'out', 'zohara-session')
 results = []
 # the VM has a virtual graphics card that draws with the host's (`ZVM_GL=1 vm.sh start`)
 GPU = bool(os.environ.get('ZVM_GL'))
+# the VM has a second virtual graphics card with a screen of its own (`ZVM_GPUS=2 vm.sh start`)
+SECOND_CARD = os.environ.get('ZVM_GPUS') == '2'
 # the environment of a program started by a test inside the running session
 ENV = ("cd /tmp/wmtest; export XDG_RUNTIME_DIR=/run/user/1000 GSK_RENDERER=cairo GDK_BACKEND=wayland NO_AT_BRIDGE=1 "
        "WAYLAND_DISPLAY=$(sudo journalctl _COMM=zohara-session --no-pager | grep -o 'ready on wayland-[0-9]*' | tail -1 "
@@ -48,6 +50,8 @@ def prepare():
     shell = os.path.join(HERE, 'out', 'zohara-shell')
     if os.path.exists(shell):
         sh('cat > /tmp/wmtest/zohara-shell && chmod 755 /tmp/wmtest/zohara-shell', open(shell, 'rb').read())
+        # the compositor's keys start it by name
+        sh('sudo install -m755 /tmp/wmtest/zohara-shell /usr/local/bin/zohara-shell')
     runner = os.path.join(HERE, 'out', 'zohara-surface-runner')
     if os.path.exists(runner):
         sh('cat > /tmp/wmtest/zohara-surface-runner && chmod 755 /tmp/wmtest/zohara-surface-runner', open(runner, 'rb').read())
@@ -98,6 +102,12 @@ def shot(n):
     nap(0.5)
     with contextlib.redirect_stdout(io.StringIO()):
         vm.shot(f'{SHOTS}/{n}.png')
+
+def shot_card(n, device):
+    """A picture of the screen on another graphics card (its QEMU id)."""
+    nap(0.5)
+    with contextlib.redirect_stdout(io.StringIO()):
+        vm.shot(f'{SHOTS}/{n}.png', device)
 
 def check(name, ok, info=''):
     results.append(bool(ok))

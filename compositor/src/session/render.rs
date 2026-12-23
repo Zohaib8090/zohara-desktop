@@ -12,12 +12,15 @@
 mod desktop;
 mod fullscreen;
 mod lock;
+mod pick;
 mod pointer;
+pub mod rounded;
+use rounded::Shade;
 mod wallpaper;
 
 use smithay::{
     backend::renderer::{
-        ImportAll, ImportMem, Renderer,
+        ImportAll, ImportMem,
         element::{
             memory::MemoryRenderBufferRenderElement, solid::SolidColorRenderElement, surface::WaylandSurfaceRenderElement,
             utils::RescaleRenderElement,
@@ -35,11 +38,12 @@ pub fn background(state: &State) -> [f32; 4] {
 }
 
 smithay::backend::renderer::element::render_elements! {
-    pub Elements<R> where R: ImportAll + ImportMem;
+    pub Elements<R> where R: ImportAll + ImportMem + Shade;
     // the pointer, button signs and window titles
     Picture=MemoryRenderBufferRenderElement<R>,
     Solid=SolidColorRenderElement,
     Surface=WaylandSurfaceRenderElement<R>,
+    Rounded=rounded::Rounded<R>,
     Wallpaper=RescaleRenderElement<MemoryRenderBufferRenderElement<R>>,
 }
 
@@ -76,13 +80,21 @@ impl<'a> Screen<'a> {
 /// Everything to draw on `output`, front to back.
 pub fn elements<R>(renderer: &mut R, state: &State, output: &Output, with_pointer: bool) -> Drawn<R>
 where
-    R: Renderer + ImportAll + ImportMem,
+    R: rounded::Shade + ImportAll + ImportMem,
     R::TextureId: Clone + Send + 'static,
 {
     let mut out = Vec::new();
     let Some(screen) = Screen::of(state, output) else { return out };
     if with_pointer {
         pointer::draw(renderer, state, &screen, &mut out);
+    }
+    // the shade and outline of a part of the screen being chosen
+    if !state.lock.locked {
+        pick::draw(state, &screen, &mut out);
+    }
+    // the window menu is above everything but the pointer (it is closed when the screen locks)
+    if !state.lock.locked {
+        crate::frame::draw_menu(renderer, state, &screen, &mut out);
     }
     // locked: the lock program and nothing else
     if state.lock.locked {

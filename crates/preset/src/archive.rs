@@ -5,6 +5,8 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use quick_xml::Reader;
+use quick_xml::events::{BytesStart, Event};
 use shell_model::preset::Preset;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
@@ -265,40 +267,7 @@ fn validate_image_bytes(name: &str, bytes: &[u8]) -> Result<(), ArchiveError> {
     } else if lower.ends_with(".svg") {
         let text = std::str::from_utf8(bytes)
             .map_err(|_| ArchiveError::Rejected(format!("{name} is not valid UTF-8 SVG")))?;
-        let lower_svg = text.to_ascii_lowercase();
-        if !lower_svg.contains("<svg") {
-            return Err(ArchiveError::Rejected(format!(
-                "{name} does not contain an <svg> element"
-            )));
-        }
-        let sanitized = lower_svg
-            .replace("http://www.w3.org/2000/svg", "")
-            .replace("http://www.w3.org/1999/xlink", "");
-        for forbidden in [
-            "<script",
-            "<foreignobject",
-            "javascript:",
-            "data:",
-            "http://",
-            "https://",
-            "file://",
-            "ftp://",
-            "href=\"//",
-            "href='//",
-        ] {
-            if sanitized.contains(forbidden) {
-                return Err(ArchiveError::Rejected(format!(
-                    "{name} contains forbidden SVG construct {forbidden:?}"
-                )));
-            }
-        }
-        // Reject any inline event-handler attributes (on<name>=).
-        if has_svg_event_handler(&sanitized) {
-            return Err(ArchiveError::Rejected(format!(
-                "{name} contains forbidden SVG event handler attribute"
-            )));
-        }
-        Ok(())
+        validate_svg_xml(name, text)
     } else {
         Err(ArchiveError::Rejected(format!(
             "{name} has unsupported asset extension; only PNG, JPEG, or SVG are allowed"
@@ -306,30 +275,251 @@ fn validate_image_bytes(name: &str, bytes: &[u8]) -> Result<(), ArchiveError> {
     }
 }
 
-fn has_svg_event_handler(lower_svg: &str) -> bool {
-    let bytes = lower_svg.as_bytes();
-    for i in 0..bytes.len() {
-        if i + 3 < bytes.len() && &bytes[i..i + 2] == b"on" {
-            let prev_is_delim =
-                i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'<';
-            if !prev_is_delim {
-                continue;
+const ALLOWED_SVG_ELEMENTS: &[&str] = &[
+    "svg",
+    "g",
+    "defs",
+    "symbol",
+    "title",
+    "desc",
+    "path",
+    "rect",
+    "circle",
+    "ellipse",
+    "line",
+    "polyline",
+    "polygon",
+    "lineargradient",
+    "radialgradient",
+    "stop",
+    "clippath",
+    "mask",
+];
+
+const ALLOWED_SVG_ATTRS: &[&str] = &[
+    "xmlns",
+    "id",
+    "class",
+    "viewbox",
+    "width",
+    "height",
+    "x",
+    "y",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
+    "d",
+    "points",
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "stroke",
+    "stroke-width",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-opacity",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "opacity",
+    "transform",
+    "gradientunits",
+    "gradienttransform",
+    "spreadmethod",
+    "offset",
+    "stop-color",
+    "stop-opacity",
+    "clip-path",
+    "clip-rule",
+    "mask",
+    "preserveaspectratio",
+    "version",
+    "baseprofile",
+];
+
+fn local_name_lower(raw: &[u8]) -> Result<String, ArchiveError> {
+    let s = std::str::from_utf8(raw)
+        .map_err(|_| ArchiveError::Rejected("non-UTF-8 XML name in SVG".into()))?;
+    let local = s.rsplit(':').next().unwrap_or(s);
+    Ok(local.to_ascii_lowercase())
+}
+
+fn validate_svg_start(
+    name: &str,
+    e: &BytesStart<'_>,
+    is_root: bool,
+) -> Result<String, ArchiveError> {
+    let elem = local_name_lower(e.name().as_ref())?;
+    if is_root && elem != "svg" {
+        return Err(ArchiveError::Rejected(format!(
+            "{name} root element must be <svg>, got <{elem}>"
+        )));
+    }
+    if !ALLOWED_SVG_ELEMENTS.contains(&elem.as_str()) {
+        return Err(ArchiveError::Rejected(format!(
+            "{name} contains disallowed SVG element <{elem}>"
+        )));
+    }
+
+    for attr_res in e.attributes() {
+        let attr = attr_res.map_err(|err| {
+            ArchiveError::Rejected(format!("{name} has malformed SVG attribute: {err}"))
+        })?;
+        let raw_key = std::str::from_utf8(attr.key.as_ref())
+            .map_err(|_| ArchiveError::Rejected(format!("{name} has non-UTF-8 attribute name")))?
+            .to_ascii_lowercase();
+        let local_key = local_name_lower(attr.key.as_ref())?;
+
+        if local_key.starts_with("on") {
+            return Err(ArchiveError::Rejected(format!(
+                "{name} contains disallowed event attribute {local_key:?}"
+            )));
+        }
+
+        let is_xmlns = raw_key == "xmlns" || raw_key.starts_with("xmlns:");
+        if !is_xmlns && !ALLOWED_SVG_ATTRS.contains(&local_key.as_str()) {
+            return Err(ArchiveError::Rejected(format!(
+                "{name} contains disallowed SVG attribute {raw_key:?}"
+            )));
+        }
+
+        let decoded = attr
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .map_err(|err| {
+                ArchiveError::Rejected(format!("{name} has invalid entity in attribute: {err}"))
+            })?
+            .to_ascii_lowercase();
+
+        if is_xmlns {
+            if decoded != "http://www.w3.org/2000/svg" && decoded != "http://www.w3.org/1999/xlink"
+            {
+                return Err(ArchiveError::Rejected(format!(
+                    "{name} has disallowed XML namespace {decoded:?}"
+                )));
             }
-            let mut j = i + 2;
-            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
-                j += 1;
+            continue;
+        }
+
+        for bad in [
+            "javascript:",
+            "data:",
+            "http:",
+            "https:",
+            "file:",
+            "ftp:",
+            "//",
+        ] {
+            if decoded.contains(bad) {
+                return Err(ArchiveError::Rejected(format!(
+                    "{name} contains disallowed URI/scheme {bad:?} in attribute {raw_key:?}"
+                )));
             }
-            if j > i + 2 {
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'=' {
-                    return true;
-                }
+        }
+
+        // Only local fragment references url(#id) are allowed in presentation attributes.
+        if let Some(rest) = decoded.split("url(").nth(1) {
+            let inner = rest
+                .split(')')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches(&['\'', '"'][..]);
+            if !inner.starts_with('#') {
+                return Err(ArchiveError::Rejected(format!(
+                    "{name} contains non-local url() reference in {raw_key:?}"
+                )));
             }
         }
     }
-    false
+
+    Ok(elem)
+}
+
+fn validate_svg_xml(name: &str, text: &str) -> Result<(), ArchiveError> {
+    let mut reader = Reader::from_str(text);
+    reader.config_mut().check_end_names = true;
+
+    let mut seen_root = false;
+    let mut stack: Vec<String> = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let elem = validate_svg_start(name, &e, !seen_root)?;
+                seen_root = true;
+                stack.push(elem);
+            }
+            Ok(Event::Empty(e)) => {
+                validate_svg_start(name, &e, !seen_root)?;
+                seen_root = true;
+            }
+            Ok(Event::End(e)) => {
+                let elem = local_name_lower(e.name().as_ref())?;
+                if stack.pop().as_deref() != Some(elem.as_str()) {
+                    return Err(ArchiveError::Rejected(format!(
+                        "{name} has mismatched closing tag </{elem}>"
+                    )));
+                }
+            }
+            Ok(Event::Text(e)) => {
+                let decoded = e.decode().map_err(|err| {
+                    ArchiveError::Rejected(format!("{name} has invalid XML text: {err}"))
+                })?;
+                if !decoded.trim().is_empty() {
+                    let parent = stack.last().map(String::as_str).unwrap_or("");
+                    if parent != "title" && parent != "desc" {
+                        return Err(ArchiveError::Rejected(format!(
+                            "{name} contains unexpected text content inside <{parent}>"
+                        )));
+                    }
+                }
+            }
+            Ok(Event::Decl(_) | Event::Comment(_)) => {}
+            Ok(Event::CData(_)) => {
+                return Err(ArchiveError::Rejected(format!(
+                    "{name} contains disallowed CDATA section"
+                )));
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(ArchiveError::Rejected(format!(
+                    "{name} contains disallowed DOCTYPE declaration"
+                )));
+            }
+            Ok(Event::PI(_)) => {
+                return Err(ArchiveError::Rejected(format!(
+                    "{name} contains disallowed XML processing instruction"
+                )));
+            }
+            Ok(Event::GeneralRef(e)) => {
+                let ref_name = std::str::from_utf8(e.as_ref()).unwrap_or("");
+                if !matches!(ref_name, "lt" | "gt" | "amp" | "quot" | "apos")
+                    && !ref_name.starts_with('#')
+                {
+                    return Err(ArchiveError::Rejected(format!(
+                        "{name} contains disallowed XML entity &{ref_name};"
+                    )));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => {
+                return Err(ArchiveError::Rejected(format!(
+                    "{name} is not valid XML: {err}"
+                )));
+            }
+        }
+    }
+
+    if !seen_root || !stack.is_empty() {
+        return Err(ArchiveError::Rejected(format!(
+            "{name} does not contain a complete <svg> document"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -422,13 +612,20 @@ recommended = true
         {
             let f = File::create(&zip_path).unwrap();
             let mut w = ZipWriter::new(f);
+            w.start_file("preset.toml", SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(SAMPLE_TOML.as_bytes()).unwrap();
             w.start_file("../escape.txt", SimpleFileOptions::default())
                 .unwrap();
             w.write_all(b"pwned").unwrap();
             w.finish().unwrap();
         }
         let err = import_zpreset(&zip_path, &dir.join("out")).unwrap_err();
-        assert!(matches!(err, ArchiveError::Rejected(_)));
+        let msg = err.to_string();
+        assert!(
+            matches!(err, ArchiveError::Rejected(_)) && msg.contains("unsafe path component"),
+            "expected unsafe path component rejection, got: {msg}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -439,13 +636,23 @@ recommended = true
         {
             let f = File::create(&zip_path).unwrap();
             let mut w = ZipWriter::new(f);
-            let opts = SimpleFileOptions::default().unix_permissions(0o120777);
-            w.start_file("assets/wall.png", opts).unwrap();
-            w.write_all(b"/etc/passwd").unwrap();
+            w.start_file("preset.toml", SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(SAMPLE_TOML.as_bytes()).unwrap();
+            w.add_symlink(
+                "assets/wall.png",
+                "/etc/passwd",
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
             w.finish().unwrap();
         }
         let err = import_zpreset(&zip_path, &dir.join("out")).unwrap_err();
-        assert!(matches!(err, ArchiveError::Rejected(_)));
+        let msg = err.to_string();
+        assert!(
+            matches!(err, ArchiveError::Rejected(_)) && msg.contains("symlink"),
+            "expected symlink rejection, got: {msg}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -456,6 +663,9 @@ recommended = true
         {
             let f = File::create(&zip_path).unwrap();
             let mut w = ZipWriter::new(f);
+            w.start_file("preset.toml", SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(SAMPLE_TOML.as_bytes()).unwrap();
             for i in 0..=MAX_ARCHIVE_FILES {
                 w.start_file(format!("assets/f{i}.png"), SimpleFileOptions::default())
                     .unwrap();
@@ -464,7 +674,11 @@ recommended = true
             w.finish().unwrap();
         }
         let err = import_zpreset(&zip_path, &dir.join("out")).unwrap_err();
-        assert!(matches!(err, ArchiveError::Rejected(_)));
+        let msg = err.to_string();
+        assert!(
+            matches!(err, ArchiveError::Rejected(_)) && msg.contains("entries"),
+            "expected entry-count rejection, got: {msg}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -484,28 +698,96 @@ recommended = true
             w.finish().unwrap();
         }
         let err = import_zpreset(&zip_path, &dir.join("out")).unwrap_err();
-        assert!(matches!(err, ArchiveError::Rejected(_)));
+        let msg = err.to_string();
+        assert!(
+            matches!(err, ArchiveError::Rejected(_)) && msg.contains("not a valid PNG"),
+            "expected invalid PNG rejection, got: {msg}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn p3_rejects_svg_with_script_or_external_ref() {
-        let dir = temp_dir("badsvg");
-        let zip_path = dir.join("badsvg.zpreset");
-        {
-            let f = File::create(&zip_path).unwrap();
-            let mut w = ZipWriter::new(f);
-            w.start_file("preset.toml", SimpleFileOptions::default())
-                .unwrap();
-            w.write_all(SAMPLE_TOML.as_bytes()).unwrap();
-            w.start_file("assets/icon.svg", SimpleFileOptions::default())
-                .unwrap();
-            w.write_all(b"<svg><script>alert(1)</script></svg>")
-                .unwrap();
-            w.finish().unwrap();
+        let payloads: &[(&str, &[u8])] = &[
+            ("script", b"<svg><script>alert(1)</script></svg>"),
+            (
+                "doctype-xxe",
+                b"<!DOCTYPE svg [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><svg>&xxe;</svg>",
+            ),
+            (
+                "cdata",
+                b"<svg><g><![CDATA[<script>alert(1)</script>]]></g></svg>",
+            ),
+            (
+                "style-element",
+                b"<svg><style>@import 'evil.css';</style></svg>",
+            ),
+            ("image-element", b"<svg><image href=\"/etc/passwd\"/></svg>"),
+            (
+                "use-element",
+                b"<svg><use href=\"#x\"/></svg>",
+            ),
+            (
+                "non-svg-root",
+                b"<html><svg xmlns=\"http://www.w3.org/2000/svg\"></svg></html>",
+            ),
+            (
+                "entity-encoded-url-in-fill",
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect fill=\"url(&#104;ttps://evil.example/a)\"/></svg>",
+            ),
+        ];
+
+        for (label, svg) in payloads {
+            let dir = temp_dir(&format!("badsvg-{label}"));
+            let zip_path = dir.join("badsvg.zpreset");
+            {
+                let f = File::create(&zip_path).unwrap();
+                let mut w = ZipWriter::new(f);
+                w.start_file("preset.toml", SimpleFileOptions::default())
+                    .unwrap();
+                w.write_all(SAMPLE_TOML.as_bytes()).unwrap();
+                w.start_file("assets/icon.svg", SimpleFileOptions::default())
+                    .unwrap();
+                w.write_all(svg).unwrap();
+                w.finish().unwrap();
+            }
+            let err = import_zpreset(&zip_path, &dir.join("out")).unwrap_err();
+            assert!(
+                matches!(err, ArchiveError::Rejected(_)),
+                "payload '{label}' must be rejected, got: {err}"
+            );
+            let _ = fs::remove_dir_all(&dir);
         }
-        let err = import_zpreset(&zip_path, &dir.join("out")).unwrap_err();
-        assert!(matches!(err, ArchiveError::Rejected(_)));
+    }
+
+    #[test]
+    fn p3_accepts_safe_svg_with_shapes_and_local_gradient() {
+        let dir = temp_dir("goodsvg");
+        let src = dir.join("src");
+        fs::create_dir_all(src.join("assets")).unwrap();
+        fs::write(src.join("preset.toml"), SAMPLE_TOML).unwrap();
+        fs::write(src.join("assets/wall.png"), png_bytes()).unwrap();
+        fs::write(
+            src.join("assets/icon.svg"),
+            br##"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <title>Safe Icon</title>
+  <defs>
+    <linearGradient id="g1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#4c8dff"/>
+      <stop offset="100%" stop-color="#1c5bd8"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="20" height="20" rx="4" fill="url(#g1)"/>
+  <path d="M6 12 L18 12" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+</svg>"##,
+        )
+        .unwrap();
+
+        let z = dir.join("good.zpreset");
+        export_zpreset(&src, &z).unwrap();
+        let (preset, _) = import_zpreset(&z, &dir.join("imported")).unwrap();
+        assert_eq!(preset.meta.id, "archive-test");
         let _ = fs::remove_dir_all(&dir);
     }
 }

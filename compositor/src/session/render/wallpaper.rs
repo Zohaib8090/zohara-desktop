@@ -3,7 +3,7 @@
 
 use smithay::{
     backend::renderer::{
-        ImportAll, ImportMem, Renderer,
+        ImportAll, ImportMem,
         element::{Element, Kind, memory::MemoryRenderBufferRenderElement, utils::RescaleRenderElement},
     },
     utils::{Physical, Point, Rectangle, Scale},
@@ -14,7 +14,7 @@ use crate::state::State;
 
 pub fn draw<R>(renderer: &mut R, state: &State, screen: &Screen, out: &mut Drawn<R>)
 where
-    R: Renderer + ImportAll + ImportMem,
+    R: crate::render::rounded::Shade + ImportAll + ImportMem,
     R::TextureId: Clone + Send + 'static,
 {
     let (w, h) = (screen.pixels.w, screen.pixels.h);

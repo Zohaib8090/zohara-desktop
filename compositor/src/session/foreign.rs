@@ -62,7 +62,7 @@ pub struct Foreign {
 impl Foreign {
     pub fn new(dh: &DisplayHandle) -> Self {
         dh.create_global::<State, ZwlrForeignToplevelManagerV1, _>(3, ManagerGlobal);
-        Self { list: ForeignToplevelListState::new::<State>(dh), managers: Vec::new(), entries: Vec::new() }
+        Self { list: ForeignToplevelListState::new_with_filter::<State>(dh, crate::x11::may_use), managers: Vec::new(), entries: Vec::new() }
     }
 }
 
@@ -134,7 +134,7 @@ impl State {
             title,
             app_id,
             maximized: mode == Mode::Maximized,
-            minimized: !shown,
+            minimized: self.minimized.contains(window),
             // what the window itself was told: it stays active while a bar or launcher borrows the keyboard
             activated: shown && window.toplevel().is_some_and(|t| t.with_pending_state(|s| s.states.contains(xdg_toplevel::State::Activated))),
             fullscreen: mode == Mode::Fullscreen,
@@ -160,6 +160,7 @@ impl State {
             .space
             .elements()
             .chain(self.minimized.iter())
+            .chain(self.parked.iter())
             // a window is listed once it has something to show
             .filter(|w| w.toplevel().is_some_and(|t| t.alive() && windows::has_picture(t.wl_surface())))
             .filter_map(|w| self.window_info(w))
@@ -178,8 +179,8 @@ impl State {
         }
 
         for (surface, mut info) in now {
-            // a minimised window stays on the screen it was on
-            if info.minimized {
+            // a window that is off the screens stays on the one it was on
+            if info.minimized || self.parked.iter().any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &surface)) {
                 let before = self.foreign.entries.iter().find(|e| e.surface == surface).and_then(|e| e.info.output.clone());
                 if let Some(before) = before.filter(|b| self.space.outputs().any(|o| o == b)) {
                     info.output = Some(before);
@@ -233,6 +234,10 @@ impl GlobalDispatch2<ZwlrForeignToplevelManagerV1, State> for ManagerGlobal {
             }
         }
         state.foreign.managers.push(made);
+    }
+
+    fn can_view(&self, client: &Client) -> bool {
+        crate::x11::may_use(client)
     }
 }
 

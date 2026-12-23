@@ -60,6 +60,7 @@ impl State {
     /// A key, movement or touch.
     pub fn someone_is_here(&mut self) {
         self.idle.last_input = Instant::now();
+        self.forget_idle_suspend();
         let seat = self.seat.clone();
         self.idle.notifier.notify_activity(&seat);
         if self.idle.screens_off {
@@ -69,8 +70,18 @@ impl State {
         }
     }
 
+    /// Time that must not count: nothing of what is done elsewhere is seen here.
+    pub fn not_idle(&mut self) {
+        self.idle.last_input = Instant::now();
+    }
+
+    /// How long since a key, movement or touch (or since a program stopped keeping the screen on).
+    pub fn idle_for(&self) -> Duration {
+        self.idle.last_input.elapsed()
+    }
+
     /// Whether a program that is on the screen asks for it to stay on. Hidden programs do not count.
-    fn kept_awake(&self) -> bool {
+    pub fn kept_awake(&self) -> bool {
         // behind the lock nothing is on the screen
         if self.lock.locked {
             return false;
@@ -105,6 +116,7 @@ impl State {
                 #[cfg(feature = "drm")]
                 state.screens_off();
             }
+            state.idle_suspend();
             TimeoutAction::ToDuration(LOOK)
         });
         if let Err(e) = added {

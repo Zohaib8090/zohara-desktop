@@ -4,5 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+adapter-kwin = { path = "../../crates/adapter-kwin" }
+
 [lints]
 workspace = true

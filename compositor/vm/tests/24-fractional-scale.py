@@ -13,7 +13,7 @@ try:
     click(*at(392, 220)); typ('a'); check("a click lands where it points", last('two', 'text').endswith('a'), last('two', 'text'))
     key('meta_l', 'up'); s = state('two'); check("maximised fills the smaller desktop", s.get('max') and (s['w'], s['h']) == (1024, 640), s)
     key('meta_l', 'down'); key('meta_l', 'left'); s = state('two'); check("half a screen", (s['w'], s['h']) == (512, 640), s)
-    key('meta_l', 'down')
+    key('meta_l', 'down'); key('meta_l', 'down')   # the bottom quarter, then not snapped
     click(*at(158, 115)); shot('202-menu'); check("menus open at this size", last('two', 'menu visible').endswith('True'), last('two', 'menu visible'))
     click(*at(900, 500))
     finger('tap %d %d' % at(392, 220)); typ('b'); check("touch lands where it points", last('two', 'text').endswith('b'), last('two', 'text'))

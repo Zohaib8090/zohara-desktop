@@ -59,5 +59,5 @@ check("maximised under the bar", state(who).get('h') == 756, (state('one'), stat
 sh("pkill -f 'bar.py bar'"); nap(2); s = state(who); shot('23-nobar')
 check("window grows when the bar goes", s.get('max') and s['h'] == 800, s)
 check("session still running", sh('systemctl is-active zt').strip() == 'active')
-errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i -E 'panic|protocol error|error' | grep -v 'event processing lagging' | tail -5")
+errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i -E 'panic|protocol error|error' | grep -v -e 'event processing lagging' -e ' sudo\\[' | tail -5")
 check("no panics or errors in the session log", errs.strip() == '', errs)

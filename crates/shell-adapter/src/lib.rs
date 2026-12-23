@@ -81,6 +81,9 @@ pub struct AppEntry {
 pub trait AppsService: Send + Sync {
     fn list_apps(&self) -> Vec<AppEntry>;
     fn launch(&self, id: &AppId) -> AdapterResult<()>;
+    /// Which graphics card each app prefers, by app id: "auto", "hybrid", "intel" or "nvidia". Replaces what was set
+    /// before; a service that cannot start apps in a chosen way ignores it.
+    fn set_gpu_preferences(&self, _preferences: std::collections::BTreeMap<String, String>) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -8,8 +8,10 @@ license.workspace = true
 ui-sizes = { path = "../ui-sizes" }
 shell-model = { path = "../shell-model" }
 shell-adapter = { path = "../shell-adapter" }
+quick-xml = "0.41.0"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = { version = "0.8.23", features = ["parse", "display"] }
+toml_edit = "0.22.27"
 zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
 
 [lints]

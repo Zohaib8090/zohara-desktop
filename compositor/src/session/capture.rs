@@ -40,8 +40,9 @@ pub struct Capture {
 }
 
 fn may_capture(client: &Client) -> bool {
-    std::env::var_os("ZOHARA_ALLOW_CAPTURE").is_some_and(|v| v == "1")
-        || client.get_data::<ClientState>().is_some_and(|c| c.privileged)
+    crate::x11::may_use(client)
+        && (std::env::var_os("ZOHARA_ALLOW_CAPTURE").is_some_and(|v| v == "1")
+            || client.get_data::<ClientState>().is_some_and(|c| c.privileged))
 }
 
 impl Capture {
@@ -83,6 +84,18 @@ impl State {
             let _ = output;
             false
         }
+    }
+
+    /// Starts `ZOHARA_SCREEN_PROGRAM` (`kanshi`, say): one program with its arguments, on a connection that may arrange
+    /// the screens. Like the other such commands it cannot be set in the settings file.
+    #[cfg(feature = "drm")]
+    pub fn start_screen_program(&mut self) {
+        let command = std::env::var("ZOHARA_SCREEN_PROGRAM").unwrap_or_default();
+        let mut words = command.split_whitespace();
+        let Some(program) = words.next() else { return };
+        let mut command = std::process::Command::new(program);
+        command.args(words);
+        self.spawn_on_own_connection(command, ClientState { screen_program: true, ..Default::default() }, false, "start the screen program");
     }
 
     /// Starts a program that may read the screen. `command` is that one program and its arguments, or the built-in
@@ -142,7 +155,6 @@ impl ImageCopyCaptureHandler for State {
         Some(BufferConstraints {
             size,
             shm: vec![wl_shm::Format::Xrgb8888, wl_shm::Format::Argb8888],
-            #[cfg(feature = "drm")]
             dma: None,
         })
     }

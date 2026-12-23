@@ -1,7 +1,7 @@
 //! The lock program's surface. While locked it is the only thing drawn besides the pointer.
 
 use smithay::backend::renderer::{
-    ImportAll, ImportMem, Renderer,
+    ImportAll, ImportMem,
     element::{
         Kind,
         surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
@@ -13,7 +13,7 @@ use crate::state::State;
 
 pub fn draw<R>(renderer: &mut R, state: &State, screen: &Screen, out: &mut Drawn<R>)
 where
-    R: Renderer + ImportAll + ImportMem,
+    R: crate::render::rounded::Shade + ImportAll + ImportMem,
     R::TextureId: Clone + Send + 'static,
 {
     let Some(surface) = state.lock_surface_on(screen.output) else { return };

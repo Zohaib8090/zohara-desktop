@@ -8,8 +8,10 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
 shell-model = { path = "../shell-model" }
 shell-adapter = { path = "../shell-adapter" }
+toml = { version = "0.8.23", features = ["parse", "display"] }
 wayland-client = "0.31"
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 

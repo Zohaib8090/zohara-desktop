@@ -2,8 +2,8 @@
 
 use std::{process::Command, time::Duration};
 
+use smithay::utils::{Logical, Rectangle};
 use smithay::{
-    input::keyboard::XkbConfig,
     output::Scale,
     reexports::calloop::timer::{TimeoutAction, Timer},
 };
@@ -11,12 +11,15 @@ use smithay::{
 use crate::{config, state::State};
 
 /// What Print Screen runs. The connection that may read the screen arrives as standard input; the script moves it to
-/// descriptor 3 and gives it to `grim` alone.
+/// descriptor 3 and gives it to `grim` alone. The picture then goes on the clipboard over an ordinary connection
+/// (`ZOHARA_DISPLAY`), with the privileged one closed first: `wl-copy` stays running.
 const SCREENSHOT: &str = "exec 3<&0 0</dev/null\n\
 d=\"$HOME/Pictures/Screenshots\"\n\
 mkdir -p \"$d\" 3<&- || exit 1\n\
 f=\"$d/Screenshot $(date '+%Y-%m-%d %H-%M-%S' 3<&-).png\"\n\
-WAYLAND_SOCKET=3 exec grim \"$f\"";
+WAYLAND_SOCKET=3 grim ${1:+-g \"$1\"} \"$f\" || exit 1\n\
+exec 3<&-\n\
+command -v wl-copy >/dev/null && WAYLAND_DISPLAY=\"$ZOHARA_DISPLAY\" exec wl-copy --type image/png < \"$f\"";
 
 /// How often the file is looked at.
 const LOOK: Duration = Duration::from_secs(1);
@@ -73,18 +76,23 @@ impl State {
     /// screen is not handed to anything else. It cannot be set in the settings file, which any program of this person
     /// could write.
     /// The second value: whether the command passes the connection on itself (the built-in script does).
-    pub fn screenshot_command(&self) -> (Command, bool) {
+    pub fn screenshot_command(&self, part: Option<Rectangle<i32, Logical>>) -> (Command, bool) {
+        // the way grim is told a part of the screen; a program of one's own finds it in `ZOHARA_REGION`
+        let part = part.map(|r| format!("{},{} {}x{}", r.loc.x, r.loc.y, r.size.w, r.size.h));
         let own = std::env::var("ZOHARA_SCREENSHOT").ok();
         let mut words = own.as_deref().unwrap_or_default().split_whitespace();
         match words.next() {
             Some(program) => {
                 let mut c = Command::new(program);
                 c.args(words);
+                if let Some(part) = &part {
+                    c.env("ZOHARA_REGION", part);
+                }
                 (c, false)
             }
             None => {
                 let mut c = Command::new("sh");
-                c.arg("-c").arg(SCREENSHOT);
+                c.arg("-c").arg(SCREENSHOT).arg("sh").args(part).env("ZOHARA_DISPLAY", &self.socket_name);
                 (c, true)
             }
         }
@@ -95,32 +103,17 @@ impl State {
         let k = self.config.keyboard.clone();
         let keyboard = self.seat.get_keyboard().unwrap();
         keyboard.change_repeat_info(k.repeat_rate, k.repeat_delay);
-        // an empty layout means the system's own (XKB_DEFAULT_LAYOUT)
-        let xkb = XkbConfig {
-            layout: &k.layout,
-            variant: &k.variant,
-            options: (!k.options.is_empty()).then(|| k.options.clone()),
-            ..Default::default()
-        };
-        if let Err(e) = keyboard.set_xkb_config(self, xkb) {
-            eprintln!("zohara-session: this keyboard layout is not known, the old one stays: {e}");
-        }
+        self.apply_keyboard_layout();
         // the screens; a window's place follows through the change of layout
         if !self.on_real_screen() {
             return;
         }
-        let scale = self.scale();
-        let outputs: Vec<_> = self.space.outputs().cloned().collect();
-        for output in outputs {
-            if output.current_scale().fractional_scale() != scale {
-                output.change_current_state(None, None, Some(output_scale(scale)), None);
-                smithay::desktop::layer_map_for_output(&output).arrange();
-                self.tell_scale(&output);
-            }
-        }
-        self.pointer_to(self.pointer_location, smithay::backend::input::InputTime::now());
         #[cfg(feature = "drm")]
-        self.configure_devices();
+        {
+            self.settings_screens();
+            self.pointer_to(self.pointer_location, smithay::backend::input::InputTime::now());
+            self.configure_devices();
+        }
     }
 }
 

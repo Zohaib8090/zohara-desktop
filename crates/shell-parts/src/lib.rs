@@ -5,6 +5,7 @@
 
 pub mod icons;
 pub mod start_menu;
+mod status;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -37,6 +38,12 @@ pub struct PartContext {
     pub sizes: BarSizes,
     /// On a bar at the left or right side.
     pub vertical: bool,
+    /// Opens or closes the list of notifications.
+    pub on_notifications_click: Option<Rc<dyn Fn()>>,
+    /// Opens or closes quick settings.
+    pub on_quick_settings_click: Option<Rc<dyn Fn()>>,
+    /// How many notifications are kept.
+    pub notification_count: Option<Rc<Cell<usize>>>,
     /// The room across the bar, in points; icons are never larger, so the bar keeps its thickness. 0 = unknown.
     pub room: i32,
 }
@@ -112,6 +119,11 @@ pub fn build_part_with_context(spec: &PartSpec, ctx: &PartContext) -> Widget {
         PartSpec::Separator => build_separator(ctx.vertical),
         PartSpec::Tray { .. } => build_tray_placeholder(ctx),
         PartSpec::Island { .. } => build_island(ctx),
+        PartSpec::Notifications { show_count } => build_notifications(*show_count, ctx),
+        PartSpec::QuickSettings { .. } => status::build(status::Shown::all(), ctx),
+        PartSpec::Volume { .. } => status::build(status::Shown::volume(), ctx),
+        PartSpec::Network { .. } => status::build(status::Shown::network(), ctx),
+        PartSpec::Battery { .. } => status::build(status::Shown::battery(), ctx),
         PartSpec::Dock { apps, .. } => build_dock(apps, ctx),
         // All other parts get a compact placeholder so the bar stays usable.
         _ => build_generic_placeholder(part_type_name(spec), ctx.vertical),
@@ -159,6 +171,7 @@ fn build_clock(use_24h: bool, fixed: Option<&str>, vertical: bool) -> Widget {
     let label = Label::new(None);
     label.add_css_class("zohara-clock");
     label.set_justify(gtk4::Justification::Center);
+    calendar_on_click(&label);
 
     if let Some(fixed_text) = fixed {
         label.set_text(fixed_text);
@@ -197,6 +210,33 @@ fn build_clock(use_24h: bool, fixed: Option<&str>, vertical: bool) -> Widget {
     label.upcast()
 }
 
+/// A click on the clock opens this month, a second one (or a click elsewhere) closes it.
+fn calendar_on_click(label: &Label) {
+    let calendar = gtk4::Calendar::new();
+    let popover = gtk4::Popover::new();
+    popover.add_css_class("zohara-calendar");
+    popover.set_child(Some(&calendar));
+    popover.set_parent(label);
+    let click = gtk4::GestureClick::new();
+    {
+        let popover = popover.clone();
+        click.connect_released(move |_, _, _, _| {
+            if popover.is_visible() {
+                popover.popdown();
+                return;
+            }
+            // always today's month first, whatever was looked at before
+            if let Ok(now) = glib::DateTime::now_local() {
+                calendar.select_day(&now);
+            }
+            popover.popup();
+        });
+    }
+    label.add_controller(click);
+    // the popover is not the label's child to GTK, so it is let go of here
+    label.connect_destroy(move |_| popover.unparent());
+}
+
 /// Launcher button: a button that toggles the Start menu. Shows the preset's icon, else a grid sign.
 fn build_launcher_button(icon: Option<&str>, ctx: &PartContext) -> Widget {
     let btn = gtk4::Button::new();
@@ -218,7 +258,67 @@ fn build_launcher_button(icon: Option<&str>, ctx: &PartContext) -> Widget {
     btn.upcast()
 }
 
-/// Live task list synced from `ctx.windows` (or `[Tasks]` placeholder if no adapter wired).
+/// A title longer than this is cut; no bar shows more.
+const MOST_TITLE: usize = 200;
+/// How soon after reading the program list it is read again.
+const RESCAN_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A window's title as one line of plain text: a program chooses it, and line breaks in it would make the bar grow.
+fn one_line(title: &str) -> String {
+    title
+        .chars()
+        .map(|c| {
+            if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(MOST_TITLE)
+        .collect()
+}
+
+/// One window's button, kept as long as the window is there, so that a changing title does not take it from under the
+/// pointer.
+struct Task {
+    id: String,
+    shown: (String, String),
+    button: gtk4::Button,
+    content: GtkBox,
+    name: Option<Label>,
+}
+
+/// The programs found, and when they were last looked for.
+#[derive(Default)]
+struct Known {
+    apps: Vec<AppEntry>,
+    missed: HashSet<String>,
+    read: Option<std::time::Instant>,
+}
+
+impl Known {
+    /// Reads the program list again for a program not seen in it, but not more than once in a while.
+    fn look_for(&mut self, app_id: &str, ctx: &PartContext) {
+        if icons::find(&self.apps, app_id).is_some() || self.missed.contains(app_id) {
+            return;
+        }
+        if self.read.is_some_and(|at| at.elapsed() < RESCAN_AFTER) {
+            return;
+        }
+        self.apps = ctx.list_apps();
+        self.read = Some(std::time::Instant::now());
+        if icons::find(&self.apps, app_id).is_none() {
+            // names no program has do not pile up for ever
+            if self.missed.len() >= 256 {
+                self.missed.clear();
+            }
+            self.missed.insert(app_id.to_owned());
+        }
+    }
+}
+
+/// Live task list synced from `ctx.windows` (or `[Tasks]` placeholder if no adapter wired). With more windows than
+/// the bar has room for, the list scrolls; it never pushes the rest of the bar off the screen.
 fn build_task_list(ctx: &PartContext) -> Widget {
     let spacing = ctx.sizes.spacing.map_or(4, i32::from);
     let bx = GtkBox::new(ctx.direction(), spacing);
@@ -230,12 +330,11 @@ fn build_task_list(ctx: &PartContext) -> Widget {
         return bx.upcast();
     };
 
-    type WindowSig = Rc<RefCell<Option<Vec<(String, String)>>>>;
-    let last_sig: WindowSig = Rc::new(RefCell::new(None));
     let ctx = ctx.clone();
-
-    // the program list is read again only for a window of a program not seen in it before
-    let known: RefCell<(Vec<AppEntry>, HashSet<String>)> = RefCell::default();
+    let vertical = ctx.vertical;
+    let tasks: RefCell<Vec<Task>> = RefCell::default();
+    let known: RefCell<Known> = RefCell::default();
+    let last: RefCell<Option<Vec<(String, String)>>> = RefCell::default();
 
     let sync_box = move |target: &GtkBox| {
         let current: Vec<WindowInfo> = windows_ref.borrow().clone();
@@ -243,56 +342,87 @@ fn build_task_list(ctx: &PartContext) -> Widget {
             .iter()
             .map(|w| (w.id.0.clone(), w.title.clone()))
             .collect();
-        if last_sig.borrow().as_ref() == Some(&sig) {
+        if last.borrow().as_ref() == Some(&sig) {
             return;
         }
-        *last_sig.borrow_mut() = Some(sig);
+        *last.borrow_mut() = Some(sig);
 
-        while let Some(child) = target.first_child() {
-            target.remove(&child);
-        }
         let size = ctx.icon("tasks", ICON);
+        let mut tasks = tasks.borrow_mut();
+        tasks.retain(|task| {
+            let there = current.iter().any(|w| w.id.0 == task.id);
+            if !there {
+                target.remove(&task.button);
+            }
+            there
+        });
+        let mut before: Option<gtk4::Button> = None;
         for w in &current {
             let app_id = w.app_id.as_ref().map_or("", |a| a.0.as_str());
-            {
-                let mut known = known.borrow_mut();
-                if icons::find(&known.0, app_id).is_none() && known.1.insert(app_id.to_owned()) {
-                    known.0 = ctx.list_apps();
-                }
-            }
-            let known = known.borrow();
-            let title = match (w.title.as_str(), app_id) {
+            let title = one_line(match (w.title.as_str(), app_id) {
                 ("", "") => "window",
                 ("", id) => id,
                 (title, _) => title,
+            });
+            let at = match tasks.iter().position(|t| t.id == w.id.0) {
+                Some(at) => at,
+                None => {
+                    let content = GtkBox::new(Orientation::Horizontal, 6);
+                    // a side bar has room for the picture only
+                    let name = (!vertical).then(|| {
+                        let name = Label::new(None);
+                        name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                        name.set_single_line_mode(true);
+                        name.set_max_width_chars(24);
+                        name
+                    });
+                    let button = gtk4::Button::new();
+                    button.set_child(Some(&content));
+                    button.add_css_class("zohara-task-btn");
+                    if let Some(ref click_cb) = ctx.on_window_click {
+                        let cb = Rc::clone(click_cb);
+                        let wid = w.id.clone();
+                        button.connect_clicked(move |_| cb(wid.clone()));
+                    }
+                    target.append(&button);
+                    tasks.push(Task {
+                        id: w.id.0.clone(),
+                        shown: (String::new(), String::new()),
+                        button,
+                        content,
+                        name,
+                    });
+                    tasks.len() - 1
+                }
             };
-            let content = GtkBox::new(Orientation::Horizontal, 6);
-            let found = icons::find(&known.0, app_id);
-            content.append(&icons::image(
-                found.and_then(|a| a.icon.as_deref()),
-                app_id,
-                size,
-            ));
-            // a side bar has room for the picture only
-            if !ctx.vertical {
-                let name = Label::new(Some(title));
-                name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                name.set_max_width_chars(24);
-                content.append(&name);
+            let task = &mut tasks[at];
+            known.borrow_mut().look_for(app_id, &ctx);
+            let icon = icons::find(&known.borrow().apps, app_id).and_then(|a| a.icon.clone());
+            let picture = format!("{app_id}\n{}", icon.as_deref().unwrap_or_default());
+            if task.shown.1 != picture {
+                while let Some(child) = task.content.first_child() {
+                    task.content.remove(&child);
+                }
+                task.content
+                    .append(&icons::image(icon.as_deref(), app_id, size));
+                if let Some(name) = &task.name {
+                    task.content.append(name);
+                }
+                task.shown.1 = picture;
             }
-            let btn = gtk4::Button::new();
-            btn.set_child(Some(&content));
-            btn.set_tooltip_text(Some(title));
-            btn.add_css_class("zohara-task-btn");
-            if let Some(ref click_cb) = ctx.on_window_click {
-                let cb = Rc::clone(click_cb);
-                let wid = w.id.clone();
-                btn.connect_clicked(move |_| cb(wid.clone()));
+            if task.shown.0 != title {
+                if let Some(name) = &task.name {
+                    name.set_text(&title);
+                }
+                task.button.set_tooltip_text(Some(&title));
+                task.shown.0 = title;
+                if let Some(ref emit) = ctx.on_event {
+                    emit(&format!("window:{}", w.title));
+                }
             }
-            target.append(&btn);
-            if let Some(ref emit) = ctx.on_event {
-                emit(&format!("window:{}", w.title));
-            }
+            // the buttons stand in the windows' order
+            target.reorder_child_after(&task.button, before.as_ref());
+            before = Some(task.button.clone());
         }
     };
 
@@ -307,7 +437,18 @@ fn build_task_list(ctx: &PartContext) -> Widget {
         glib::ControlFlow::Continue
     });
 
-    bx.upcast()
+    let scroll = gtk4::ScrolledWindow::new();
+    // as long as its buttons where there is room, shorter and scrolling where there is not
+    let (along, never) = (gtk4::PolicyType::External, gtk4::PolicyType::Never);
+    if vertical {
+        scroll.set_policy(never, along);
+        scroll.set_propagate_natural_height(true);
+    } else {
+        scroll.set_policy(along, never);
+        scroll.set_propagate_natural_width(true);
+    }
+    scroll.set_child(Some(&bx));
+    scroll.upcast()
 }
 
 /// Flexible or fixed spacer, along the bar.
@@ -340,6 +481,51 @@ fn build_tray_placeholder(ctx: &PartContext) -> Widget {
     bx.add_css_class("zohara-tray");
     bx.append(&build_generic_placeholder("Tray", ctx.vertical));
     bx.upcast()
+}
+
+/// The button that opens the list of notifications, with how many are in it.
+fn build_notifications(show_count: bool, ctx: &PartContext) -> Widget {
+    let content = GtkBox::new(ctx.direction(), 4);
+    let name = "preferences-system-notifications-symbolic";
+    let themed = gtk4::gdk::Display::default()
+        .is_some_and(|d| gtk4::IconTheme::for_display(&d).has_icon(name));
+    if themed {
+        let icon = gtk4::Image::from_icon_name(name);
+        icon.set_pixel_size(ctx.icon("notifications", ICON));
+        content.append(&icon);
+    } else {
+        content.append(&Label::new(Some("🔔")));
+    }
+    let number = Label::new(None);
+    number.set_visible(false);
+    content.append(&number);
+
+    let button = gtk4::Button::new();
+    button.add_css_class("zohara-notifications");
+    button.set_tooltip_text(Some("Notifications"));
+    button.set_child(Some(&content));
+    if let Some(click) = ctx.on_notifications_click.clone() {
+        button.connect_clicked(move |_| click());
+    }
+    if show_count && let Some(count) = ctx.notification_count.clone() {
+        let show = move |label: &Label| {
+            let n = count.get();
+            if n > 0 && label.text() != n.to_string() {
+                label.set_text(&n.to_string());
+            }
+            label.set_visible(n > 0);
+        };
+        show(&number);
+        let weak = number.downgrade();
+        glib::timeout_add_local(std::time::Duration::from_millis(300), move || {
+            let Some(label) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            show(&label);
+            glib::ControlFlow::Continue
+        });
+    }
+    button.upcast()
 }
 
 /// Dynamic island prototype (S6): pill-shaped widget with popup and 1 Hz idle heartbeat + 60 Hz animation burst.
@@ -513,6 +699,15 @@ fn build_generic_placeholder(name: &str, vertical: bool) -> Widget {
 mod tests {
     use super::*;
     use shell_model::preset::PartSpec;
+
+    #[test]
+    fn a_title_is_one_short_line() {
+        assert_eq!(super::one_line("a\nb\tc\u{2028}d"), "a b c d");
+        assert_eq!(
+            super::one_line(&"x\n".repeat(5000)).chars().count(),
+            super::MOST_TITLE
+        );
+    }
 
     #[test]
     fn part_type_names_are_stable() {

@@ -3,9 +3,15 @@
 pub mod bar;
 mod blur_ffi;
 pub mod menu;
+pub mod notifications;
+pub mod osd;
+pub mod quick;
 
 pub use bar::{BarSurface, SurfaceEventCallback, SurfaceManager};
 pub use menu::StartMenuOverlay;
+pub use notifications::NotificationsUi;
+pub use osd::Osd;
+pub use quick::QuickSettings;
 
 use gdk4_wayland::prelude::*;
 use gtk4::prelude::*;

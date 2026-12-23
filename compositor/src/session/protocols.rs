@@ -58,8 +58,8 @@ pub struct Protocols {
 impl Protocols {
     pub fn new(dh: &DisplayHandle) -> Self {
         let primary = PrimarySelectionState::new::<State>(dh);
-        let wlr_control = wlr_data_control::DataControlState::new::<State, _>(dh, Some(&primary), |_| true);
-        let ext_control = ext_data_control::DataControlState::new::<State, _>(dh, Some(&primary), |_| true);
+        let wlr_control = wlr_data_control::DataControlState::new::<State, _>(dh, Some(&primary), crate::x11::may_use);
+        let ext_control = ext_data_control::DataControlState::new::<State, _>(dh, Some(&primary), crate::x11::may_use);
         Self {
             data_device: DataDeviceState::new::<State>(dh),
             primary,
@@ -231,7 +231,15 @@ impl XdgActivationHandler for State {
 
 impl FractionalScaleHandler for State {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        let scale = self.space.outputs().next().map(|o| o.current_scale().fractional_scale()).unwrap_or(1.0);
+        // the size of the screen its window or bar is on
+        let root = root_of(&surface);
+        let output = self.window_of(&root).and_then(|w| self.output_for(&w)).or_else(|| {
+            self.space
+                .outputs()
+                .find(|o| smithay::desktop::layer_map_for_output(o).layer_for_surface(&root, smithay::desktop::WindowSurfaceType::TOPLEVEL).is_some())
+                .cloned()
+        });
+        let scale = output.or_else(|| self.space.outputs().next().cloned()).map(|o| o.current_scale().fractional_scale()).unwrap_or(1.0);
         with_states(&surface, |states| with_fractional_scale(states, |f| f.set_preferred_scale(scale)));
     }
 }
@@ -248,16 +256,31 @@ impl PointerConstraintsHandler for State {
 }
 
 impl State {
-    /// Tells the programs on a screen the size to draw at.
-    pub fn tell_scale(&self, output: &Output) {
-        let scale = output.current_scale().fractional_scale();
-        let tell = |surface: &WlSurface, states: &smithay::wayland::compositor::SurfaceData| {
-            let _ = surface;
-            with_fractional_scale(states, |f| f.set_preferred_scale(scale));
+    /// Tells every window and bar the size of the screen it is on. Cheap when nothing changed: a program is only told
+    /// a size it has not been told.
+    pub fn tell_scales(&self) {
+        let tell = |scale: f64| {
+            move |_: &WlSurface, states: &smithay::wayland::compositor::SurfaceData| {
+                with_fractional_scale(states, |f| f.set_preferred_scale(scale));
+            }
         };
-        self.space.elements().chain(self.minimized.iter()).for_each(|w| w.with_surfaces(|s, d| tell(s, d)));
-        for layer in smithay::desktop::layer_map_for_output(output).layers() {
-            layer.with_surfaces(|s, d| tell(s, d));
+        for window in self.space.elements() {
+            let Some(output) = self.output_for(window) else { continue };
+            window.with_surfaces(tell(output.current_scale().fractional_scale()));
+        }
+        for output in self.space.outputs() {
+            for layer in smithay::desktop::layer_map_for_output(output).layers() {
+                layer.with_surfaces(tell(output.current_scale().fractional_scale()));
+            }
+        }
+    }
+
+    /// With screens of different sizes a window dragged across must be told the new one.
+    pub fn sync_scales(&self) {
+        let mut sizes = self.space.outputs().map(|o| o.current_scale().fractional_scale());
+        let Some(first) = sizes.next() else { return };
+        if sizes.any(|s| s != first) {
+            self.tell_scales();
         }
     }
 }

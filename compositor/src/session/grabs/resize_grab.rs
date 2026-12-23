@@ -177,12 +177,9 @@ impl PointerGrab<State> for ResizeSurfaceGrab {
     ) {
         handle.button(data, event);
 
-        // The button is a button code as defined in the
-        // Linux kernel's linux/input-event-codes.h header file, e.g. BTN_LEFT.
-        const BTN_LEFT: u32 = 0x110;
-
-        if !handle.current_pressed().contains(&BTN_LEFT) {
-            // No more buttons are pressed, release the grab.
+        // the button that began this: the left one, or the right one for a resize with Super held
+        if !handle.current_pressed().contains(&self.start_data.button) {
+            // it is no longer pressed, release the grab.
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
     }

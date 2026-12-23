@@ -67,11 +67,17 @@ def png_size(path):
     return struct.unpack(">II", head[16:24])
 
 
-def shot(path):
-    qmp("screendump", {"filename": path, "format": "png"})
+def shot(path, device=None):
+    """A picture of the screen; of a graphics card's screen when `device` (its QEMU id, such as "gpu2") is given."""
+    args = {"filename": path, "format": "png"}
+    if device:
+        args["device"] = device
+    qmp("screendump", args)
     time.sleep(0.3)
     w, h = png_size(path)
-    open(os.path.join(VM_DIR, "size"), "w").write(f"{w} {h}")
+    # the clicks of the tests are for the first screen, whose size is kept
+    if not device:
+        open(os.path.join(VM_DIR, "size"), "w").write(f"{w} {h}")
     print(f"{w}x{h}")
 
 

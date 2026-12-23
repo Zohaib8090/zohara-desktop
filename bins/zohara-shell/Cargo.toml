@@ -8,7 +8,9 @@ license.workspace = true
 adapter-standard = { path = "../../crates/adapter-standard" }
 adapter-kwin = { path = "../../crates/adapter-kwin" }
 gtk4 = { version = "0.11", features = ["v4_12"] }
+notifications = { path = "../../crates/notifications" }
 preset = { path = "../../crates/preset" }
+preset-ui = { path = "../../crates/preset-ui" }
 shell-adapter = { path = "../../crates/shell-adapter" }
 shell-model = { path = "../../crates/shell-model" }
 shell-parts = { path = "../../crates/shell-parts" }

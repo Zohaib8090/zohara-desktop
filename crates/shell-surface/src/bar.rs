@@ -26,6 +26,9 @@ type HookList = Rc<RefCell<Vec<Rc<dyn Fn()>>>>;
 /// Return value of `setup_autohide`: (trigger_window, hide_fn, reveal_fn).
 type AutohideResult = (ApplicationWindow, Rc<dyn Fn()>, Rc<dyn Fn()>);
 
+/// The click of the notifications button, and the number it shows.
+type NotificationsHook = (Rc<dyn Fn()>, Rc<Cell<usize>>);
+
 /// Live GTK4 layer-shell surface(s) for a single `BarConfig` (bar window + optional auto-hide trigger).
 pub struct BarSurface {
     bar_win: ApplicationWindow,
@@ -69,6 +72,10 @@ pub struct SurfaceManager {
     fixed_clock: Option<String>,
     /// Where task and dock icons come from.
     apps: Option<Rc<dyn AppsService>>,
+    /// What the notifications button does, and the number it shows.
+    notifications: Option<NotificationsHook>,
+    /// What the Wi-Fi, sound and battery button does.
+    quick_settings: Option<Rc<dyn Fn()>>,
     /// Set while something (the Start menu) needs the hiding bars to stay.
     held: Rc<Cell<bool>>,
 }
@@ -116,6 +123,8 @@ impl SurfaceManager {
             on_window_click: None,
             fixed_clock: None,
             apps: None,
+            notifications: None,
+            quick_settings: None,
             held: Rc::new(Cell::new(false)),
         }));
 
@@ -159,6 +168,18 @@ impl SurfaceManager {
     /// Give the bars the program list their icons come from.
     pub fn set_apps(&mut self, apps: Rc<dyn AppsService>) {
         self.apps = Some(apps);
+        self.rebuild();
+    }
+
+    /// Wire the notifications button: its click and the number on it.
+    pub fn set_notifications(&mut self, click: Rc<dyn Fn()>, count: Rc<Cell<usize>>) {
+        self.notifications = Some((click, count));
+        self.rebuild();
+    }
+
+    /// Wire the Wi-Fi, sound and battery button.
+    pub fn set_quick_settings(&mut self, click: Rc<dyn Fn()>) {
+        self.quick_settings = Some(click);
         self.rebuild();
     }
 
@@ -265,6 +286,9 @@ impl SurfaceManager {
             on_window_click: self.on_window_click.clone(),
             fixed_clock: self.fixed_clock.clone(),
             apps: self.apps.clone(),
+            on_notifications_click: self.notifications.as_ref().map(|n| Rc::clone(&n.0)),
+            notification_count: self.notifications.as_ref().map(|n| Rc::clone(&n.1)),
+            on_quick_settings_click: self.quick_settings.clone(),
             ..Default::default()
         };
 
@@ -394,7 +418,10 @@ fn bar_css(look: &LookConfig, bars: &[BarConfig]) -> String {
          window.zohara-bar .zohara-part-launcher-button {{ font-size: 20px; }} \
          window.vertical button {{ padding: 2px; }} \
          window.vertical button.zohara-launcher-btn {{ padding: 2px; }} \
-         window.zohara-autohide-trigger {{ background-color: rgba(0, 0, 0, 0.01); }}"
+         window.zohara-autohide-trigger {{ background-color: rgba(0, 0, 0, 0.01); }} \
+         popover.zohara-calendar > contents, popover.zohara-calendar > arrow, \
+         popover.zohara-calendar calendar {{ background-color: rgb({r}, {g}, {b}); color: {text}; \
+           border-color: rgba(127, 127, 127, 0.35); }}"
     );
     for bar in bars {
         // the id is checked when the preset is read: letters, digits and dashes
@@ -405,21 +432,25 @@ fn bar_css(look: &LookConfig, bars: &[BarConfig]) -> String {
             css.push_str(&format!(" {on}.floating {{ border-radius: {radius}px; }}"));
         }
         if let Some(text) = sizes.text {
-            let text = i32::from(text).min(most_text(bar));
+            let text = i32::from(text).min(most_text(bar, 0));
             css.push_str(&format!(" {on} {{ font-size: {text}px; }}"));
         }
         for kind in PART_NAMES {
             let Some(own) = sizes.part.get(*kind) else {
                 continue;
             };
-            if let Some(text) = own.text {
-                let text = i32::from(text).min(most_text(bar));
+            let padding = own
+                .padding
+                .map_or(0, |p| i32::from(p).min((inner(bar) - 16).max(0) / 2));
+            // the text and the padding of a part share the room across the bar; so does the bar's text with a padding
+            let text = own.text.or(sizes.text.filter(|_| padding > 0));
+            if let Some(text) = text {
+                let text = i32::from(text).min(most_text(bar, padding));
                 css.push_str(&format!(
                     " {on} .zohara-part-{kind} {{ font-size: {text}px; }}"
                 ));
             }
-            if let Some(padding) = own.padding {
-                let padding = i32::from(padding).min((inner(bar) - 16).max(0) / 2);
+            if own.padding.is_some() {
                 css.push_str(&format!(
                     " {on} .zohara-part-{kind} {{ padding: {padding}px; }}"
                 ));
@@ -452,9 +483,9 @@ fn room(bar: &BarConfig) -> i32 {
     (inner(bar) - 6).max(8)
 }
 
-/// The largest text whose line still fits across the bar.
-fn most_text(bar: &BarConfig) -> i32 {
-    (inner(bar) * 2 / 3).max(6)
+/// The largest text whose line still fits across the bar inside this much padding of its part.
+fn most_text(bar: &BarConfig, padding: i32) -> i32 {
+    ((inner(bar) - 2 * padding) * 2 / 3).max(6)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -901,9 +932,10 @@ visibility = "always"
             "{css}"
         );
         assert!(css.contains("window.zohara-bar.zohara-bar-low.floating { border-radius: 20px; }"));
+        // 18 asked for; the bar's and the part's padding leave room for 14
         assert!(
             css.contains(
-                "window.zohara-bar.zohara-bar-low .zohara-part-clock { font-size: 18px; }"
+                "window.zohara-bar.zohara-bar-low .zohara-part-clock { font-size: 14px; }"
             )
         );
         assert!(
@@ -921,7 +953,7 @@ visibility = "always"
         let bar = &mut p.bar[0];
         (bar.size, bar.sizes.padding, bar.sizes.text) = (24, Some(32), Some(48));
         assert_eq!(
-            (padding_of(bar), inner(bar), room(bar), most_text(bar)),
+            (padding_of(bar), inner(bar), room(bar), most_text(bar, 0)),
             (0, 24, 18, 16)
         );
         let css = bar_css(&p.look, &p.bar);
@@ -930,6 +962,18 @@ visibility = "always"
             "{css}"
         );
         assert!(css.contains(".zohara-part-clock { padding: 3px; }"));
+        // 40 across, a part padded by 12: its text may be 10 at most, also when the bar's text is what is set
+        let mut p = preset();
+        p.bar[0].size = 40;
+        p.bar[0].sizes.padding = Some(0);
+        p.bar[0].sizes.text = Some(30);
+        let clock = p.bar[0].sizes.part.get_mut("clock").unwrap();
+        (clock.padding, clock.text) = (Some(12), None);
+        let css = bar_css(&p.look, &p.bar);
+        assert!(
+            css.contains(".zohara-part-clock { font-size: 10px; }"),
+            "{css}"
+        );
     }
 
     #[test]

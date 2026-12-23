@@ -13,6 +13,7 @@ use smithay::{
 };
 
 use crate::{
+    config::Start,
     frame::Part,
     state::State,
 };
@@ -22,7 +23,7 @@ pub enum Mode {
     #[default]
     Normal,
     Maximized,
-    /// Half of the screen, beside another window.
+    /// Half or a quarter of the screen, beside other windows.
     Snapped(Side),
     Fullscreen,
 }
@@ -31,13 +32,96 @@ pub enum Mode {
 pub enum Side {
     Left,
     Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Side {
+    fn on_the_left(self) -> bool {
+        matches!(self, Side::Left | Side::TopLeft | Side::BottomLeft)
+    }
+
+    /// `true` the upper quarter, `false` the lower one, `None` the whole height.
+    fn upper(self) -> Option<bool> {
+        match self {
+            Side::Left | Side::Right => None,
+            Side::TopLeft | Side::TopRight => Some(true),
+            Side::BottomLeft | Side::BottomRight => Some(false),
+        }
+    }
+
+    fn of(left: bool, upper: Option<bool>) -> Self {
+        match (left, upper) {
+            (true, None) => Side::Left,
+            (false, None) => Side::Right,
+            (true, Some(true)) => Side::TopLeft,
+            (false, Some(true)) => Side::TopRight,
+            (true, Some(false)) => Side::BottomLeft,
+            (false, Some(false)) => Side::BottomRight,
+        }
+    }
+
+    /// The same height on the other side of the screen: a quarter stays a quarter.
+    pub fn moved(self, left: bool) -> Self {
+        Side::of(left, self.upper())
+    }
+
+    /// One step up: a half becomes the upper quarter, a lower quarter the half. `None`: the whole screen.
+    pub fn up(self) -> Option<Self> {
+        match self.upper() {
+            None => Some(Side::of(self.on_the_left(), Some(true))),
+            Some(false) => Some(Side::of(self.on_the_left(), None)),
+            Some(true) => None,
+        }
+    }
+
+    /// One step down: a half becomes the lower quarter, an upper quarter the half. `None`: not snapped any more.
+    pub fn down(self) -> Option<Self> {
+        match self.upper() {
+            None => Some(Side::of(self.on_the_left(), Some(false))),
+            Some(true) => Some(Side::of(self.on_the_left(), None)),
+            Some(false) => None,
+        }
+    }
 }
 
 /// How close to the edge of a screen a window must be dropped: a finger cannot be as exact as a pointer.
 const EDGE_POINTER: f64 = 2.0;
 const EDGE_FINGER: f64 = 24.0;
+/// Dropped at a side edge this close to the top or bottom, the window takes a quarter.
+const CORNER: f64 = 80.0;
 /// A window moved less than this was not meant to go anywhere.
 const MEANT: f64 = 24.0;
+
+#[derive(Clone, Copy)]
+enum DropAt {
+    Part(Side),
+    Whole,
+}
+
+/// The outline of where a dragged window would land.
+pub struct SnapHint {
+    pub rect: Option<Rectangle<i32, Logical>>,
+    pub id: smithay::backend::renderer::element::Id,
+    pub commit: smithay::backend::renderer::utils::CommitCounter,
+}
+
+impl Default for SnapHint {
+    fn default() -> Self {
+        Self { rect: None, id: smithay::backend::renderer::element::Id::new(), commit: Default::default() }
+    }
+}
+
+impl SnapHint {
+    pub fn set(&mut self, rect: Option<Rectangle<i32, Logical>>) {
+        if self.rect != rect {
+            self.rect = rect;
+            self.commit.increment();
+        }
+    }
+}
 
 /// What the compositor remembers about one window.
 #[derive(Default)]
@@ -47,8 +131,10 @@ struct Placement {
     before_fullscreen: Mode,
     /// Where the window was, and how big, before it was maximised or made full screen.
     restore: Option<Rectangle<i32, Logical>>,
-    /// Where a minimised window was.
+    /// Where a minimised window, or one on another desktop, was.
     hidden_at: Point<i32, Logical>,
+    /// The virtual desktop it is on, counted from 0.
+    desktop: usize,
     /// Whether the window has been moved fully onto the screen once its size was known.
     placed: bool,
 }
@@ -56,6 +142,25 @@ struct Placement {
 fn placement(window: &Window) -> RefMut<'_, Placement> {
     window.user_data().insert_if_missing(RefCell::<Placement>::default);
     window.user_data().get::<RefCell<Placement>>().unwrap().borrow_mut()
+}
+
+/// Changes where a window that is maximised, snapped or full screen goes back to.
+pub fn move_restore(window: &Window, change: impl FnOnce(Rectangle<i32, Logical>) -> Rectangle<i32, Logical>) {
+    let mut p = placement(window);
+    p.restore = p.restore.map(change);
+}
+
+pub fn desktop_of(window: &Window) -> usize {
+    placement(window).desktop
+}
+
+pub fn set_desktop(window: &Window, desktop: usize) {
+    placement(window).desktop = desktop;
+}
+
+/// Where the window is to come back to after it is taken off the screen.
+pub fn remember_place(window: &Window, at: Point<i32, Logical>) {
+    placement(window).hidden_at = at;
 }
 
 pub fn mode(window: &Window) -> Mode {
@@ -81,6 +186,22 @@ pub struct Hit {
 /// `value` kept between `low` and `high`; `low` wins when there is no room for both.
 fn keep_between(value: i32, low: i32, high: i32) -> i32 {
     value.min(high).max(low)
+}
+
+/// The half or quarter of `area` a snapped window takes, with `gap` around it and between neighbours.
+fn part_of(area: Rectangle<i32, Logical>, side: Side, gap: i32) -> Rectangle<i32, Logical> {
+    let width = (area.size.w - 3 * gap).max(2);
+    let left = width / 2;
+    let (x, w) = if side.on_the_left() { (area.loc.x + gap, left) } else { (area.loc.x + 2 * gap + left, width - left) };
+    let (y, h) = match side.upper() {
+        None => (area.loc.y + gap, (area.size.h - 2 * gap).max(1)),
+        Some(upper) => {
+            let height = (area.size.h - 3 * gap).max(2);
+            let top = height / 2;
+            if upper { (area.loc.y + gap, top) } else { (area.loc.y + 2 * gap + top, height - top) }
+        }
+    };
+    Rectangle::new((x, y).into(), (w, h).into())
 }
 
 /// Tells the program the size and state its window now has.
@@ -116,7 +237,7 @@ pub fn has_picture(surface: &WlSurface) -> bool {
 
 impl State {
     pub fn window_of(&self, surface: &WlSurface) -> Option<Window> {
-        self.space.elements().chain(self.minimized.iter()).find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface)).cloned()
+        self.space.elements().chain(self.minimized.iter()).chain(self.parked.iter()).find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface)).cloned()
     }
 
     fn shown(&self, window: &Window) -> bool {
@@ -227,18 +348,32 @@ impl State {
         }
     }
 
-    /// Gives the keyboard to this window and raises it. A minimised window comes back.
+    /// Puts a window that was taken off the screen back where it was.
+    pub fn map_back(&mut self, window: &Window) {
+        self.leaving.retain(|l| l.window != *window);
+        self.arrive_now(window);
+        let at = placement(window).hidden_at;
+        self.space.map_element(window.clone(), at, false);
+        if mode(window) == Mode::Normal {
+            self.keep_reachable(window);
+        } else {
+            self.fit_to_screen(window);
+        }
+    }
+
+    /// Gives the keyboard to this window and raises it. A minimised window comes back, and the desktop changes to the
+    /// window's own.
     pub fn focus_window(&mut self, window: &Window) {
+        if desktop_of(window) != self.desktop {
+            self.switch_desktop(desktop_of(window));
+            if desktop_of(window) != self.desktop {
+                return;
+            }
+        }
         self.close_menu_unless(window.toplevel().map(|t| t.wl_surface()));
         if let Some(i) = self.minimized.iter().position(|w| w == window) {
             let window = self.minimized.remove(i);
-            let at = placement(&window).hidden_at;
-            self.space.map_element(window.clone(), at, false);
-            if mode(&window) == Mode::Normal {
-                self.keep_reachable(&window);
-            } else {
-                self.fit_to_screen(&window);
-            }
+            self.map_back(&window);
         }
         self.space.raise_element(window, true);
         // while locked a window may come forward behind the lock, but the keyboard stays where it is
@@ -249,8 +384,8 @@ impl State {
         self.send_window_states();
     }
 
-    fn send_window_states(&self) {
-        self.space.elements().chain(self.minimized.iter()).for_each(|w| {
+    pub fn send_window_states(&self) {
+        self.space.elements().chain(self.minimized.iter()).chain(self.parked.iter()).for_each(|w| {
             if let Some(t) = w.toplevel() {
                 if t.is_initial_configure_sent() {
                     t.send_pending_configure();
@@ -280,7 +415,7 @@ impl State {
     pub fn focus_ground(&mut self) {
         self.close_menu_unless(None);
         if self.space.elements().next().is_none() {
-            if let Some(last) = self.minimized.last().cloned() {
+            if let Some(last) = self.minimized.iter().rev().find(|w| desktop_of(w) == self.desktop).cloned() {
                 self.focus_window(&last);
                 return;
             }
@@ -295,7 +430,8 @@ impl State {
 
     /// Shows the next window: minimised ones first, then the one longest left alone.
     pub fn next_window(&mut self) {
-        let next = self.minimized.first().cloned().or_else(|| self.space.elements().next().cloned());
+        let minimised = self.minimized.iter().find(|w| desktop_of(w) == self.desktop).cloned();
+        let next = minimised.or_else(|| self.space.elements().next().cloned());
         if let Some(next) = next {
             self.focus_window(&next);
         }
@@ -308,6 +444,7 @@ impl State {
         window.set_activated(false);
         self.space.unmap_elem(window);
         self.minimized.push(window.clone());
+        self.leave(window, at);
         self.focus_top();
         self.send_window_states();
     }
@@ -326,18 +463,7 @@ impl State {
         let area = match mode {
             Mode::Normal => return,
             Mode::Maximized => self.usable(&output),
-            Mode::Snapped(side) => {
-                let mut area = self.usable(&output);
-                let left = area.size.w / 2;
-                match side {
-                    Side::Left => area.size.w = left,
-                    Side::Right => {
-                        area.loc.x += left;
-                        area.size.w -= left;
-                    }
-                }
-                area
-            }
+            Mode::Snapped(side) => part_of(self.usable(&output), side, self.frames.metrics.gap),
             Mode::Fullscreen => self.space.output_geometry(&output).unwrap_or_default(),
         };
         if !self.shown(window) {
@@ -390,12 +516,20 @@ impl State {
             Some(restore) => self.go_back(window, restore),
             // the program asked, so it gets an answer even when nothing changes
             None => {
-                if let Some(t) = window.toplevel() {
-                    if t.is_initial_configure_sent() {
-                        t.send_configure();
-                    }
-                }
+                self.answer_later(window);
             }
+        }
+    }
+
+    /// Answers a request that changes nothing, after everything else the program sent with it has been handled.
+    /// GTK asks to leave full screen before every drag: answered at once, it would hear "still maximised" and then,
+    /// for the drag, "no longer maximised", and it sometimes keeps the first of the two sizes.
+    fn answer_later(&self, window: &Window) {
+        let Some(toplevel) = window.toplevel().cloned() else { return };
+        if toplevel.is_initial_configure_sent() {
+            self.handle.insert_idle(move |_| {
+                toplevel.send_configure();
+            });
         }
     }
 
@@ -429,25 +563,57 @@ impl State {
         self.go_back(window, restore);
     }
 
-    /// A window was let go after being dragged `from` to `at`: at a side edge it takes that half of the screen, at the
-    /// top it is maximised.
-    pub fn dropped_window(&mut self, window: &Window, from: Point<f64, Logical>, at: Point<f64, Logical>, finger: bool) {
+    /// Where a window being dragged `from` to `at` would go if let go now: at a side edge to that half of the screen,
+    /// at the top to all of it. `None`: it stays where it is.
+    fn drop_target(&self, window: &Window, from: Point<f64, Logical>, at: Point<f64, Logical>, finger: bool) -> Option<(DropAt, Output)> {
         let moved = (at.x - from.x).abs().max((at.y - from.y).abs());
         if moved < MEANT || !self.shown(window) || mode(window) != Mode::Normal {
-            return;
+            return None;
         }
-        let Some(output) = self.output_at(at) else { return };
-        let Some(screen) = self.space.output_geometry(&output) else { return };
-        let screen = screen.to_f64();
+        let output = self.output_at(at)?;
+        let screen = self.space.output_geometry(&output)?.to_f64();
         let edge = if finger { EDGE_FINGER } else { EDGE_POINTER };
         // an edge shared with a neighbouring screen is a way through, not a place to snap to
         let open = |x: f64| self.output_at((x, at.y).into()).is_none();
-        if at.x <= screen.loc.x + edge && open(screen.loc.x - 1.0) {
-            self.snap(window, Side::Left);
+        let corner = if finger { CORNER * 1.5 } else { CORNER };
+        let upper = if at.y <= screen.loc.y + corner {
+            Some(true)
+        } else if at.y >= screen.loc.y + screen.size.h - 1.0 - corner {
+            Some(false)
+        } else {
+            None
+        };
+        let target = if at.x <= screen.loc.x + edge && open(screen.loc.x - 1.0) {
+            DropAt::Part(Side::of(true, upper))
         } else if at.x >= screen.loc.x + screen.size.w - 1.0 - edge && open(screen.loc.x + screen.size.w) {
-            self.snap(window, Side::Right);
+            DropAt::Part(Side::of(false, upper))
         } else if at.y <= screen.loc.y + edge {
-            self.maximize(window);
+            DropAt::Whole
+        } else {
+            return None;
+        };
+        Some((target, output))
+    }
+
+    /// Shows, or takes away, the outline of where the dragged window would land.
+    pub fn show_drop(&mut self, window: &Window, from: Point<f64, Logical>, at: Point<f64, Logical>, finger: bool) {
+        let rect = self.drop_target(window, from, at, finger).map(|(target, output)| {
+            let area = self.usable(&output);
+            match target {
+                DropAt::Part(side) => part_of(area, side, self.frames.metrics.gap),
+                DropAt::Whole => area,
+            }
+        });
+        self.snap_hint.set(rect);
+    }
+
+    /// A window was let go after being dragged.
+    pub fn dropped_window(&mut self, window: &Window, from: Point<f64, Logical>, at: Point<f64, Logical>, finger: bool) {
+        self.snap_hint.set(None);
+        match self.drop_target(window, from, at, finger) {
+            Some((DropAt::Part(side), _)) => self.snap(window, side),
+            Some((DropAt::Whole, _)) => self.maximize(window),
+            None => {}
         }
     }
 
@@ -504,11 +670,7 @@ impl State {
             Some(Mode::Normal) => self.go_back(window, restore),
             Some(_) => self.fit_to_screen(window),
             None => {
-                if let Some(t) = window.toplevel() {
-                    if t.is_initial_configure_sent() {
-                        t.send_configure();
-                    }
-                }
+                self.answer_later(window);
             }
         }
     }
@@ -545,8 +707,12 @@ impl State {
         // the title bar above the window is what must stay reachable
         let area = self.insets(window, Mode::Normal).inside(self.usable(&output));
         let width = window.geometry().size.w.max(1);
-        let hold = 80.min(width);
-        let x = keep_between(location.x, area.loc.x - width + hold, area.loc.x + area.size.w - hold);
+        // of a frame of ours, part of the title bar that has no button must stay on the screen at whichever side the
+        // window hangs out
+        let (left, right) = self.frame_of(window).map_or((0, 0), |f| f.taken);
+        let off_left = (80.max(right + 48)).min(width);
+        let off_right = (80.max(left + 48)).min(width);
+        let x = keep_between(location.x, area.loc.x - width + off_left, area.loc.x + area.size.w - off_right);
         let y = keep_between(location.y, area.loc.y, area.loc.y + area.size.h - 40);
         if (x, y) != (location.x, location.y) {
             self.space.relocate_element(window, (x, y));
@@ -564,8 +730,41 @@ impl State {
                 t.with_pending_state(|s| s.bounds = Some(area.size));
             }
         }
+        set_desktop(&window, self.desktop);
+        self.await_arrival(&window);
         self.space.map_element(window.clone(), (area.loc.x + 80 + 32 * n, area.loc.y + 60 + 32 * n), true);
         self.focus_window(&window);
+    }
+
+    /// The settings' rule for this program's new windows, by its `app_id`. Called before the first configure; a dialog
+    /// is left alone.
+    pub fn apply_window_rule(&mut self, window: &Window) {
+        let Some(toplevel) = window.toplevel() else { return };
+        if self.config.window_rules.is_empty() || toplevel.parent().is_some() || mode(window) != Mode::Normal {
+            return;
+        }
+        let id = smithay::wayland::compositor::with_states(toplevel.wl_surface(), |s| {
+            s.data_map.get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>().and_then(|d| d.lock().ok()?.app_id.clone())
+        });
+        match id.and_then(|id| self.config.window_rules.get(&id).copied()) {
+            Some(Start::Maximised) => self.maximize(window),
+            Some(Start::Left) => self.snap(window, Side::Left),
+            Some(Start::Right) => self.snap(window, Side::Right),
+            None => {}
+        }
+    }
+
+    /// Asks a new window to be the size the preset sets, within its screen. Called before its first configure; a dialog
+    /// keeps its own size.
+    pub fn ask_new_size(&mut self, window: &Window) {
+        let (width, height) = self.frames.metrics.new_size;
+        let Some(toplevel) = window.toplevel() else { return };
+        if (width, height) == (0, 0) || mode(window) != Mode::Normal || toplevel.parent().is_some() {
+            return;
+        }
+        let Some(output) = self.output_for(window) else { return };
+        let area = self.insets(window, Mode::Normal).inside(self.usable(&output));
+        toplevel.with_pending_state(|s| s.size = Some((width.min(area.size.w), height.min(area.size.h)).into()));
     }
 
     /// Once a new window has a size: a dialog is centred over its parent, and every window is moved onto the screen.
@@ -626,7 +825,14 @@ impl State {
             self.shown_layers.remove(surface);
             return;
         }
-        if self.shown_layers.insert(surface.clone()) && layer.layer() == Layer::Overlay && layer.can_receive_keyboard_focus() {
+        let appeared = self.shown_layers.insert(surface.clone());
+        if appeared {
+            layer.user_data().insert_if_missing(crate::animation::Mark::default);
+            if let Some(mark) = layer.user_data().get::<crate::animation::Mark>() {
+                mark.set(crate::animation::Arrival::Since(std::time::Instant::now()));
+            }
+        }
+        if appeared && layer.layer() == Layer::Overlay && layer.can_receive_keyboard_focus() {
             self.close_menu_unless(Some(surface));
             let keyboard = self.seat.get_keyboard().unwrap();
             keyboard.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
@@ -680,5 +886,43 @@ impl State {
         if !still_good {
             self.focus_top();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn halves_share_the_screen_with_the_gap_around_and_between() {
+        let area: Rectangle<i32, Logical> = Rectangle::new((10, 0).into(), (1001, 700).into());
+        let (l, r) = (part_of(area, Side::Left, 0), part_of(area, Side::Right, 0));
+        assert_eq!((l.loc.x, l.size.w, r.loc.x, r.size.w, r.size.h), (10, 500, 510, 501, 700));
+        let (l, r) = (part_of(area, Side::Left, 12), part_of(area, Side::Right, 12));
+        assert_eq!((l.loc.x, l.loc.y, l.size.w, l.size.h), (22, 12, 482, 676));
+        assert_eq!(r.loc.x - (l.loc.x + l.size.w), 12);
+        assert_eq!(area.loc.x + area.size.w - (r.loc.x + r.size.w), 12);
+    }
+
+    #[test]
+    fn quarters_fill_the_halves_with_the_gap_between_them() {
+        let area: Rectangle<i32, Logical> = Rectangle::new((0, 0).into(), (1000, 701).into());
+        let half = part_of(area, Side::Left, 10);
+        let (top, bottom) = (part_of(area, Side::TopLeft, 10), part_of(area, Side::BottomLeft, 10));
+        assert_eq!((top.loc.x, top.size.w, bottom.loc.x, bottom.size.w), (half.loc.x, half.size.w, half.loc.x, half.size.w));
+        assert_eq!((top.loc.y, bottom.loc.y - (top.loc.y + top.size.h)), (half.loc.y, 10));
+        assert_eq!(bottom.loc.y + bottom.size.h, half.loc.y + half.size.h);
+        assert_eq!(part_of(area, Side::TopRight, 10).loc.x, part_of(area, Side::Right, 10).loc.x);
+    }
+
+    #[test]
+    fn steps_up_and_down_go_through_the_half() {
+        assert_eq!(Side::Left.up(), Some(Side::TopLeft));
+        assert_eq!(Side::TopLeft.up(), None);
+        assert_eq!(Side::BottomRight.up(), Some(Side::Right));
+        assert_eq!(Side::TopRight.down(), Some(Side::Right));
+        assert_eq!(Side::Right.down(), Some(Side::BottomRight));
+        assert_eq!(Side::BottomRight.down(), None);
+        assert_eq!(Side::BottomLeft.moved(false), Side::BottomRight);
     }
 }

@@ -5,25 +5,37 @@
 //!
 //! Every `--run` command is started inside the compositor once it is ready.
 
+mod animation;
 mod capture;
 mod config;
 mod cursor;
+mod desktops;
 mod foreign;
 mod frame;
 mod grabs;
 mod idle;
 mod input;
+mod input_method;
 mod lock;
+mod moves;
+#[cfg(feature = "drm")]
+mod output_management;
 mod protocols;
+mod region;
 mod render;
+mod screens;
 mod settings;
 mod sizes;
+mod sleep;
 mod state;
 mod wallpaper;
 mod windows;
+mod x11;
 
 #[cfg(feature = "drm")]
 mod drm;
+#[cfg(all(test, feature = "drm"))]
+mod gpu_tests;
 #[cfg(feature = "nested")]
 mod nested;
 
@@ -77,6 +89,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     state.watch_settings();
     state.watch_sizes();
     state.watch_idle();
+    // only a session on the real screen may suspend the machine or be locked before it sleeps (or a test's stand-in)
+    if state.on_real_screen() || std::env::var_os("ZOHARA_LOGIND_BUS").is_some() {
+        state.watch_sleep();
+    }
     state.watch_wallpaper();
     eprintln!("zohara-session: ready on {}", state.socket_name.to_string_lossy());
     // started once there is a screen: a program that finds none may give up

@@ -5,12 +5,19 @@
 //! parts, and reloads when presets are applied or undone (via `--ctl-fifo` or
 //! external changes to `desktop.toml`).
 //!
+//! `--settings` opens the window that changes the desktop's sizes instead of the shell (with `--config-dir` and
+//! `--event-log` as below). The shell starts it from the start menu ("Desktop sizes") or the control pipe.
+//!
 //! Flags:
 //!   --test-mode              Fix clock to "12:00" and use deterministic app list.
 //!   --event-log <path>       Append shell events (one per line).
-//!   --ctl-fifo <path>        Named pipe accepting: apply <file>, undo, dump-geometry <file>, open, close, toggle, quit.
+//!   --ctl-fifo <path>        Named pipe accepting: apply <file>, undo, dump-geometry <file>, open, close, toggle,
+//!                            notifications (open or close the list), notifications-clear, settings, quit.
 //!   --apps-dir <path>        Override .desktop directory.
 //!   --config-dir <path>      Override config directory (default: $XDG_CONFIG_HOME/zohara).
+
+mod sizes_entry;
+mod system;
 
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
@@ -36,7 +43,7 @@ use shell_model::preset::{
 };
 use shell_model::{DesktopValues, RestoreToken, WindowAction};
 use shell_services::apps::DesktopAppsService;
-use shell_surface::{StartMenuOverlay, SurfaceEventCallback, SurfaceManager};
+use shell_surface::{NotificationsUi, StartMenuOverlay, SurfaceEventCallback, SurfaceManager};
 
 fn arg_val(args: &[String], flag: &str) -> Option<PathBuf> {
     args.windows(2)
@@ -107,6 +114,8 @@ fn fallback_preset() -> Preset {
                     group: true,
                 },
                 PartSpec::Spacer { flex: true },
+                PartSpec::QuickSettings { compact: false },
+                PartSpec::Notifications { show_count: true },
                 PartSpec::Clock {
                     show_date: false,
                     use_24h: true,
@@ -120,6 +129,7 @@ fn fallback_preset() -> Preset {
             recommended: true,
         },
         ui: Default::default(),
+        gpu: Default::default(),
     }
 }
 
@@ -177,13 +187,43 @@ fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
+fn load_initial_preset(store: &PresetStore) -> Preset {
+    match store.load_active() {
+        Ok(Some(p)) => p,
+        Ok(None) => fallback_preset(),
+        Err(e) => {
+            eprintln!("zohara-shell: invalid active preset, using fallback: {e}");
+            fallback_preset()
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let test_mode = args.iter().any(|a| a == "--test-mode");
     let event_log = arg_val(&args, "--event-log");
     let ctl_fifo = arg_val(&args, "--ctl-fifo");
     let apps_dir = arg_val(&args, "--apps-dir");
+    // a sound or screen-light key: do it and leave, without opening anything
+    if let Some(at) = args.iter().position(|a| a == "--media") {
+        let done = args.get(at + 1).is_some_and(|what| system::media_key(what));
+        std::process::exit(i32::from(!done));
+    }
     let config_dir = arg_val(&args, "--config-dir").unwrap_or_else(default_config_dir);
+
+    if args.iter().any(|a| a == "--settings") {
+        let log: preset_ui::Log = Rc::new(move |ev: &str| {
+            if let Some(path) = &event_log
+                && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
+            {
+                let _ = writeln!(f, "{ev}");
+            }
+        });
+        let path = PresetStore::new(&config_dir).active_path();
+        preset_ui::run(path, preset::edit::to_text(&fallback_preset()), log);
+        return;
+    }
+    let open_sizes = sizes_entry::opener(&config_dir, event_log.as_deref());
 
     // under Plasma the window list and the desktop settings are KWin's; elsewhere the standard window list, and the
     // compositor reads the preset by itself
@@ -205,14 +245,7 @@ fn main() {
     };
     let store = Rc::new(RefCell::new(PresetStore::new(&config_dir)));
 
-    let initial_preset = match store.borrow().load_active() {
-        Ok(Some(p)) => p,
-        Ok(None) => fallback_preset(),
-        Err(e) => {
-            eprintln!("zohara-shell: failed to load active preset: {e}");
-            std::process::exit(1);
-        }
-    };
+    let initial_preset = load_initial_preset(&store.borrow());
 
     let app = Application::builder()
         .application_id("org.zohara.Shell")
@@ -228,17 +261,34 @@ fn main() {
             }) as SurfaceEventCallback
         });
 
-        let apps_svc: Rc<dyn AppsService> = match apps_dir.clone() {
-            Some(dir) => Rc::new(DesktopAppsService::with_dirs(vec![dir])),
-            None if test_mode => Rc::new(FakeAppsService::new(vec![])),
+        let installed: Box<dyn AppsService> = match apps_dir.clone() {
+            Some(dir) => Box::new(DesktopAppsService::with_dirs(vec![dir])),
+            None if test_mode => Box::new(FakeAppsService::new(vec![])),
             // the programs of the whole system, not only the person's own
-            None => Rc::new(DesktopAppsService::system()),
+            None => Box::new(DesktopAppsService::system()),
         };
+        // "Desktop sizes" stands in the start menu among the programs
+        let apps_svc: Rc<dyn AppsService> =
+            Rc::new(sizes_entry::WithSizes::new(installed, open_sizes.clone()));
+
+        // the graphics card each app prefers (programs started from the shell get the matching variables)
+        apps_svc.set_gpu_preferences(initial_preset.gpu.apps.clone());
 
         let make_menu = {
             let app_m = app.clone();
             let apps_m = Rc::clone(&apps_svc);
-            let cb_m = cb.clone();
+            // the power menu and "Settings" act, except under test where they are only logged
+            let cb_m: Option<SurfaceEventCallback> = if test_mode {
+                cb.clone()
+            } else {
+                let log = cb.clone();
+                Some(Rc::new(move |ev: &str| {
+                    system::menu_event(ev);
+                    if let Some(log) = &log {
+                        log(ev);
+                    }
+                }))
+            };
             move |p: &Preset| -> Rc<StartMenuOverlay> {
                 let (bar_edge, bar_thickness) = p
                     .bar
@@ -292,6 +342,36 @@ fn main() {
         };
         wire_menu_bar_sync(&menu.borrow());
 
+        // notifications: ours to show, unless another program (Plasma) already answers for them
+        let first_edge = |p: &Preset| p.bar.first().map_or(Edge::Bottom, |b| b.edge);
+        let center = notifications::Center::new();
+        let notices = NotificationsUi::new(
+            app,
+            Rc::clone(&center),
+            &initial_preset.look,
+            &initial_preset.ui.notifications,
+            first_edge(&initial_preset),
+            cb.clone(),
+        );
+        center.serve_session();
+        {
+            let ui = Rc::clone(&notices);
+            mgr.borrow_mut()
+                .set_notifications(Rc::new(move || ui.toggle()), notices.count());
+        }
+
+        let quick = shell_surface::QuickSettings::new(
+            app,
+            &initial_preset.look,
+            first_edge(&initial_preset),
+            cb.clone(),
+        );
+        {
+            let quick = Rc::clone(&quick);
+            mgr.borrow_mut()
+                .set_quick_settings(Rc::new(move || quick.toggle()));
+        }
+
         if test_mode {
             mgr.borrow_mut().set_fixed_clock(Some("12:00".to_owned()));
         }
@@ -339,7 +419,13 @@ fn main() {
         let apply_ui_preset = {
             let mgr_u = Rc::clone(&mgr);
             let menu_u = Rc::clone(&menu);
+            let apps_u = Rc::clone(&apps_svc);
+            let notices_u = Rc::clone(&notices);
+            let quick_u = Rc::clone(&quick);
             move |p: &Preset| {
+                notices_u.apply(&p.look, &p.ui.notifications, first_edge(p));
+                quick_u.apply(&p.look, first_edge(p));
+                apps_u.set_gpu_preferences(p.gpu.apps.clone());
                 mgr_u.borrow_mut().update(p.bar.clone(), p.look.clone());
                 let next_menu = make_menu(p);
                 wire_menu_bar_sync(&next_menu);
@@ -379,6 +465,37 @@ fn main() {
             });
         }
 
+        if !test_mode {
+            system::watch_battery();
+        }
+
+        // the sound and screen-light keys tell this shell what to show
+        if let Some(socket) = system::listen() {
+            let osd = shell_surface::Osd::new(app);
+            let log = cb.clone();
+            glib::timeout_add_local(Duration::from_millis(30), move || {
+                let mut buffer = [0u8; 64];
+                let mut latest = None;
+                while let Ok(n) = socket.recv(&mut buffer) {
+                    latest = std::str::from_utf8(&buffer[..n])
+                        .ok()
+                        .and_then(system::Level::from_line)
+                        .or(latest);
+                }
+                if let Some(level) = latest {
+                    if level.kind == system::Kind::Desktop {
+                        osd.show_text(level.icon(), &format!("Desktop {}", level.percent));
+                    } else {
+                        osd.show(level.icon(), level.percent);
+                    }
+                    if let Some(log) = &log {
+                        log(&level.to_line());
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+
         // Optional control FIFO for tests and automation.
         if let Some(ref fifo_path) = ctl_fifo {
             let (tx, rx) = mpsc::channel::<String>();
@@ -396,9 +513,14 @@ fn main() {
             let app_ctl = app.clone();
             let mgr_ctl = Rc::clone(&mgr);
             let menu_ctl = Rc::clone(&menu);
+            let notices_ctl = Rc::clone(&notices);
+            let quick_ctl = Rc::clone(&quick);
+            let center_ctl = Rc::clone(&center);
             let store_ctl = Rc::clone(&store);
             let settings_ctl = Rc::clone(&desktop_settings);
             let cb_ctl = cb.clone();
+            let open_sizes_ctl = open_sizes.clone();
+            let default_look = initial_preset.look.clone();
             glib::timeout_add_local(Duration::from_millis(50), move || {
                 while let Ok(cmd) = rx.try_recv() {
                     let cmd = cmd.trim();
@@ -431,8 +553,15 @@ fn main() {
                             Err(e) => eprintln!("zohara-shell: preset read/parse error: {e}"),
                         }
                     } else if cmd == "undo" {
-                        let res = store_ctl.borrow_mut().undo(settings_ctl.as_ref(), |p| {
-                            apply_ui_preset(p);
+                        let res = store_ctl.borrow_mut().undo(settings_ctl.as_ref(), |prev| {
+                            match prev {
+                                Some(p) => apply_ui_preset(p),
+                                None => {
+                                    mgr_ctl
+                                        .borrow_mut()
+                                        .update(Vec::new(), default_look.clone());
+                                }
+                            }
                             Ok(())
                         });
                         match res {
@@ -458,6 +587,14 @@ fn main() {
                         menu_ctl.borrow().close();
                     } else if cmd == "toggle" {
                         menu_ctl.borrow().toggle();
+                    } else if cmd == "quick-settings" {
+                        quick_ctl.toggle();
+                    } else if cmd == "notifications" {
+                        notices_ctl.toggle();
+                    } else if cmd == "notifications-clear" {
+                        center_ctl.clear();
+                    } else if cmd == "settings" {
+                        open_sizes_ctl();
                     } else if cmd == "quit" {
                         app_ctl.quit();
                     }
@@ -476,5 +613,19 @@ mod tests {
     fn fallback_preset_validates() {
         let p = super::fallback_preset();
         assert!(preset::validate(&p).is_ok());
+    }
+
+    #[test]
+    fn typo_in_desktop_toml_falls_back_to_default_preset() {
+        let dir = std::env::temp_dir().join(format!("zohara-shell-typo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("desktop.toml"), "schema = 1\n[meta]\nid = [\n").unwrap();
+
+        let store = preset::store::PresetStore::new(&dir);
+        let loaded = super::load_initial_preset(&store);
+        assert_eq!(loaded.meta.id, "zohara-fallback");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -310,6 +310,7 @@ mod tests {
                 recommended: true,
             },
             ui: Default::default(),
+            gpu: Default::default(),
         };
 
         assert_eq!(preset.schema, 1);

@@ -1,7 +1,7 @@
 //! Start menu widget implementing START-HERE.md section 6 behaviour:
 //! search at top, pinned apps, recommended files, category folders (3 apps
 //! launch straight from the tile, rest open the folder), user/settings/power
-//! at bottom (power actions mocked via callback).
+//! at bottom (power actions are reported to the callback).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -149,7 +149,7 @@ impl StartMenuHandle {
         }
     }
 
-    /// Trigger a mocked power action (`sleep`, `restart`, `shutdown`, `logout`, `lock`).
+    /// Trigger a power action (`sleep`, `restart`, `shutdown`, `logout`, `lock`).
     pub fn trigger_power(&self, action: &str) {
         if let Some(cb) = &self.on_event {
             cb(&format!("power:{action}"));
@@ -310,11 +310,12 @@ pub fn build_start_menu(
         });
     }
 
-    // Bottom footer: User, Settings, Power (mocked)
+    // Bottom footer: user, Settings, Power
     let footer = GtkBox::new(Orientation::Horizontal, 8);
     footer.add_css_class("zohara-menu-footer");
 
-    let user_lbl = Label::new(Some("User"));
+    let user = std::env::var("USER").unwrap_or_else(|_| "User".to_owned());
+    let user_lbl = Label::new(Some(&user));
     user_lbl.set_hexpand(true);
     user_lbl.set_xalign(0.0);
     footer.append(&user_lbl);
@@ -344,11 +345,16 @@ pub fn build_start_menu(
         let act_btn = Button::with_label(label);
         let ev = on_event.clone();
         let pop = power_pop.clone();
+        let close = on_close.clone();
         act_btn.connect_clicked(move |_| {
+            pop.popdown();
+            // the menu goes first: a lock or a sleep must not find it still open afterwards
+            if let Some(close) = &close {
+                close();
+            }
             if let Some(cb) = &ev {
                 cb(&format!("power:{action}"));
             }
-            pop.popdown();
         });
         power_box.append(&act_btn);
     }

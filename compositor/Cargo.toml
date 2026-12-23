@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = [".", "shm-write", "lock", "lock-sys"]
+members = [".", "shm-write", "lock", "lock-sys", "gl-probe"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -15,7 +15,7 @@ license = "AGPL-3.0-or-later"
 default = []
 test-ctl = []
 # The compositor with a real screen path (src/session): `nested` runs in a window on another desktop, `drm` on a real screen.
-session = ["smithay/desktop", "dep:bitflags", "dep:xcursor", "dep:zohara-shm-write", "dep:serde", "dep:toml", "dep:png", "dep:zune-jpeg", "dep:ui-sizes", "dep:ab_glyph"]
+session = ["smithay/desktop", "dep:bitflags", "dep:xcursor", "dep:zohara-shm-write", "dep:serde", "dep:toml", "dep:png", "dep:zune-jpeg", "dep:ui-sizes", "dep:ab_glyph", "dep:zbus"]
 nested = ["session", "smithay/backend_winit", "smithay/backend_drm", "smithay/renderer_gl"]
 drm = [
   "session", "smithay/backend_drm", "smithay/backend_gbm", "smithay/backend_libinput", "smithay/backend_udev",
@@ -29,6 +29,11 @@ required-features = ["session"]
 
 [dependencies]
 smithay = { git = "https://github.com/Smithay/smithay.git", rev = "840be4e6db402d2c3d92e624955e805a68604454", default-features = false, features = ["wayland_frontend"] }
+
+# logind: suspend and the lock before sleep
+[dependencies.zbus]
+version = "5"
+optional = true
 
 [dependencies.xcursor]
 version = "0.3"
@@ -72,6 +77,11 @@ git = "https://github.com/Smithay/smithay.git"
 rev = "840be4e6db402d2c3d92e624955e805a68604454"
 default-features = false
 optional = true
+
+# only the GPU tests: to read what Smithay logs about copying between cards
+[dev-dependencies]
+tracing = "0.1"
+zohara-gl-probe = { path = "gl-probe" }
 
 [lints]
 workspace = true

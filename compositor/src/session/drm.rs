@@ -3,7 +3,8 @@
 //! The compositor on the real screen: a session from the system (logind or seatd), the graphics card through DRM/KMS,
 //! and the keyboard, mouse and touch screen through libinput. Start it from a text console, not from inside another desktop.
 //!
-//! Only the main graphics card is used for now (on a laptop with two cards, the one the screen is wired to).
+//! The main graphics card draws; other cards with a screen on them are used too. Which screens are on, and where, is
+//! worked out in `screens` and carried out here (`arrange`).
 
 use std::{collections::{HashMap, HashSet}, path::Path, time::Duration};
 
@@ -32,7 +33,7 @@ use smithay::{
             multigpu::{GpuManager, MultiRenderer, gbm::GbmGlesBackend},
         },
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
-        udev::{UdevBackend, UdevEvent, primary_gpu},
+        udev::{UdevBackend, UdevEvent, all_gpus, primary_gpu},
     },
     output::{Mode as WlMode, Output, PhysicalProperties, Subpixel},
     reexports::{
@@ -53,6 +54,8 @@ use zohara_shm_write::write_picture;
 
 use crate::{
     config::Config,
+    output_management::HeadInfo,
+    screens::{self, Head, ModeInfo, Place},
     render::{self, Elements},
     state::State,
 };
@@ -69,10 +72,19 @@ struct Device {
     scanner: DrmScanner,
     render_node: DrmNode,
     screens: HashMap<crtc::Handle, (Output, Screen)>,
+    /// The screens plugged into this card, lit or not.
+    plugged: HashMap<crtc::Handle, Plugged>,
     /// What announces each screen to programs.
     announced: HashMap<crtc::Handle, GlobalId>,
     /// Screens whose picture on its way was made while locked.
     sent_locked: HashSet<crtc::Handle>,
+}
+
+struct Plugged {
+    connector: connector::Info,
+    head: Head,
+    /// The order in which screens appeared.
+    since: u64,
 }
 
 pub struct DrmBackend {
@@ -89,6 +101,14 @@ pub struct DrmBackend {
     input_started: bool,
     /// The input devices, to set them up again when the settings change.
     devices_in: Vec<smithay::reexports::input::Device>,
+    plugged_so_far: u64,
+}
+
+impl DrmBackend {
+    /// Another console is in front.
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
 }
 
 /// Colour formats to try, best first.
@@ -106,7 +126,7 @@ pub fn init(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> Re
     // keyboard, mouse and touch: the devices can only be opened while this session is in front, so they are taken up then
     let libinput = Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.clone().into());
 
-    state.drm = Some(DrmBackend { session: session.clone(), gpus, primary, devices: HashMap::new(), libinput: libinput.clone(), waiting: None, paused: false, input_started: false, devices_in: Vec::new() });
+    state.drm = Some(DrmBackend { session: session.clone(), gpus, primary, devices: HashMap::new(), libinput: libinput.clone(), waiting: None, paused: false, input_started: false, devices_in: Vec::new(), plugged_so_far: 0 });
 
     // switching to another text console (Ctrl+Alt+F1...F12)
     let mut vt_session = session.clone();
@@ -149,6 +169,9 @@ pub fn init(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> Re
                 for (node, crtc) in wanted {
                     state.handle.insert_idle(move |s| render_screen(s, node, crtc));
                 }
+                // screens may have been plugged in while another console was in front
+                start_other_cards(state);
+                state.arrange_screens();
             }
         }
     })?;
@@ -165,10 +188,16 @@ pub fn init(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> Re
     event_loop.handle().insert_source(udev, |event, _, state| match event {
         UdevEvent::Changed { device_id } => {
             if let Ok(node) = DrmNode::from_dev_id(device_id) {
-                device_changed(state, node);
+                let node = node.node_with_type(NodeType::Primary).and_then(Result::ok).unwrap_or(node);
+                if state.drm.as_ref().is_some_and(|b| b.devices.contains_key(&node)) {
+                    device_changed(state, node);
+                } else {
+                    // a screen was plugged into a card not in use yet
+                    add_other_card(state, node);
+                }
             }
         }
-        // the main card is never added or removed while we run
+        // the main card is never added or removed while we run; a card that is not in use is looked at when it changes
         UdevEvent::Added { .. } | UdevEvent::Removed { .. } => {}
     })?;
     Ok(())
@@ -219,6 +248,68 @@ fn start_card(state: &mut State, path: &Path) {
         eprintln!("zohara-session: no screen could be started");
         state.failed = true;
         state.loop_signal.stop();
+        return;
+    }
+    start_other_cards(state);
+}
+
+/// Whether the session is to stay on its main card (`ZOHARA_ONLY_PRIMARY_GPU=1`: the way to keep to one card, for
+/// example to keep the second one asleep, or to rule it out).
+fn only_primary_card() -> bool {
+    std::env::var_os("ZOHARA_ONLY_PRIMARY_GPU").is_some_and(|v| v == "1")
+}
+
+/// Whether any screen is plugged into this card, as the kernel says (`sys` is normally `/sys/class/drm`, `card` is a
+/// name such as `card0`). Nothing is opened, so a card with no screen on it can stay asleep.
+fn has_connected_screen(sys: &Path, card: &str) -> bool {
+    let prefix = format!("{card}-");
+    let Ok(entries) = std::fs::read_dir(sys) else { return false };
+    entries.flatten().any(|entry| {
+        entry.file_name().to_str().is_some_and(|name| name.starts_with(&prefix))
+            && std::fs::read_to_string(entry.path().join("status")).is_ok_and(|status| status.trim() == "connected")
+    })
+}
+
+/// Sets up the cards other than the main one that have a screen plugged in.
+fn start_other_cards(state: &mut State) {
+    let Some(seat) = state.drm.as_ref().map(|b| b.session.seat()) else { return };
+    let Ok(cards) = all_gpus(&seat) else { return };
+    for path in cards {
+        if let Ok(node) = DrmNode::from_path(&path) {
+            add_other_card(state, node);
+        }
+    }
+}
+
+/// Starts using a card other than the main one, if a screen is plugged into it. A card that cannot be used is left
+/// alone: the screens of the main card go on.
+fn add_other_card(state: &mut State, node: DrmNode) {
+    if only_primary_card() {
+        return;
+    }
+    let Some(b) = state.drm.as_ref() else { return };
+    // the card cannot be opened while another console is in front; coming back looks again
+    if b.paused || node == b.primary || b.devices.contains_key(&node) || !b.devices.contains_key(&b.primary) {
+        return;
+    }
+    let Some(path) = node.dev_path_with_type(NodeType::Primary) else { return };
+    let Some(card) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else { return };
+    if !has_connected_screen(Path::new("/sys/class/drm"), &card) {
+        return;
+    }
+    match device_added(state, node, &path) {
+        Ok(()) => eprintln!("zohara-session: also using graphics card {}", path.display()),
+        Err(e) => eprintln!("zohara-session: could not use {}: {e}; going on without it", path.display()),
+    }
+}
+
+/// The renderer that draws for a screen of the card whose render node is `render`: that card's own for the main card;
+/// for any other card the main card's, which also holds the programs' pictures, with the finished picture copied over.
+fn renderer_for(gpus: &mut GpuManager<Api>, primary_render: DrmNode, render: DrmNode) -> Result<Rend<'_>, String> {
+    if primary_render == render {
+        gpus.single_renderer(&render).map_err(|e| e.to_string())
+    } else {
+        gpus.renderer(&primary_render, &render, Fourcc::Abgr8888).map_err(|e| e.to_string())
     }
 }
 
@@ -254,7 +345,7 @@ fn device_added(state: &mut State, node: DrmNode, path: &Path) -> Result<(), Box
     let allocator = GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
     let exporter = GbmFramebufferExporter::new(gbm.clone(), render_node.into());
     let manager = DrmOutputManager::new(drm, allocator, exporter, Some(gbm), COLOR_FORMATS.iter().copied(), render_formats);
-    b.devices.insert(node, Device { manager, scanner: DrmScanner::new(), render_node, screens: HashMap::new(), announced: HashMap::new(), sent_locked: HashSet::new() });
+    b.devices.insert(node, Device { manager, scanner: DrmScanner::new(), render_node, screens: HashMap::new(), plugged: HashMap::new(), announced: HashMap::new(), sent_locked: HashSet::new() });
     device_changed(state, node);
     Ok(())
 }
@@ -336,7 +427,7 @@ fn set_up_device(device: &mut smithay::reexports::input::Device, config: &Config
     }
 }
 
-/// Looks at which screens are connected, and sets up the new ones.
+/// Looks at which screens are connected, and arranges them anew when that changed.
 fn device_changed(state: &mut State, node: DrmNode) {
     let events: Vec<DrmScanEvent> = {
         let Some(d) = state.drm.as_mut().and_then(|b| b.devices.get_mut(&node)) else { return };
@@ -348,60 +439,310 @@ fn device_changed(state: &mut State, node: DrmNode) {
             }
         }
     };
+    let mut changed = false;
     for event in events {
         match event {
-            DrmScanEvent::Connected { connector, crtc: Some(crtc) } => connector_connected(state, node, connector, crtc),
-            DrmScanEvent::Disconnected { crtc: Some(crtc), .. } => screen_removed(state, node, crtc),
+            DrmScanEvent::Connected { connector, crtc: Some(crtc) } => {
+                changed = true;
+                screen_plugged(state, node, connector, crtc);
+            }
+            DrmScanEvent::Disconnected { crtc: Some(crtc), .. } => {
+                changed = true;
+                if let Some(d) = state.drm.as_mut().and_then(|b| b.devices.get_mut(&node)) {
+                    d.plugged.remove(&crtc);
+                }
+                screen_removed(state, node, crtc);
+            }
             _ => {}
         }
     }
+    if changed {
+        state.arrange_screens();
+    }
 }
 
-fn connector_connected(state: &mut State, node: DrmNode, connector: connector::Info, crtc: crtc::Handle) {
-    let scale = state.scale();
-    let State { drm, space, display_handle, .. } = state;
-    let Some(b) = drm.as_mut() else { return };
+fn screen_plugged(state: &mut State, node: DrmNode, connector: connector::Info, crtc: crtc::Handle) {
+    let Some(b) = state.drm.as_mut() else { return };
     let Some(d) = b.devices.get_mut(&node) else { return };
-    let Some(&drm_mode) = connector
+    let modes: Vec<ModeInfo> = connector
         .modes()
         .iter()
-        .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-        .or_else(|| connector.modes().first())
-    else {
+        .map(|m| {
+            let m = WlMode::from(*m);
+            ModeInfo { width: m.size.w, height: m.size.h, refresh: m.refresh }
+        })
+        .collect();
+    if modes.is_empty() {
         return;
-    };
-    let wl_mode = WlMode::from(drm_mode);
-    let (width_mm, height_mm) = connector.size().unwrap_or((0, 0));
+    }
+    let preferred = connector.modes().iter().position(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED)).unwrap_or(0);
     let name = format!("{}-{}", connector.interface().as_str(), connector.interface_id());
+    b.plugged_so_far += 1;
+    d.plugged.insert(crtc, Plugged { connector, head: Head { name, modes, preferred }, since: b.plugged_so_far });
+}
+
+/// The plugged screens, oldest first.
+fn plugged(b: &DrmBackend) -> Vec<(DrmNode, crtc::Handle, &Plugged)> {
+    let mut all: Vec<_> = b.devices.iter().flat_map(|(n, d)| d.plugged.iter().map(move |(c, p)| (*n, *c, p))).collect();
+    all.sort_by_key(|(_, _, p)| p.since);
+    all
+}
+
+impl State {
+    fn heads(&self) -> Vec<Head> {
+        self.drm.as_ref().map(|b| plugged(b).iter().map(|(_, _, p)| p.head.clone()).collect()).unwrap_or_default()
+    }
+
+    /// Each screen as it is now; what [`screens::plan`] would be told to leave everything alone.
+    fn screens_now(&self) -> Vec<Place> {
+        let Some(b) = self.drm.as_ref() else { return Vec::new() };
+        let usual = self.scale();
+        plugged(b)
+            .into_iter()
+            .map(|(node, crtc, p)| {
+                let lit = b.devices.get(&node).and_then(|d| d.screens.get(&crtc)).map(|(o, _)| o);
+                let wish = self.screen_rules.get(&p.head.name);
+                let mode = lit
+                    .and_then(|o| o.current_mode())
+                    .and_then(|m| p.head.modes.iter().position(|i| (i.width, i.height, i.refresh) == (m.size.w, m.size.h, m.refresh)))
+                    .unwrap_or(p.head.preferred);
+                Place {
+                    name: p.head.name.clone(),
+                    enabled: lit.is_some(),
+                    mode,
+                    position: lit.map(|o| (o.current_location().x, o.current_location().y)).unwrap_or_default(),
+                    scale: lit.map(|o| o.current_scale().fractional_scale()).or_else(|| wish.and_then(|w| w.scale)).unwrap_or(usual),
+                }
+            })
+            .collect()
+    }
+
+    /// Screens were plugged or unplugged: there is always an arrangement, and what was asked is followed as far as it
+    /// still can be.
+    pub fn arrange_screens(&mut self) {
+        let heads = self.heads();
+        let (places, gave_up) = screens::plan_anyway(&heads, &self.screen_rules, self.scale());
+        if let Some(why) = gave_up {
+            eprintln!("zohara-session: the screens are not arranged as asked: {why}");
+        }
+        if let Err(e) = self.show_screens(&places) {
+            eprintln!("zohara-session: {e}");
+        }
+    }
+
+    /// The settings file was read. What it asks of the screens is done if it can be; if not, they stay as they are.
+    pub fn settings_screens(&mut self) {
+        // a screen program's arrangement holds until the file asks something else
+        let asked_anew = self.config.screens != self.file_screens;
+        if asked_anew {
+            self.file_screens = self.config.screens.clone();
+            self.screen_rules = self.file_screens.clone();
+        }
+        match screens::plan(&self.heads(), &self.screen_rules, self.scale()) {
+            Ok(places) => {
+                if let Err(e) = self.show_screens(&places) {
+                    eprintln!("zohara-session: {e}");
+                }
+            }
+            Err(why) if asked_anew => eprintln!("zohara-session: the screens stay as they are: {why}"),
+            // something else changed (the size of everything, say): what was asked earlier is followed as far as it goes
+            Err(_) => self.arrange_screens(),
+        }
+    }
+
+    /// A screen program asks for this. Nothing changes unless all of it can be done (`apply` false only asks).
+    pub fn configure_screens(&mut self, wanted: screens::Rules, apply: bool) -> Result<(), String> {
+        if self.drm.as_ref().is_none_or(|b| b.paused) {
+            return Err("another console is in front".into());
+        }
+        let heads = self.heads();
+        let now = self.screens_now();
+        let usual = self.scale();
+        // what is left out stays as it is
+        let mut rules = self.screen_rules.clone();
+        let mut moved = false;
+        for (head, now) in heads.iter().zip(&now) {
+            let Some(want) = wanted.get(&head.name) else { continue };
+            let current = head.modes[now.mode];
+            let kept = rules.get(&head.name).cloned().unwrap_or_default();
+            let new_place = want.position.filter(|p| !now.enabled || *p != now.position);
+            moved |= new_place.is_some();
+            rules.insert(
+                head.name.clone(),
+                screens::Wish {
+                    enabled: want.enabled,
+                    mode: want.mode.or_else(|| now.enabled.then_some((current.width, current.height, Some(current.refresh)))).or(kept.mode),
+                    position: want.position.or_else(|| now.enabled.then_some(now.position)).or(kept.position),
+                    // a size or a place nobody changed stays free to follow the settings
+                    scale: want.scale.filter(|s| *s != now.scale).or(kept.scale),
+                },
+            );
+        }
+        let places = screens::plan(&heads, &rules, usual).or_else(|why| {
+            // nobody asked to move anything, but a screen changed size or went off: close up the row
+            if moved {
+                return Err(why);
+            }
+            let mut loose = rules.clone();
+            loose.values_mut().for_each(|w| w.position = None);
+            screens::plan(&heads, &loose, usual).map_err(|_| why)
+        })?;
+        if !apply {
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut self.screen_rules, rules);
+        if let Err(e) = self.show_screens(&places) {
+            self.screen_rules = previous;
+            if let Err(again) = self.show_screens(&now) {
+                eprintln!("zohara-session: could not put the screens back: {again}");
+                self.arrange_screens();
+            }
+            return Err(e);
+        }
+        // places asked for are remembered as they came out; the others are not pinned
+        for place in places.iter().filter(|p| p.enabled) {
+            if let Some(wish) = self.screen_rules.get_mut(&place.name) {
+                wish.position = if moved { Some(place.position) } else { previous.get(&place.name).and_then(|w| w.position) };
+            }
+        }
+        Ok(())
+    }
+
+    /// Lights, changes and darkens screens until they are as `places` says, and moves what was on them along.
+    fn show_screens(&mut self, places: &[Place]) -> Result<(), String> {
+        let before = self.layout_of_outputs();
+        let had_none = before.is_empty();
+        // where each window is on its screen
+        let windows: Vec<_> = self
+            .space
+            .elements()
+            .filter_map(|w| {
+                let output = self.output_for(w)?;
+                let at = self.space.element_location(w)? - self.space.output_geometry(&output)?.loc;
+                Some((w.clone(), output.name(), at))
+            })
+            .collect();
+        let mut result = Ok(());
+        // lit before darkened, so that a failure does not leave nothing
+        for place in places.iter().filter(|p| p.enabled) {
+            if let Err(e) = light(self, place) {
+                result = Err(e);
+            }
+        }
+        if result.is_ok() {
+            for place in places.iter().filter(|p| !p.enabled) {
+                let found = self.drm.as_ref().and_then(|b| plugged(b).into_iter().find(|(_, _, p)| p.head.name == place.name).map(|(n, c, _)| (n, c)));
+                if let Some((node, crtc)) = found {
+                    screen_removed(self, node, crtc);
+                }
+            }
+        }
+        let after = self.layout_of_outputs();
+        if after != before {
+            for (window, name, at) in windows {
+                let geo = self.space.outputs().find(|o| o.name() == name).and_then(|o| self.space.output_geometry(o));
+                if let Some(geo) = geo {
+                    self.space.relocate_element(&window, geo.loc + at);
+                }
+            }
+            self.refit();
+            self.tell_scales();
+            if had_none {
+                // the pointer starts in the middle of the first screen
+                let first = self.space.outputs().next().and_then(|o| self.space.output_geometry(o));
+                if let Some(g) = first {
+                    let middle = (f64::from(g.loc.x) + f64::from(g.size.w) / 2.0, f64::from(g.loc.y) + f64::from(g.size.h) / 2.0).into();
+                    self.pointer_to(middle, smithay::backend::input::InputTime::now());
+                }
+            } else {
+                self.pointer_to(self.pointer_location, smithay::backend::input::InputTime::now());
+            }
+        }
+        self.tell_screen_programs();
+        result
+    }
+
+    fn layout_of_outputs(&self) -> Vec<(String, Rectangle<i32, smithay::utils::Logical>, f64)> {
+        self.space
+            .outputs()
+            .filter_map(|o| Some((o.name(), self.space.output_geometry(o)?, o.current_scale().fractional_scale())))
+            .collect()
+    }
+
+    fn tell_screen_programs(&mut self) {
+        let now = self.screens_now();
+        let Some(b) = self.drm.as_ref() else { return };
+        let heads = plugged(b)
+            .into_iter()
+            .zip(now)
+            .map(|((_, _, p), place)| {
+                let (w, h) = p.connector.size().unwrap_or((0, 0));
+                HeadInfo {
+                    name: place.name,
+                    millimetres: (w as i32, h as i32),
+                    modes: p.head.modes.clone(),
+                    preferred: p.head.preferred,
+                    enabled: place.enabled,
+                    mode: place.mode,
+                    position: place.position,
+                    scale: place.scale,
+                }
+            })
+            .collect();
+        self.management.announce(&self.display_handle, heads);
+    }
+}
+
+/// Makes one screen be lit as `place` says.
+fn light(state: &mut State, place: &Place) -> Result<(), String> {
+    let State { drm, space, display_handle, .. } = state;
+    let Some(b) = drm.as_mut() else { return Ok(()) };
+    let found = plugged(b).into_iter().find(|(_, _, p)| p.head.name == place.name).map(|(n, c, p)| (n, c, p.connector.clone()));
+    let Some((node, crtc, connector)) = found else { return Ok(()) };
+    let Some(primary_render) = b.devices.get(&b.primary).map(|p| p.render_node) else { return Err("no graphics card".into()) };
+    let paused = b.paused;
+    let Some(d) = b.devices.get_mut(&node) else { return Ok(()) };
+    let name = place.name.clone();
+    let Some(&drm_mode) = connector.modes().get(place.mode) else { return Err(format!("{name} has no such mode")) };
+    let wl_mode = WlMode::from(drm_mode);
+    let scale = crate::settings::output_scale(place.scale);
+    let at = place.position.into();
+
+    if let Some((output, screen)) = d.screens.get_mut(&crtc) {
+        if output.current_mode() != Some(wl_mode) {
+            if paused {
+                return Err(format!("{name} cannot be changed while another console is in front"));
+            }
+            let mut renderer = renderer_for(&mut b.gpus, primary_render, d.render_node).map_err(|e| format!("no renderer for {name}: {e}"))?;
+            screen
+                .use_mode::<_, Elements<Rend<'_>>>(drm_mode, &mut renderer, &DrmOutputRenderElements::default())
+                .map_err(|e| format!("{name} cannot show {}x{}: {e}", wl_mode.size.w, wl_mode.size.h))?;
+            eprintln!("zohara-session: screen {name} {}x{}", wl_mode.size.w, wl_mode.size.h);
+        }
+        let output = output.clone();
+        output.change_current_state(Some(wl_mode), None, Some(scale), Some(at));
+        space.map_output(&output, at);
+        smithay::desktop::layer_map_for_output(&output).arrange();
+        return Ok(());
+    }
+
+    let (width_mm, height_mm) = connector.size().unwrap_or((0, 0));
     let output = Output::new(
         name.clone(),
         PhysicalProperties { size: (width_mm as i32, height_mm as i32).into(), subpixel: Subpixel::Unknown, make: "Unknown".into(), model: "Unknown".into(), serial_number: "Unknown".into() },
     );
     let global = output.create_global::<State>(display_handle);
-
-    // new screens go to the right of the ones already there
-    let x: i32 = space.outputs().filter_map(|o| space.output_geometry(o)).map(|g| g.loc.x + g.size.w).max().unwrap_or(0);
     output.set_preferred(wl_mode);
-    output.change_current_state(Some(wl_mode), Some(Transform::Normal), Some(crate::settings::output_scale(scale)), Some((x, 0).into()));
-    space.map_output(&output, (x, 0));
+    output.change_current_state(Some(wl_mode), Some(Transform::Normal), Some(scale), Some(at));
+    space.map_output(&output, at);
     smithay::desktop::layer_map_for_output(&output).arrange();
 
-    let mut renderer = match b.gpus.single_renderer(&d.render_node) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("zohara-session: no renderer for {name}: {e}");
-            return;
-        }
-    };
-    let screen = d.manager.lock().initialize_output::<_, Elements<Rend<'_>>>(
-        crtc,
-        drm_mode,
-        &[connector.handle()],
-        &output,
-        None,
-        &mut renderer,
-        &DrmOutputRenderElements::default(),
-    );
+    let screen = renderer_for(&mut b.gpus, primary_render, d.render_node).map_err(|e| format!("no renderer for {name}: {e}")).and_then(|mut renderer| {
+        d.manager
+            .lock()
+            .initialize_output::<_, Elements<Rend<'_>>>(crtc, drm_mode, &[connector.handle()], &output, None, &mut renderer, &DrmOutputRenderElements::default())
+            .map_err(|e| format!("could not start screen {name}: {e}"))
+    });
     match screen {
         Ok(screen) => {
             eprintln!("zohara-session: screen {name} {}x{}", wl_mode.size.w, wl_mode.size.h);
@@ -409,21 +750,13 @@ fn connector_connected(state: &mut State, node: DrmNode, connector: connector::I
             d.announced.insert(crtc, global);
         }
         Err(e) => {
-            eprintln!("zohara-session: could not start screen {name}: {e}");
             space.unmap_output(&output);
             withdraw(&state.handle, display_handle, global);
-            return;
+            return Err(e);
         }
     }
-    drop(renderer);
-
-    // the pointer starts in the middle of the first screen
-    if d.screens.len() == 1 {
-        let g = state.bounds();
-        let middle = (g.loc.x as f64 + g.size.w as f64 / 2.0, g.loc.y as f64 + g.size.h as f64 / 2.0).into();
-        state.pointer_to(middle, smithay::backend::input::InputTime::now());
-    }
     state.handle.insert_idle(move |s| render_screen(s, node, crtc));
+    Ok(())
 }
 
 fn screen_removed(state: &mut State, node: DrmNode, crtc: crtc::Handle) {
@@ -433,6 +766,10 @@ fn screen_removed(state: &mut State, node: DrmNode, crtc: crtc::Handle) {
         withdraw(&state.handle, &state.display_handle, global);
     }
     if let Some((output, _screen)) = d.screens.remove(&crtc) {
+        // bars and menus of this screen are told to go; the shell puts them on another if it wants
+        for layer in smithay::desktop::layer_map_for_output(&output).layers() {
+            layer.layer_surface().send_close();
+        }
         state.space.unmap_output(&output);
         state.capture.give_up(Some(&output));
         // a lock waiting for this screen's picture must not wait for ever
@@ -481,6 +818,7 @@ fn render_screen(state: &mut State, node: DrmNode, crtc: crtc::Handle) {
 
 /// Takes the screenshots asked for of this screen.
 fn take_pictures(b: &mut DrmBackend, state: &mut State, node: DrmNode, crtc: crtc::Handle) {
+    let Some(primary_render) = b.devices.get(&b.primary).map(|p| p.render_node) else { return };
     let Some(d) = b.devices.get_mut(&node) else { return };
     let Some((output, _)) = d.screens.get(&crtc) else { return };
     let output = output.clone();
@@ -488,7 +826,8 @@ fn take_pictures(b: &mut DrmBackend, state: &mut State, node: DrmNode, crtc: crt
     if wanted.is_empty() {
         return;
     }
-    let mut renderer = match b.gpus.single_renderer(&d.render_node) {
+    // the picture is made in memory, so the main card, which holds the programs' pictures, draws it for any screen
+    let mut renderer = match b.gpus.single_renderer(&primary_render) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("zohara-session: could not take a screenshot: {e}");
@@ -535,8 +874,9 @@ fn picture(renderer: &mut GlesRenderer, state: &State, output: &Output, with_poi
 
 /// `Some(Ok(true))`: a picture was sent and the screen will answer. `None`: this screen is gone.
 fn draw(b: &mut DrmBackend, state: &State, node: DrmNode, crtc: crtc::Handle) -> Option<Result<bool, String>> {
+    let primary_render = b.devices.get(&b.primary)?.render_node;
     let d = b.devices.get_mut(&node)?;
-    let mut renderer = match b.gpus.single_renderer(&d.render_node) {
+    let mut renderer = match renderer_for(&mut b.gpus, primary_render, d.render_node) {
         Ok(r) => r,
         Err(e) => return Some(Err(format!("no renderer: {e}"))),
     };
@@ -585,4 +925,47 @@ fn frame_shown(state: &mut State, node: DrmNode, crtc: crtc::Handle) {
     }
     state.send_frames(&output);
     state.handle.insert_idle(move |s| render_screen(s, node, crtc));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A copy of what the kernel shows under /sys/class/drm: one folder per connector with its status.
+    fn sys_with(name: &str, connectors: &[(&str, &str)]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("zohara-drm-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (connector, status) in connectors {
+            let dir = root.join(connector);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("status"), format!("{status}\n")).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn a_card_is_in_use_only_when_a_screen_is_plugged_into_it() {
+        let sys = sys_with(
+            "screens",
+            &[
+                ("card0-HDMI-A-2", "disconnected"),
+                ("card1-eDP-1", "connected"),
+                ("card1-HDMI-A-1", "disconnected"),
+                ("card10-DP-1", "connected"),
+            ],
+        );
+        assert!(!has_connected_screen(&sys, "card0"), "card0 has no screen");
+        assert!(has_connected_screen(&sys, "card1"));
+        // card10's screen is not card1's
+        let only_ten = sys_with("ten", &[("card1-DP-1", "disconnected"), ("card10-DP-1", "connected")]);
+        assert!(!has_connected_screen(&only_ten, "card1"));
+        assert!(has_connected_screen(&only_ten, "card10"));
+        // plugging a monitor into the second card is noticed
+        std::fs::write(sys.join("card0-HDMI-A-2/status"), "connected\n").unwrap();
+        assert!(has_connected_screen(&sys, "card0"));
+        // nothing there at all
+        assert!(!has_connected_screen(&sys.join("none"), "card0"));
+        let _ = std::fs::remove_dir_all(&sys);
+        let _ = std::fs::remove_dir_all(&only_ten);
+    }
 }

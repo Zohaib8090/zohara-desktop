@@ -1,5 +1,7 @@
 //! Version 1 preset schema types matching `docs/PRESETS.md`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use ui_sizes::{BarSizes, UiSizes};
 
@@ -16,6 +18,25 @@ pub struct Preset {
     /// The sizes of the parts that are not bars (the menu, the pointer ...), each on its own.
     #[serde(default, skip_serializing_if = "UiSizes::is_empty")]
     pub ui: UiSizes,
+    /// Which graphics card apps prefer.
+    #[serde(default, skip_serializing_if = "GpuConfig::is_empty")]
+    pub gpu: GpuConfig,
+}
+
+/// The graphics card each app prefers on a laptop with two: app id (the name of its `.desktop` file without the
+/// extension) to "auto" (also "hybrid"), "intel" or "nvidia". The names are checked when the preset is read; the shell
+/// turns them into environment variables for programs started from it (a preference, not a lock).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuConfig {
+    #[serde(default)]
+    pub apps: BTreeMap<String, String>,
+}
+
+impl GpuConfig {
+    pub fn is_empty(&self) -> bool {
+        self.apps.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

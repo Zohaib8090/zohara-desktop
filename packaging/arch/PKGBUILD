@@ -11,10 +11,17 @@ depends=('glibc' 'libgcc' 'libglvnd' 'libinput' 'libxkbcommon' 'mesa' 'pam' 'sea
     # the bar and the start menu
     'gtk4' 'gtk4-layer-shell'
     # a terminal to start programs from, and the password prompt that leads back to Plasma
-    'foot' 'polkit-kde-agent')
+    'foot' 'polkit-kde-agent'
+    # the volume keys (wpctl)
+    'wireplumber'
+    # choosing the sound output (pactl), the low-battery warning (notify-send)
+    'libpulse' 'libnotify'
+    # a screenshot also goes on the clipboard
+    'wl-clipboard')
 makedepends=('cargo')
 optdepends=(
     'grim: Print Screen saves a picture'
+    'xwayland-satellite: X11 programs'
     'xdg-desktop-portal-kde: file dialogs and the dark colour setting for programs'
 )
 backup=('etc/pam.d/zohara-lock')

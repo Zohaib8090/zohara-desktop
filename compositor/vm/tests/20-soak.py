@@ -7,7 +7,7 @@ def figures():
     return (int(out[0]) // 1024, int(out[1])) if len(out) == 2 else (0, 0)
 def one():
     sh(ENV + " timeout 40 sh churn.sh >/dev/null 2>&1")
-    for combo in (('meta_l', 'up'), ('meta_l', 'left'), ('meta_l', 'down'), ('meta_l', 'f'), ('meta_l', 'f'), ('alt', 'tab'), ('meta_l', 'm'), ('alt', 'tab')):
+    for combo in (('meta_l', 'up'), ('meta_l', 'left'), ('meta_l', 'down'), ('meta_l', 'down'), ('meta_l', 'f'), ('meta_l', 'f'), ('alt', 'tab'), ('meta_l', 'm'), ('alt', 'tab')):
         vm.press(*combo); time.sleep(0.25)
     click(158, 115); key('esc'); finger('drag 470 115 600 300 8'); finger('drag 600 300 470 115 8'); vm.press('print'); time.sleep(0.5)
 # memory climbs and settles over the first rounds (buffers, pictures, caches): measured after that

@@ -6,8 +6,10 @@ version = 4
 name = "adapter-kwin"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "shell-adapter",
  "shell-model",
+ "toml 0.8.23",
  "wayland-client",
  "wayland-protocols-plasma",
 ]
@@ -646,6 +648,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "notifications"
+version = "0.1.0"
+dependencies = [
+ "gio",
+ "glib",
+]
+
+[[package]]
 name = "pango"
 version = "0.22.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -684,10 +694,12 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 name = "preset"
 version = "0.1.0"
 dependencies = [
+ "quick-xml",
  "serde",
  "shell-adapter",
  "shell-model",
  "toml 0.8.23",
+ "toml_edit 0.22.27",
  "ui-sizes",
  "zip",
 ]
@@ -695,6 +707,10 @@ dependencies = [
 [[package]]
 name = "preset-ui"
 version = "0.1.0"
+dependencies = [
+ "gtk4",
+ "preset",
+]
 
 [[package]]
 name = "proc-macro-crate"
@@ -836,6 +852,7 @@ dependencies = [
  "gtk4",
  "shell-adapter",
  "shell-model",
+ "shell-services",
  "ui-sizes",
 ]
 
@@ -855,6 +872,7 @@ dependencies = [
  "gtk4",
  "gtk4-layer-shell",
  "libc",
+ "notifications",
  "preset",
  "shell-adapter",
  "shell-model",
@@ -1017,6 +1035,7 @@ name = "ui-sizes"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -1178,7 +1197,9 @@ dependencies = [
  "adapter-kwin",
  "adapter-standard",
  "gtk4",
+ "notifications",
  "preset",
+ "preset-ui",
  "shell-adapter",
  "shell-model",
  "shell-parts",
@@ -1189,6 +1210,9 @@ dependencies = [
 [[package]]
 name = "zohara-shell-restore"
 version = "0.1.0"
+dependencies = [
+ "adapter-kwin",
+]
 
 [[package]]
 name = "zopfli"
