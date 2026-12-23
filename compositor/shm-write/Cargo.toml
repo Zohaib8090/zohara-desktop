@@ -2,7 +2,7 @@
 name = "zohara-shm-write"
 version = "0.1.0"
 edition = "2024"
-license = "AGPL-3.0-or-later"
+license = "LicenseRef-MIT-No-AI"
 
 # The only crate of the compositor with unsafe code (see ../UNSAFE.md), so it does not take the workspace's lints.
 [lints.rust]

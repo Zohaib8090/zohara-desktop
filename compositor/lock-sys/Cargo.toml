@@ -2,7 +2,7 @@
 name = "zohara-lock-sys"
 version = "0.1.0"
 edition = "2024"
-license = "AGPL-3.0-or-later"
+license = "LicenseRef-MIT-No-AI"
 
 # Holds the lock screen's unsafe code (see ../UNSAFE.md), so it does not take the workspace's lints.
 [lints.rust]

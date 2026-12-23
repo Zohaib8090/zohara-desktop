@@ -30,7 +30,7 @@ members = ["crates/shell-model"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "AGPL-3.0-or-later"
+license = "LicenseRef-MIT-No-AI"
 EOF
 cp "$REPO_ROOT/crates/shell-model/Cargo.toml" "$WS_COPY/crates/shell-model/"
 cat > "$WS_COPY/crates/shell-model/src/lib.rs" <<'EOF'

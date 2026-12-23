@@ -4,6 +4,7 @@ all-features = true
 [licenses]
 version = 2
 allow = [
+    "LicenseRef-MIT-No-AI",
     "AGPL-3.0-or-later",
     "GPL-3.0-or-later",
     "GPL-3.0-only",

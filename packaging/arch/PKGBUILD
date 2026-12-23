@@ -6,7 +6,7 @@ pkgrel=1
 pkgdesc="Zohara's own desktop session (experimental), next to Plasma"
 arch=('x86_64')
 url='https://github.com/Zohaib8090/zohara'
-license=('AGPL-3.0-or-later' 'MIT')
+license=('LicenseRef-MIT-No-AI' 'MIT')
 depends=('glibc' 'libgcc' 'libglvnd' 'libinput' 'libxkbcommon' 'mesa' 'pam' 'seatd' 'systemd-libs'
     # the bar and the start menu
     'gtk4' 'gtk4-layer-shell'
@@ -47,5 +47,6 @@ package() {
     install -Dm644 "$root/packaging/zohara.desktop" "$pkgdir/usr/share/wayland-sessions/zohara.desktop"
     install -Dm644 "$root/packaging/zohara-portals.conf" "$pkgdir/usr/share/xdg-desktop-portal/zohara-portals.conf"
     install -Dm644 "$root/compositor/SESSION.md" "$pkgdir/usr/share/doc/$pkgname/SESSION.md"
+    install -Dm644 "$root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm644 "$root/THIRD-PARTY-LICENSES.md" "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-LICENSES.md"
 }
