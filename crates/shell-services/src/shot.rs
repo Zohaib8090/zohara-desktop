@@ -79,6 +79,7 @@ mod tests {
 
     #[test]
     fn an_opener_that_fails_is_told_and_one_that_stays_counts_as_opened() {
+        let _program = crate::system::PROGRAM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let wait = Duration::from_secs(5);
         assert!(started(&mut Command::new("true"), wait));
         assert!(!started(&mut Command::new("false"), wait));
