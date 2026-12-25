@@ -1,11 +1,13 @@
-//! The picture behind everything: `appearance.wallpaper` in the settings file, else `ZOHARA_WALLPAPER` (which the
-//! login script takes from Plasma). A PNG or JPEG, or a Plasma wallpaper folder. It is read and sized in a thread of its
-//! own, so a large picture never holds up the screen. A shell's own background surface covers it.
+//! The picture behind everything: `appearance.wallpaper` in the settings file or `[wallpapers]` for one screen, else
+//! what was chosen by hand (`wallpaper_choice.rs` has the order), else `ZOHARA_WALLPAPER` (which the login script takes
+//! from Plasma). A PNG or JPEG, or a Plasma wallpaper folder. It is read and sized in a thread of its own, so a large
+//! picture never holds up the screen. A shell's own background surface covers it.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
+    output::Output,
     reexports::calloop::channel::{self, Sender},
     utils::Transform,
 };
@@ -13,64 +15,119 @@ use smithay::{
 use crate::{
     picture::{Picture, load, path_of, picture_file},
     state::State,
+    wallpaper_choice::{self as choice, Ask, Choices, Wanted},
+    wallpaper_fit::arrange,
 };
 
-/// The picture sized for each screen; screens that take the same file share one reading of it.
-fn make(path: &Path, sizes: &[(usize, usize)]) -> Result<Vec<ForScreen>, String> {
-    let mut read: Option<(PathBuf, Picture)> = None;
-    let mut made = Vec::new();
-    for &(w, h) in sizes {
-        let file = picture_file(path, (w, h));
-        if read.as_ref().is_none_or(|(f, _)| *f != file) {
-            let picture = load(&file)?;
-            read = Some((file, picture));
-        }
-        if let Some((_, picture)) = &read {
-            made.push(((w, h), picture.cover(w, h)));
+/// One picture to make: the same for every screen that wants the same at the same size.
+#[derive(Debug, Clone, PartialEq)]
+struct Job {
+    screens: Vec<String>,
+    /// In pixels.
+    size: (usize, usize),
+    wanted: Wanted,
+}
+
+/// The jobs for the screens, each with its name and pixels, and what it shows.
+fn jobs(screens: Vec<(String, (usize, usize), Wanted)>) -> Vec<Job> {
+    let mut jobs: Vec<Job> = Vec::new();
+    for (name, size, wanted) in screens {
+        match jobs.iter_mut().find(|j| j.size == size && j.wanted == wanted) {
+            Some(job) => job.screens.push(name),
+            None => jobs.push(Job { screens: vec![name], size, wanted }),
         }
     }
-    Ok(made)
+    jobs
 }
 
-/// What the thread sends back: the picture sized for each screen asked for.
+/// The pixels for each job; jobs that take the same file one after the other share one reading of it.
+fn make(jobs: &[Job]) -> Vec<Result<Vec<u8>, String>> {
+    let mut read: Option<(PathBuf, Result<Picture, String>)> = None;
+    jobs.iter()
+        .map(|job| {
+            let file = picture_file(&path_of(&job.wanted.picture), job.size);
+            if read.as_ref().is_none_or(|(f, _)| *f != file) {
+                let picture = load(&file);
+                read = Some((file, picture));
+            }
+            match read.as_ref().map(|(_, picture)| picture) {
+                Some(Ok(picture)) => Ok(arrange(picture, job.wanted.fit, job.wanted.colour, job.size)),
+                Some(Err(e)) => Err(e.clone()),
+                None => Err("no picture".into()),
+            }
+        })
+        .collect()
+}
+
+/// What the thread sends back: the jobs it had, and the pixels of each.
 pub struct Loaded {
-    path: PathBuf,
-    sizes: Vec<ForScreen>,
+    jobs: Vec<Job>,
+    made: Vec<Result<Vec<u8>, String>>,
 }
 
-/// One screen size in pixels, and the picture for it.
-type ForScreen = ((usize, usize), Vec<u8>);
+/// A picture ready to draw, for these screens.
+pub struct Ready {
+    screens: Vec<String>,
+    /// In pixels.
+    pub size: (i32, i32),
+    pub picture: MemoryRenderBuffer,
+}
 
 #[derive(Default)]
 pub struct Wallpaper {
-    /// The picture wanted and the screen sizes it was asked for.
-    asked: Option<(PathBuf, Vec<(usize, usize)>)>,
-    /// Ready to draw, by screen size in pixels.
-    pub ready: Vec<((i32, i32), MemoryRenderBuffer)>,
-    answers: Option<Sender<Result<Loaded, String>>>,
+    asked: Vec<Job>,
+    ready: Vec<Ready>,
+    answers: Option<Sender<Loaded>>,
+    /// Chosen in the shell's wallpaper window, and the settings it was chosen over.
+    hand: Option<Choices>,
+    settings: Choices,
+}
+
+impl Wallpaper {
+    /// The picture ready for a screen of this many pixels.
+    pub fn on(&self, screen: &str, size: (i32, i32)) -> Option<&MemoryRenderBuffer> {
+        self.ready.iter().find(|r| r.size == size && r.screens.iter().any(|s| s == screen)).map(|r| &r.picture)
+    }
+
+    /// Takes in what was made. The picture in use stays on the screens whose new one could not be read.
+    fn take(&mut self, loaded: Loaded) {
+        // a later choice may have overtaken this one
+        if self.asked != loaded.jobs {
+            return;
+        }
+        let mut failed: Vec<String> = Vec::new();
+        let mut next = Vec::new();
+        for (job, made) in loaded.jobs.into_iter().zip(loaded.made) {
+            match made {
+                Ok(pixels) => {
+                    let size = (job.size.0 as i32, job.size.1 as i32);
+                    let picture = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, size, 1, Transform::Normal, None);
+                    next.push(Ready { screens: job.screens, size, picture });
+                }
+                Err(e) => {
+                    eprintln!("zohara-session: wallpaper not used. {e}");
+                    failed.extend(job.screens);
+                }
+            }
+        }
+        for mut old in self.ready.drain(..) {
+            old.screens.retain(|s| failed.contains(s));
+            if !old.screens.is_empty() {
+                next.push(old);
+            }
+        }
+        self.ready = next;
+    }
 }
 
 impl State {
     pub fn watch_wallpaper(&mut self) {
+        self.wallpaper.settings = self.config.wallpapers.clone();
+        self.wallpaper.hand = choice::path().and_then(|file| choice::recall(&file, &self.wallpaper.settings));
         let (answers, heard) = channel::channel();
-        let added = self.handle.insert_source(heard, |event: channel::Event<Result<Loaded, String>>, (), state| {
-            let channel::Event::Msg(result) = event else { return };
-            match result {
-                Ok(loaded) => {
-                    // a later choice may have overtaken this one
-                    if state.wallpaper.asked.as_ref().is_some_and(|(p, _)| *p == loaded.path) {
-                        state.wallpaper.ready = loaded
-                            .sizes
-                            .into_iter()
-                            .map(|((w, h), pixels)| {
-                                let size = (w as i32, h as i32);
-                                (size, MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, size, 1, Transform::Normal, None))
-                            })
-                            .collect();
-                    }
-                }
-                // the picture in use stays
-                Err(e) => eprintln!("zohara-session: wallpaper not used. {e}"),
+        let added = self.handle.insert_source(heard, |event: channel::Event<Loaded>, (), state| {
+            if let channel::Event::Msg(loaded) = event {
+                state.wallpaper.take(loaded);
             }
         });
         match added {
@@ -79,44 +136,120 @@ impl State {
         }
     }
 
-    /// The picture the person chose: the settings file's, else the one the login script names.
+    /// The picture for every screen: chosen by hand, else the settings file's, else the one the login script names. The
+    /// lock screen has it too.
     pub fn chosen_wallpaper(&self) -> Option<String> {
-        self.config
-            .appearance
-            .wallpaper
-            .clone()
-            .or_else(|| std::env::var("ZOHARA_WALLPAPER").ok())
-            .filter(|w| !w.trim().is_empty())
+        self.wallpaper_for(&[]).map(|w| w.picture)
     }
 
-    /// Called every round: asks for the picture again when the choice or the screens changed.
-    pub fn sync_wallpaper(&mut self) {
-        let Some(chosen) = self.chosen_wallpaper() else {
-            self.wallpaper.asked = None;
-            self.wallpaper.ready.clear();
-            return;
+    fn wallpaper_for(&self, names: &[String]) -> Option<Wanted> {
+        let usual = std::env::var("ZOHARA_WALLPAPER").ok();
+        choice::wanted(names, self.wallpaper.hand.as_ref(), &self.config.wallpapers, usual.as_deref())
+    }
+
+    /// The names a screen may have in the settings: its connector, then its make, model and serial.
+    fn wallpaper_names(&self, output: &Output) -> Vec<String> {
+        #[cfg(feature = "drm")]
+        let identity = self.screen_identity(output);
+        #[cfg(not(feature = "drm"))]
+        let identity = None;
+        std::iter::once(output.name()).chain(identity).collect()
+    }
+
+    /// What the shell's wallpaper window asked for: held until the settings file says something new about wallpapers.
+    pub fn choose_wallpaper(&mut self, ask: Ask) {
+        self.wallpaper.hand = choice::after(self.wallpaper.hand.take(), &self.config.wallpapers, ask);
+        self.keep_wallpaper();
+    }
+
+    fn keep_wallpaper(&self) {
+        let kept = match choice::path() {
+            Some(file) => choice::remember(&file, self.wallpaper.hand.as_ref(), &self.config.wallpapers),
+            None => Err("no home folder".into()),
         };
-        let path = path_of(chosen.trim());
-        let mut sizes: Vec<(usize, usize)> = self
+        if let Err(e) = kept {
+            eprintln!("zohara-session: the wallpaper is not kept for the next start: {e}");
+        }
+    }
+
+    /// Called every round: asks for the pictures again when the choice or the screens changed.
+    pub fn sync_wallpaper(&mut self) {
+        if self.wallpaper.settings != self.config.wallpapers {
+            self.wallpaper.settings = self.config.wallpapers.clone();
+            if self.wallpaper.hand.take().is_some() {
+                self.keep_wallpaper();
+            }
+        }
+        let screens = self
             .space
             .outputs()
-            .filter_map(crate::render::screen_pixels)
-            .filter_map(|p| Some((usize::try_from(p.w).ok()?, usize::try_from(p.h).ok()?)))
-            .filter(|(w, h)| Picture::checked(*w, *h).is_ok())
+            .filter_map(|o| {
+                let p = crate::render::screen_pixels(o)?;
+                let size = (usize::try_from(p.w).ok()?, usize::try_from(p.h).ok()?);
+                Picture::checked(size.0, size.1).ok()?;
+                Some((o.name(), size, self.wallpaper_for(&self.wallpaper_names(o))?))
+            })
             .collect();
-        sizes.sort_unstable();
-        sizes.dedup();
-        if sizes.is_empty() || self.wallpaper.asked.as_ref() == Some(&(path.clone(), sizes.clone())) {
+        let jobs = jobs(screens);
+        if self.wallpaper.asked == jobs {
+            return;
+        }
+        // a screen that has no wallpaper any more
+        self.wallpaper.ready.retain(|r| r.screens.iter().any(|s| jobs.iter().any(|j| j.screens.contains(s))));
+        if jobs.is_empty() {
+            self.wallpaper.asked = jobs;
             return;
         }
         let Some(answers) = self.wallpaper.answers.clone() else { return };
-        self.wallpaper.asked = Some((path.clone(), sizes.clone()));
+        self.wallpaper.asked = jobs.clone();
         let started = std::thread::Builder::new().name("wallpaper".into()).spawn(move || {
-            let result: Result<Loaded, String> = make(&path, &sizes).map(|made| Loaded { sizes: made, path });
-            let _ = answers.send(result);
+            let made = make(&jobs);
+            let _ = answers.send(Loaded { jobs, made });
         });
         if let Err(e) = started {
             eprintln!("zohara-session: no wallpaper: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wallpaper_fit::Fit;
+
+    fn wanted(picture: &str, fit: Fit) -> Wanted {
+        Wanted { picture: picture.into(), fit, colour: [0; 3] }
+    }
+
+    fn screen(name: &str, size: (usize, usize), wanted: Wanted) -> (String, (usize, usize), Wanted) {
+        (name.to_owned(), size, wanted)
+    }
+
+    #[test]
+    fn screens_that_show_the_same_share_a_picture() {
+        let same = || wanted("/a.png", Fit::Fill);
+        let got = jobs(vec![
+            screen("A", (10, 10), same()),
+            screen("B", (10, 10), same()),
+            screen("C", (20, 10), same()),
+            screen("D", (10, 10), wanted("/a.png", Fit::Tile)),
+        ]);
+        let screens: Vec<Vec<String>> = got.iter().map(|j| j.screens.clone()).collect();
+        assert_eq!(screens, [vec!["A", "B"], vec!["C"], vec!["D"]]);
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_read_leaves_the_old_one_on_its_screen_only() {
+        let job = |name: &str| Job { screens: vec![name.to_owned()], size: (2, 1), wanted: wanted(name, Fit::Fill) };
+        let mut w = Wallpaper { asked: vec![job("A"), job("B")], ..Wallpaper::default() };
+        w.take(Loaded { jobs: vec![job("A"), job("B")], made: vec![Ok(vec![1; 8]), Ok(vec![2; 8])] });
+        assert!(w.on("A", (2, 1)).is_some() && w.on("B", (2, 1)).is_some() && w.on("A", (3, 1)).is_none());
+        w.take(Loaded { jobs: vec![job("A"), job("B")], made: vec![Ok(vec![3; 8]), Err("broken".into())] });
+        assert!(w.on("A", (2, 1)).is_some() && w.on("B", (2, 1)).is_some());
+        assert_eq!(w.ready.len(), 2);
+        // an answer that a later choice overtook is dropped
+        w.asked = vec![job("C")];
+        w.take(Loaded { jobs: vec![job("A")], made: vec![Ok(vec![4; 8])] });
+        assert_eq!(w.ready.len(), 2);
     }
 }

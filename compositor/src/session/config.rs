@@ -7,7 +7,14 @@
 //!
 //! [appearance]
 //! wallpaper = "/home/me/Pictures/sea.jpg"
+//! wallpaper_fit = "fill"         # "fill", "fit", "stretch", "center" or "tile" (see wallpaper_fit.rs)
+//! wallpaper_colour = "#102030"   # round a picture that does not cover the screen; black when absent
 //! text_scale = 1.25              # 0.8 to 2.0 for all text (titles, menus, overview, the shell); 1 when absent
+//!
+//! [wallpapers."HDMI-A-1"]        # one screen, by its connector or make, model and serial; what is left out is as above
+//! picture = "/home/me/Pictures/hills.jpg"
+//! fit = "fit"
+//! colour = "#000000"
 //!
 //! [night_light]                  # warmer colours; Super+N switches it by hand
 //! on = false
@@ -154,6 +161,8 @@ use smithay::input::keyboard::{Keysym, ModifiersState, xkb};
 use crate::screens::{Rules, Wish, parse_mode};
 use crate::access::Access;
 use crate::gestures::Gestures;
+use crate::wallpaper_choice::{Choice, Choices, MOST_SCREENS as MOST_WALLPAPERS};
+use crate::wallpaper_fit::Fit;
 use crate::window_rule;
 
 /// More than any hand-written settings file needs.
@@ -257,6 +266,12 @@ pub enum Action {
     MagnifyReset,
     /// The colour filter of the whole screen goes to the next one (Super+Alt+c by default); after the last, none.
     ColourFilter,
+    /// The list of the shortcuts (Super+slash or Super+F1 by default).
+    Shortcuts,
+    /// The USB drives and cards that are plugged in.
+    Drives,
+    /// The window that chooses the wallpaper.
+    Wallpaper,
     /// The on-screen keyboard is shown, or hidden if it is shown (Super+Ctrl+O by default).
     OnScreenKeyboard,
 }
@@ -375,6 +390,9 @@ impl Action {
             "magnify-out" => Self::MagnifyOut,
             "magnify-reset" => Self::MagnifyReset,
             "colour-filter" => Self::ColourFilter,
+            "shortcuts" => Self::Shortcuts,
+            "drives" => Self::Drives,
+            "wallpaper" => Self::Wallpaper,
             "on-screen-keyboard" => Self::OnScreenKeyboard,
             _ => return taskbar_named(name),
         })
@@ -476,6 +494,9 @@ const USUAL: &[(Action, &str)] = &[
     (Action::MagnifyReset, "Super+0"),
     (Action::ColourFilter, "Super+Alt+c"),
     (Action::OnScreenKeyboard, "Super+Ctrl+O"),
+    (Action::Shortcuts, "Super+slash"),
+    // the slash is behind Shift on some layouts; F1 is a key of its own on every one
+    (Action::Shortcuts, "Super+F1"),
 ];
 
 /// A key with the modifiers that go with it.
@@ -520,6 +541,17 @@ impl Chord {
             return Err(format!("\"{text}\" needs Ctrl, Alt or Super, or programs could not type it"));
         }
         Ok(chord)
+    }
+
+    /// As a person writes it: "Super+Shift+Left".
+    pub fn text(&self) -> String {
+        let mut words: Vec<String> = [(self.logo, "Super"), (self.ctrl, "Ctrl"), (self.alt, "Alt"), (self.shift, "Shift")]
+            .into_iter()
+            .filter(|(held, _)| *held)
+            .map(|(_, name)| name.to_owned())
+            .collect();
+        words.push(crate::shortcut_sheet::key_text(&xkb::keysym_get_name(self.key)));
+        words.join("+")
     }
 
     pub fn matches(&self, mods: &ModifiersState, key: Keysym) -> bool {
@@ -600,6 +632,10 @@ impl Default for NightLight {
 pub struct Appearance {
     /// A PNG or JPEG file, or a Plasma wallpaper folder. Empty or not set: `ZOHARA_WALLPAPER`.
     pub wallpaper: Option<String>,
+    /// How it lies on a screen of another shape. Not set: it covers the screen.
+    pub wallpaper_fit: Option<Fit>,
+    /// `#rrggbb`: the colour where the picture does not reach. Not set: black.
+    pub wallpaper_colour: Option<String>,
     /// Windows and menus fade and move as they come and go. Not set: yes.
     pub animations: Option<bool>,
     /// How round the corners of framed windows are, in points; 0 is square. Not set: 8.
@@ -1034,6 +1070,7 @@ enum Keys {
 struct File {
     display: Display,
     appearance: Appearance,
+    wallpapers: BTreeMap<String, Choice>,
     night_light: NightLight,
     keyboard: Keyboard,
     tablet: Tablet,
@@ -1059,6 +1096,8 @@ struct File {
 pub struct Config {
     pub display: Display,
     pub appearance: Appearance,
+    /// The `[appearance]` wallpaper for every screen, and `[wallpapers]` for single ones.
+    pub wallpapers: Choices,
     pub night_light: NightLight,
     pub keyboard: Keyboard,
     pub tablet: Tablet,
@@ -1079,6 +1118,8 @@ pub struct Config {
     /// Exact app ids before patterns, then in the order of the file's keys; the first rule that matches a window is used.
     pub window_rules: Vec<window_rule::Rule>,
     pub shortcuts: Vec<(Chord, Action)>,
+    /// The entries that were left out, and why. The rest of the file is used.
+    pub left_out: Vec<String>,
 }
 
 impl Default for Config {
@@ -1093,6 +1134,18 @@ impl Config {
         if file.display.scale.is_some_and(|s| !usable_scale(s.value())) {
             return Err("display.scale must be 1 to 3 in steps of 0.25".into());
         }
+        let every = Choice { picture: file.appearance.wallpaper.clone(), fit: file.appearance.wallpaper_fit, colour: file.appearance.wallpaper_colour.clone() };
+        every.checked("appearance.wallpaper_")?;
+        if file.wallpapers.len() > MOST_WALLPAPERS {
+            return Err(format!("wallpapers takes at most {MOST_WALLPAPERS} screens"));
+        }
+        for (name, one) in &file.wallpapers {
+            if !plain_name(name, 64) {
+                return Err("the name of a screen in wallpapers is empty, too long or odd".into());
+            }
+            one.checked(&format!("wallpapers.{name}."))?;
+        }
+        let wallpapers = Choices { every, screens: std::mem::take(&mut file.wallpapers) };
         let night = &file.night_light;
         if crate::night::clock(&night.from).is_none() || crate::night::clock(&night.to).is_none() {
             return Err("night_light.from and night_light.to must be times as \"HH:MM\"".into());
@@ -1162,11 +1215,12 @@ impl Config {
             return Err(format!("window_rules takes at most {MOST_RULES} rules"));
         }
         // a bad rule is named and left out; it does not stop the file
+        let mut left_out = Vec::new();
         let mut rules = Vec::new();
         for (id, value) in &file.window_rules {
             match window_rule::parse(id, value) {
                 Ok(rule) => rules.push(rule),
-                Err(why) => eprintln!("window_rules.\"{}\" left out: {why}", window_rule::short(id)),
+                Err(why) => left_out.push(format!("window_rules.\"{}\" left out: {why}", window_rule::short(id))),
             }
         }
         // the more exact rule first; else in the order of the keys
@@ -1192,18 +1246,19 @@ impl Config {
             }
         }
         let (gestures, wrong) = Gestures::read(&file.gestures);
-        for why in wrong {
-            eprintln!("{why}");
-        }
+        left_out.extend(wrong);
         let (accessibility, wrong) = Access::read(&file.accessibility);
-        for why in wrong {
+        left_out.extend(wrong);
+        for why in &left_out {
             eprintln!("{why}");
         }
         Ok(Self {
+            left_out,
             gestures,
             accessibility,
             display: file.display,
             appearance: file.appearance,
+            wallpapers,
             night_light: file.night_light,
             keyboard: file.keyboard,
             tablet: file.tablet,
@@ -1243,6 +1298,10 @@ impl Source {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
         // "never looked" differs from "no file", so the first look always reports
         Self { path: dir.map(|d| d.join("zohara/compositor.toml")), seen: Some((SystemTime::UNIX_EPOCH, u64::MAX)) }
+    }
+
+    pub fn path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
     }
 
     /// The new settings when the file changed since the last look: `Ok(None)` when nothing changed.

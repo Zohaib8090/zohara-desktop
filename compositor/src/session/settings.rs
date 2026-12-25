@@ -24,6 +24,8 @@ pub fn output_scale(scale: f64) -> Scale {
 
 impl State {
     pub fn watch_settings(&mut self) {
+        // also when there is no settings file to read
+        self.say_settings(None);
         self.read_settings();
         self.recall_text_size();
         self.recall_access();
@@ -75,9 +77,13 @@ impl State {
                 // open windows that a rule now hides are hidden at once
                 self.mark_hidden_from_capture();
                 self.apply_settings();
+                self.say_settings(None);
             }
             Ok(None) => {}
-            Err(e) => eprintln!("zohara-session: settings not used, the old ones stay. {e}"),
+            Err(e) => {
+                eprintln!("zohara-session: settings not used, the old ones stay. {e}");
+                self.say_settings(Some(&e));
+            }
         }
     }
 

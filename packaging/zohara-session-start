@@ -70,7 +70,8 @@ if [ -r "$appletsrc" ]; then
     [ -n "$picture" ] && export ZOHARA_WALLPAPER="$picture"
 fi
 
-# what to start inside the session: ~/.config/zohara/autostart (one command per line), else the shell, else a terminal
+# what to start inside the session: ~/.config/zohara/autostart (one command per line), else the shell, else a terminal.
+# The usual autostart folders come on top of it (--autostart below)
 AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/zohara/autostart"
 # Services started over D-Bus or by systemd (the portals among them) must learn which display to use. Run inside the
 # session, where WAYLAND_DISPLAY is set.
@@ -147,7 +148,8 @@ if [ "${nothing:-0}" -eq 1 ]; then
 fi
 
 began=$(date +%s)
-zohara-session --drm "$@" >"$LOG/session.log" 2>&1
+# --autostart: the programs of the usual autostart folders (~/.config/autostart and /etc/xdg/autostart) start too
+zohara-session --drm --autostart "$@" >"$LOG/session.log" 2>&1
 status=$?
 # also before Plasma takes over: it brings the graphical session up itself
 systemctl --user stop zohara-session.target 2>/dev/null

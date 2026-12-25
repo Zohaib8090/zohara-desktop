@@ -18,7 +18,7 @@ where
     R::TextureId: Clone + Send + 'static,
 {
     let (w, h) = (screen.pixels.w, screen.pixels.h);
-    let Some((_, picture)) = state.wallpaper.ready.iter().find(|(size, _)| *size == (w, h)) else { return };
+    let Some(picture) = state.wallpaper.on(&screen.output.name(), (w, h)) else { return };
     let at: Point<f64, Physical> = (0.0, 0.0).into();
     // the whole picture: without this only the corner as large as the screen in points would be taken
     let whole = Rectangle::from_size((f64::from(w), f64::from(h)).into());
