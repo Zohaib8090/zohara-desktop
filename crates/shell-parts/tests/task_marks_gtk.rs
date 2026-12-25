@@ -187,6 +187,32 @@ fn the_marks_show_on_the_right_button_and_say_what_changed() {
         "a steady state says nothing"
     );
 
+    // the long pill follows the window in use, with nothing else changing
+    let in_use = |root: &gtk4::Widget| -> Vec<String> {
+        with_class(root, "zohara-task-active")
+            .iter()
+            .filter_map(|w| {
+                w.downcast_ref::<gtk4::Button>()
+                    .and_then(|b| b.tooltip_text())
+                    .map(|t| t.to_string())
+            })
+            .collect()
+    };
+    assert_eq!(with_class(&root, "zohara-task-running").len(), 2, "both buttons have a pill");
+    assert!(in_use(&root).is_empty(), "no window is in use yet");
+    windows.borrow_mut()[0].active = true;
+    pump(400);
+    assert_eq!(in_use(&root), vec!["Mail".to_owned()], "the window in use");
+    windows.borrow_mut()[0].active = false;
+    windows.borrow_mut()[1].active = true;
+    pump(400);
+    assert_eq!(in_use(&root), vec!["Doc".to_owned()], "the pill moves with the focus");
+    let pills: Vec<(i32, i32)> = with_class(&root, "zohara-task-run")
+        .iter()
+        .map(|w| (w.width(), w.height()))
+        .collect();
+    assert_eq!(pills, vec![(6, 3), (16, 3)], "short behind, long in use, as drawn");
+
     *marks.borrow_mut() = TaskMarks::default();
     pump(600);
     assert!(
