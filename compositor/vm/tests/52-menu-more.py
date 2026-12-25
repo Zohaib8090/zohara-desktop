@@ -15,7 +15,7 @@ feet = lambda: sh('pgrep -cx foot').strip()
 def open_foot():
     sh(ENV + " rm -f /tmp/wmtest/typed; setsid foot --title=FRAMED -- sh -c 'cat >> /tmp/wmtest/typed' > foot.log 2>&1 < /dev/null &"); nap(4)
 typed = lambda: sh('cat /tmp/wmtest/typed')
-MOVE, RESIZE, ABOVE, ALL = 5, 6, 7, 8
+MOVE, RESIZE, ABOVE, ALL = 5, 6, 7, 9
 def alt_space(downs):
     key('alt', 'spc')
     for _ in range(downs): key('down')

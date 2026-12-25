@@ -7,6 +7,7 @@
 //! | `lock`       | the lock program, instead of everything else    | yes                        |
 //! | `fullscreen` | a full-screen window and what may lie over it   | yes                        |
 //! | `desktop`    | the windows, their frames, bars, menus and dock | yes                        |
+//! | `shadow`     | the shadow round a window's frame               | yes                        |
 //! | `wallpaper`  | the picture behind everything                   | **no**: screen pixels      |
 
 pub mod closing;
@@ -19,6 +20,7 @@ mod pick;
 mod pointer;
 pub mod rounded;
 use rounded::Shade;
+pub mod shadow;
 mod wallpaper;
 pub mod zoom;
 
@@ -53,12 +55,14 @@ smithay::backend::renderer::element::render_elements! {
     Surface=WaylandSurfaceRenderElement<R>,
     Rounded=rounded::Rounded<R>,
     Closing=closing::Closing,
+    Shadow=shadow::Shadow,
     // the wallpaper, and the pictures of a window's frame while it stretches
     Wallpaper=RescaleRenderElement<MemoryRenderBufferRenderElement<R>>,
     // the other parts of a window while it stretches to a new size
     StretchedSolid=RescaleRenderElement<SolidColorRenderElement>,
     StretchedSurface=RescaleRenderElement<WaylandSurfaceRenderElement<R>>,
     StretchedRounded=RescaleRenderElement<rounded::Rounded<R>>,
+    StretchedShadow=RescaleRenderElement<shadow::Shadow>,
     // the whole screen drawn through a colour filter (`filter`)
     Filtered=filter::Filtered<R>,
     // the parts above, drawn larger by the magnifier (`magnify`, `zoom`)
@@ -68,10 +72,12 @@ smithay::backend::renderer::element::render_elements! {
     ZoomSurface=zoom::Zoomed<WaylandSurfaceRenderElement<R>>,
     ZoomRounded=zoom::Zoomed<rounded::Rounded<R>>,
     ZoomClosing=zoom::Zoomed<closing::Closing>,
+    ZoomShadow=zoom::Zoomed<shadow::Shadow>,
     ZoomWallpaper=zoom::Zoomed<RescaleRenderElement<MemoryRenderBufferRenderElement<R>>>,
     ZoomStretchedSolid=zoom::Zoomed<RescaleRenderElement<SolidColorRenderElement>>,
     ZoomStretchedSurface=zoom::Zoomed<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>,
     ZoomStretchedRounded=zoom::Zoomed<RescaleRenderElement<rounded::Rounded<R>>>,
+    ZoomStretchedShadow=zoom::Zoomed<RescaleRenderElement<shadow::Shadow>>,
 }
 
 /// What the parts fill, front to back.
@@ -140,10 +146,12 @@ where
         Elements::Surface(e) => Elements::ZoomSurface(z(e, origin, factor)),
         Elements::Rounded(e) => Elements::ZoomRounded(z(e, origin, factor)),
         Elements::Closing(e) => Elements::ZoomClosing(z(e, origin, factor)),
+        Elements::Shadow(e) => Elements::ZoomShadow(z(e, origin, factor)),
         Elements::Wallpaper(e) => Elements::ZoomWallpaper(z(e, origin, factor)),
         Elements::StretchedSolid(e) => Elements::ZoomStretchedSolid(z(e, origin, factor)),
         Elements::StretchedSurface(e) => Elements::ZoomStretchedSurface(z(e, origin, factor)),
         Elements::StretchedRounded(e) => Elements::ZoomStretchedRounded(z(e, origin, factor)),
+        Elements::StretchedShadow(e) => Elements::ZoomStretchedShadow(z(e, origin, factor)),
         zoomed => zoomed,
     }
 }

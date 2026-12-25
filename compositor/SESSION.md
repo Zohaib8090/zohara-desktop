@@ -230,10 +230,11 @@ Bluetooth, real battery or real screen light there.
   that matches is used. The keys:
   - `start` (`maximised`, `left`, `right`), or `size = [w, h]`, `position = [x, y]` (from the usable area's top left),
     `center = true`; a size alone centres. Never off the screen or bigger than it.
-  - `desktop` (1 to 16; a number past the last desktop goes to the last one), `screen` (a connector, or "make model serial"), `above`, `on_all_desktops` (wins over `desktop`).
+  - `desktop` (1 to 16; a number past the last desktop goes to the last one), `screen` (a connector, or "make model serial"), `above`, `below` (not both), `on_all_desktops` (wins over `desktop`).
   - `opacity` (0.2 to 1; not while full screen), `animation = false` (no arriving, leaving or stretching pictures),
-    `corner_radius` (0 to 24; only frames the compositor draws). `blur = false` and `shadow = false` are accepted and do
-    nothing: the compositor draws neither.
+    `corner_radius` (0 to 24; only frames the compositor draws). `shadow = false` leaves out the shadow of a frame
+    the compositor draws, `shadow = true` draws it also when the settings switch shadows off. `blur = false` is accepted
+    and does nothing: the compositor draws none.
   - `idle_inhibit = "fullscreen"`: the screen stays on while the window is full screen on the desktop shown.
   - `hide_from_capture = true`: screenshots, recordings and image-copy-capture show a plain dark area instead of the
     window, its title bar, menus, popups and dialogs, also while it closes, is minimised or is in the overview; the
@@ -279,7 +280,16 @@ corner_radius = 8              # 0 to 24 points; 0 is square. Maximised and snap
 animations = true
 snap_assist = true             # after a window is snapped to a half, the other windows are offered for the free half
 text_scale = 1.25              # 0.8 to 2 for all text; left out: 1 (see "One text size" below)
+shadow = true                  # framed windows throw a shadow
+shadow_size = 24               # how far it reaches, 0 to 64 points
+shadow_strength = 0.35         # how dark, 0 to 1
+shadow_colour = "#000000"
 ```
+
+The shadow (`render/shadow.rs`) lies a little below the window and only outside it, so nothing darkens a see-through
+window from behind. Maximised, snapped and full-screen windows have none. Programs that draw their own title bar draw
+their own shadow. A unit test draws it with OpenGL in software and compares every pixel; VM test 132
+(`vm/tests/132-window-shadow.py`) is written and has not been run.
 
 Programs that draw their own title bar round their own corners. A closed window fades out where it was. Maximising and restoring stretch the old picture to the new place as it fades.
 
@@ -391,7 +401,7 @@ VM test 97 (`compositor/vm/tests/97-snap-layouts.py`) passes.
 
 A right click or a held finger on a title bar the compositor draws, or Alt+Space for the window in use (also one that
 draws its own title bar), opens a menu: minimise, maximise or restore, full screen or back, snap left, snap right,
-move, resize, keep above others, on all desktops, close. Arrows and Enter work it; Escape, a click or tap elsewhere, any shortcut, or the window losing the keyboard
+move, resize, keep above others, keep below others, on all desktops, close. Arrows and Enter work it; Escape, a click or tap elsewhere, any shortcut, or the window losing the keyboard
 closes it. It takes no grab: while it is open programs get no pointer and no keys except modifiers. A click elsewhere
 also counts as a normal click there. Sizes: `[ui.window_menu] width` (140 to 480, usually 200), `row` (20 to 64,
 usually 32), `text`, `radius` in `desktop.toml`.
@@ -408,9 +418,12 @@ user's programs, the session, the shell, `zohara-lock`, `swaylock` or init. The 
 
 **Move** and **Resize** hand the window to the arrow keys: a step each (16 pixels), one pixel with Ctrl; Enter, a click
 or a touch keeps the result, Escape puts it back. A maximised or snapped window is made normal first. A window **kept
-above** stays before the others until a full-screen window covers it. A window **on all desktops** follows you from one
-to the next. The four also take shortcuts in `compositor.toml` (`move-window`, `resize-window`, `keep-above`,
-`all-desktops`); none has one by default.
+above** stays before the others until a full-screen window covers it. A window **kept
+below** stays behind the others, also when it is clicked or in use; its dialogs come before it as usual, and while it is
+full screen it covers its screen. Above and below switch each other off. A window **on all desktops** follows you from one
+to the next. The five also take shortcuts in `compositor.toml` (`move-window`, `resize-window`, `keep-above`,
+`keep-below`, `all-desktops`); none has one by default. VM test 131 (`vm/tests/131-keep-below.py`) is written and has not
+been run.
 
 ## Screens
 
@@ -557,6 +570,9 @@ speed = 0.0                    # -1 to 1
 [power]
 screen_off_after = 600        # seconds without input; 0 never
 
+[lock]
+after = 600                   # seconds without input, then the screen locks; 0 never
+
 [programs]
 terminal = "foot"
 
@@ -589,7 +605,7 @@ terminal = "Super+T"
 close = ["Alt+F4", "Super+Q"]
 ```
 
-Actions: `terminal`, `close`, `maximise`, `lower`, `minimise`, `fullscreen`, `next-window`, `next-program-window` (Alt+`), `screenshot`, `snap-left`, `snap-right`, `lock`, `window-menu`, `next-layout`, `volume-up`, `volume-down`, `volume-mute`, `mic-mute`, `brightness-up`, `brightness-down`, `quick-settings`, `notifications`, `clipboard`, `emoji`, `power-menu`, `last-desktop` (Super+BackSpace), `maximise-vertical` (Super+Alt+Up), `maximise-horizontal` (Super+Alt+Right), `snap-layouts` (Super+Z).
+Actions: `terminal`, `close`, `maximise`, `lower`, `minimise`, `fullscreen`, `next-window`, `next-program-window` (Alt+`), `screenshot`, `snap-left`, `snap-right`, `lock`, `window-menu`, `keep-above`, `keep-below`, `next-layout`, `volume-up`, `volume-down`, `volume-mute`, `mic-mute`, `brightness-up`, `brightness-down`, `quick-settings`, `notifications`, `clipboard`, `emoji`, `power-menu`, `last-desktop` (Super+BackSpace), `maximise-vertical` (Super+Alt+Up), `maximise-horizontal` (Super+Alt+Right), `snap-layouts` (Super+Z).
 Hiding the pointer is a `[mouse]` setting only (`touchpad` refuses it): `hide_after = 30` hides it after that many seconds
 without a movement (1 to 86400; 0, the default, never), `hide_while_typing = true` hides it while keys are pressed. It comes
 back at the first movement, click or scroll; a touch does not bring it back. Hiding only changes the drawing: the pointer
@@ -608,6 +624,12 @@ at once; programs started afterwards are told the same size. Without it, `XCURSO
 
 After `screen_off_after` seconds without a key, movement or touch the screens go off; any of those wakes them. A visible
 program can keep them on (`idle-inhibit`, as video players do).
+
+After `[lock] after` seconds (600 unless set, 0 never, else 5 to 86400) the screen locks as with Super+L. What keeps the
+screens on also keeps the screen from locking, and so does "Stay awake" in quick settings. Nothing is locked while
+another console is in front, nor in a session in a window on another desktop. A lock program that did not lock is started
+again a minute later; the compositor does not lock by itself here, as without a lock program there is no way back in. VM
+test 130 (`vm/tests/130-idle-lock.py`) is written and has not been run.
 
 ## Suspend
 
@@ -830,8 +852,8 @@ the console keys is off. Any program may ask to lock, as on other compositors. I
 stay locked and black; the compositor starts the lock program again and only that one may take over (no other program
 can). If it cannot be started, Ctrl+Alt+Backspace ends the session. The lock program is `zohara-lock` (else
 `swaylock`), or what
-`ZOHARA_LOCK` names (one program with arguments; it cannot be set in the settings file). Going idle does not lock the
-screen by itself (it is locked before a sleep, see Suspend).
+`ZOHARA_LOCK` names (one program with arguments; it cannot be set in the settings file). The screen also locks
+by itself when nobody is there (see "When nobody is there") and before a sleep (see Suspend).
 
 ## zohara-lock
 

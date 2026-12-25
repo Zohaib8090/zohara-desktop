@@ -11,10 +11,10 @@ use smithay::{
         ContextId, ImportAll, ImportMem, Renderer, Texture,
         utils::RendererSurfaceState,
         element::{Element, Id, Kind, RenderElement, surface::{WaylandSurfaceRenderElement, WaylandSurfaceTexture}},
-        gles::{GlesRenderer, GlesTexProgram, GlesTexture, Uniform, UniformName, UniformType},
+        gles::{GlesPixelProgram, GlesRenderer, GlesTexProgram, GlesTexture, Uniform, UniformName, UniformType},
         utils::{CommitCounter, DamageSet, OpaqueRegions},
     },
-    utils::{Buffer as BufferCoords, Physical, Rectangle, Scale, Transform, user_data::UserDataMap},
+    utils::{Buffer as BufferCoords, Physical, Rectangle, Scale, Size, Transform, user_data::UserDataMap},
 };
 
 const SHADER: &str = r#"#version 100
@@ -93,6 +93,8 @@ pub trait Shade: Renderer {
     fn use_program(frame: &mut Self::Frame<'_, '_>, program: Option<(GlesTexProgram, Vec<Uniform<'static>>)>);
     /// Draws a texture of the renderer underneath.
     fn draw_texture(frame: &mut Self::Frame<'_, '_>, texture: &GlesTexture, src: Rectangle<f64, BufferCoords>, dst: Rectangle<i32, Physical>, damage: &[Rectangle<i32, Physical>], transform: Transform, alpha: f32) -> Result<(), Self::Error>;
+    /// Fills `dst` with what a shader works out for each pixel; `size` is what the shader is told it is.
+    fn draw_shader(frame: &mut Self::Frame<'_, '_>, program: &GlesPixelProgram, size: Size<i32, BufferCoords>, dst: Rectangle<i32, Physical>, damage: &[Rectangle<i32, Physical>], alpha: f32, uniforms: &[Uniform<'static>]) -> Result<(), Self::Error>;
 }
 
 impl Shade for GlesRenderer {
@@ -113,6 +115,10 @@ impl Shade for GlesRenderer {
 
     fn draw_texture(frame: &mut Self::Frame<'_, '_>, texture: &GlesTexture, src: Rectangle<f64, BufferCoords>, dst: Rectangle<i32, Physical>, damage: &[Rectangle<i32, Physical>], transform: Transform, alpha: f32) -> Result<(), Self::Error> {
         frame.render_texture_from_to(texture, src, dst, damage, &[], transform, alpha, None, &[])
+    }
+
+    fn draw_shader(frame: &mut Self::Frame<'_, '_>, program: &GlesPixelProgram, size: Size<i32, BufferCoords>, dst: Rectangle<i32, Physical>, damage: &[Rectangle<i32, Physical>], alpha: f32, uniforms: &[Uniform<'static>]) -> Result<(), Self::Error> {
+        frame.render_pixel_shader_to(program, Rectangle::from_size(size.to_f64()), dst, size, Some(damage), alpha, uniforms)
     }
 }
 
@@ -140,6 +146,11 @@ impl<'a> Shade for MultiRenderer<'a, 'a, Api, Api> {
     fn draw_texture(frame: &mut Self::Frame<'_, '_>, texture: &GlesTexture, src: Rectangle<f64, BufferCoords>, dst: Rectangle<i32, Physical>, damage: &[Rectangle<i32, Physical>], transform: Transform, alpha: f32) -> Result<(), Self::Error> {
         let frame: &mut GlesFrame<'_, '_> = frame.as_mut();
         frame.render_texture_from_to(texture, src, dst, damage, &[], transform, alpha, None, &[]).map_err(smithay::backend::renderer::multigpu::Error::Render)
+    }
+
+    fn draw_shader(frame: &mut Self::Frame<'_, '_>, program: &GlesPixelProgram, size: Size<i32, BufferCoords>, dst: Rectangle<i32, Physical>, damage: &[Rectangle<i32, Physical>], alpha: f32, uniforms: &[Uniform<'static>]) -> Result<(), Self::Error> {
+        let frame: &mut GlesFrame<'_, '_> = frame.as_mut();
+        frame.render_pixel_shader_to(program, Rectangle::from_size(size.to_f64()), dst, size, Some(damage), alpha, uniforms).map_err(smithay::backend::renderer::multigpu::Error::Render)
     }
 }
 

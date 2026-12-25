@@ -98,6 +98,7 @@
 //! power = true                   # the power button (sleep, restart, shut down) on the lock screen
 //! message = ""                    # a line of your own on the lock screen, at most 120 characters are shown
 //! media = "controls"              # a playing program's buttons: "controls", "full" (with title and artist) or "off"
+//! after = 600                    # seconds without a key, movement or touch, then the screen locks; 0 never
 //!
 //! [power]
 //! screen_off_after = 600         # seconds; 0 never
@@ -183,6 +184,7 @@ pub enum Action {
     NextLayout,
     WindowMenu,
     KeepAbove,
+    KeepBelow,
     AllDesktops,
     MoveWindow,
     ResizeWindow,
@@ -318,6 +320,7 @@ impl Action {
             "next-layout" => Self::NextLayout,
             "window-menu" => Self::WindowMenu,
             "keep-above" => Self::KeepAbove,
+            "keep-below" => Self::KeepBelow,
             "all-desktops" => Self::AllDesktops,
             "move-window" => Self::MoveWindow,
             "resize-window" => Self::ResizeWindow,
@@ -607,6 +610,12 @@ pub struct Appearance {
     pub dim_parent: bool,
     /// The size of all text, as a factor of the usual one (`text_size`). Not set: 1.
     pub text_scale: Option<f64>,
+    /// Framed windows throw a shadow. Not set: yes. The rest: how far it reaches in points (24), how dark it is from 0
+    /// to 1 (0.35), and its colour (`"#000000"`).
+    pub shadow: Option<bool>,
+    pub shadow_size: Option<u8>,
+    pub shadow_strength: Option<f64>,
+    pub shadow_colour: Option<String>,
 }
 
 impl Appearance {
@@ -724,11 +733,13 @@ pub struct Lock {
     pub message: String,
     /// `controls`, `full` or `off`: what the lock screen offers for a media player.
     pub media: String,
+    /// Seconds without a key, movement or touch before the screen locks. 0: never.
+    pub after: u64,
 }
 
 impl Default for Lock {
     fn default() -> Self {
-        Self { notifications: "count".into(), power: true, message: String::new(), media: "controls".into() }
+        Self { notifications: "count".into(), power: true, message: String::new(), media: "controls".into(), after: 600 }
     }
 }
 
@@ -1117,6 +1128,7 @@ impl Config {
         if hide != 0 && !(1..=86_400).contains(&hide) {
             return Err("mouse.hide_after must be 0 (never) or 1 to 86400 seconds".into());
         }
+        crate::render::shadow::check(&file.appearance)?;
         if file.appearance.text_scale.is_some_and(|t| !crate::text_size::usable(t)) {
             return Err(format!("appearance.text_scale must be {} to {}", crate::text_size::LEAST, crate::text_size::MOST));
         }
@@ -1134,6 +1146,9 @@ impl Config {
         }
         if !matches!(file.lock.notifications.as_str(), "count" | "programs" | "off") {
             return Err("lock.notifications is \"count\", \"programs\" or \"off\"".into());
+        }
+        if file.lock.after != 0 && !(5..=86_400).contains(&file.lock.after) {
+            return Err("lock.after must be 0 (never) or 5 to 86400 seconds".into());
         }
         if crate::lock_settings::Media::parse(&file.lock.media).is_none() {
             return Err("lock.media is \"controls\", \"full\" or \"off\"".into());
@@ -1545,6 +1560,13 @@ mod tests {
     }
 
     #[test]
+    fn the_screen_locks_after_ten_minutes_unless_set() {
+        assert_eq!(Config::default().lock.after, 600);
+        assert_eq!(Config::from_text("[lock]\nafter = 0\n").unwrap().lock.after, 0);
+        assert_eq!(Config::from_text("[lock]\nafter = 120\npower = false\n").unwrap().lock.after, 120);
+    }
+
+    #[test]
     fn each_notice_has_its_own_switch_and_is_on_unless_set_off() {
         let c = Config::default();
         for action in [Action::MicMute, Action::KeyboardLightUp, Action::MediaNext, Action::TouchpadToggle, Action::VolumeUp] {
@@ -1709,6 +1731,13 @@ mod tests {
             "[shortcuts]\nclose = \"Shift+q\"\n",
             "[display]\nscail = 2\n",
             "[power]\nscreen_off_after = 1\n",
+            "[lock]\nafter = 4\n",
+            "[appearance]\nshadow_size = 65\n",
+            "[appearance]\nshadow_strength = 1.5\n",
+            "[appearance]\nshadow_strength = nan\n",
+            "[appearance]\nshadow_colour = \"black\"\n",
+            "[lock]\nafter = 86401\n",
+            "[lock]\nafter = -1\n",
             "[power]\nsuspend_after = 5\n",
             "[power]\nsuspend_after_on_battery = 100000\n",
             "[power]\nsuspend_on_lid_close = 1\n",
