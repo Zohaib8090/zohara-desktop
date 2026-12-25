@@ -1788,7 +1788,7 @@ impl State {
     }
 
     /// Whether a surface is one of the shell we started. Any program can give its surface any name.
-    fn of_our_shell(&self, layer: &smithay::desktop::LayerSurface) -> bool {
+    pub(crate) fn of_our_shell(&self, layer: &smithay::desktop::LayerSurface) -> bool {
         let client = layer.wl_surface().client().and_then(|c| c.get_credentials(&self.display_handle).ok());
         client.and_then(|c| u32::try_from(c.pid).ok()).is_some_and(|pid| self.shell.pid() == Some(pid))
     }
