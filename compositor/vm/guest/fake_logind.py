@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Test only: a stand-in for logind on a private bus, so that nothing ever really sleeps.
 fake_logind.py ADDRESS LOG FIFO. Lines written to FIFO: "sleep", "wake", "block WHAT" (BlockInhibited), "block".
-Logs: "inhibit", "released TIME", "suspend". D-Bus is spoken by hand: only what these calls need."""
+Logs: "inhibit" (the sleep delay), "what WHAT MODE" (any other Inhibit: the power key and lid blocks), "released TIME",
+"suspend", "poweroff". D-Bus is spoken by hand: only what these calls need."""
 import array, os, select, socket, struct, sys, time
 
 address, log_path, fifo = sys.argv[1:4]
@@ -75,6 +76,16 @@ def reply(to, sig='', body=b'', fds=()):
 def variant(text):
     return pad(g_('s'), 4) + s_(text)
 
+def strings(body):
+    """The string arguments of a call's body, each at a 4-byte boundary."""
+    out, at = [], 0
+    while at < len(body):
+        n = struct.unpack('<I', body[at:at + 4])[0]
+        out.append(body[at + 4:at + 4 + n].decode())
+        at += 4 + n + 1
+        at += -at % 4
+    return out
+
 def call(number, fields, body):
     member, to = fields.get(3), (number, fields.get(7))
     if member == 'Inhibit':
@@ -82,9 +93,10 @@ def call(number, fields, body):
         reply(to, 'h', struct.pack('<I', 0), [theirs.fileno()])
         theirs.close()
         held.append(ours)
-        log('inhibit')
-    elif member == 'Suspend':
-        log('suspend')
+        what, _, _, mode = strings(body)[:4]
+        log('inhibit' if what == 'sleep' else f'what {what} {mode}')
+    elif member in ('Suspend', 'PowerOff'):
+        log(member.lower())
         reply(to)
     elif member == 'Get':
         reply(to, 'v', variant(blocked))
