@@ -24,6 +24,8 @@ pub struct Idle {
     notifier: IdleNotifierState<State>,
     _inhibit: IdleInhibitManagerState,
     inhibitors: HashSet<WlSurface>,
+    /// The process that asked through quick settings for the screens to stay on: held while it runs.
+    held_by: Option<u32>,
     last_input: Instant,
     pub screens_off: bool,
     /// When the pointer last moved, was clicked or scrolled.
@@ -43,12 +45,30 @@ impl Idle {
             notifier: IdleNotifierState::new(dh, handle),
             _inhibit: IdleInhibitManagerState::new::<State>(dh),
             inhibitors: HashSet::new(),
+            held_by: None,
             last_input: Instant::now(),
             screens_off: false,
             pointer_seen: Instant::now(),
             pointer_hidden: false,
         }
     }
+}
+
+impl Idle {
+    /// Whether the screens are held on from quick settings.
+    pub fn held(&self) -> bool {
+        self.held_by.is_some()
+    }
+}
+
+/// Whether a request to stay awake is taken: from our own shell alone when we started one, else from who sent it.
+fn may_hold(sender: Option<u32>, shell: Option<u32>) -> bool {
+    sender.is_some() && shell.is_none_or(|pid| sender == Some(pid))
+}
+
+/// Whether the process is still there.
+fn running(pid: u32) -> bool {
+    std::path::Path::new("/proc").join(pid.to_string()).exists()
 }
 
 impl IdleNotifierHandler for State {
@@ -81,6 +101,15 @@ impl State {
             self.announce_power();
         }
         self.wake_program_offs();
+    }
+
+    /// Keeps the screens on for `sender` while it runs, or lets them go dark again.
+    pub fn stay_awake(&mut self, on: bool, sender: Option<u32>) {
+        if !may_hold(sender, self.shell.pid()) {
+            eprintln!("control: the screens are held on for our shell alone");
+            return;
+        }
+        self.idle.held_by = sender.filter(|_| on);
     }
 
     /// The pointer moved, was clicked or scrolled: it is drawn again.
@@ -119,6 +148,9 @@ impl State {
         if self.lock.locked {
             return false;
         }
+        if self.idle.held() {
+            return true;
+        }
         // a window rule's `idle_inhibit = "fullscreen"`
         let full = |w: &smithay::desktop::Window| windows::keeps_awake_fullscreen(w) && windows::mode(w) == windows::Mode::Fullscreen;
         if self.space.elements().any(full) {
@@ -137,6 +169,8 @@ impl State {
     /// Called every round: tells idle watchers when a program starts or stops keeping the screen on.
     pub fn sync_idle(&mut self) {
         self.idle.inhibitors.retain(|s| s.alive());
+        // a shell that stopped holds nothing: its tile cannot switch it off any more
+        self.idle.held_by = self.idle.held_by.filter(|&pid| running(pid));
         let awake = self.kept_awake();
         self.idle.notifier.set_is_inhibited(awake);
         // time spent kept awake does not count towards switching off
@@ -168,6 +202,17 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_screens_are_held_for_our_shell_or_a_known_sender() {
+        assert!(may_hold(Some(7), Some(7)));
+        assert!(!may_hold(Some(8), Some(7)), "another program than our shell");
+        assert!(may_hold(Some(8), None), "no shell of ours to tell apart");
+        assert!(!may_hold(None, None), "a sender that is not known cannot be watched");
+        assert!(!may_hold(None, Some(7)));
+        assert!(running(std::process::id()));
+        assert!(!running(u32::MAX));
+    }
 
     #[test]
     fn the_pointer_is_hidden_after_the_chosen_time_only() {
