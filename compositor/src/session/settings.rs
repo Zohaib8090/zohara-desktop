@@ -81,15 +81,15 @@ impl State {
         }
     }
 
-    /// The size of everything on screen: `ZOHARA_SCALE` for one start, else the settings, else
-    /// `ZOHARA_DEFAULT_SCALE` (which the login script takes from Plasma's screen settings), else 1.
-    pub fn scale(&self) -> f64 {
+    /// The size chosen for everything on screen: `ZOHARA_SCALE` for one start, else the settings, else
+    /// `ZOHARA_DEFAULT_SCALE` (which the login script takes from Plasma's screen settings). None when nothing chooses:
+    /// then each screen's own DPI decides (see `screens::dpi_scale`).
+    pub fn chosen_scale(&self) -> Option<f64> {
         let from = |name: &str| std::env::var(name).ok().and_then(|s| s.parse::<f64>().ok());
         from("ZOHARA_SCALE")
             .filter(|s| config::usable_scale(*s))
             .or_else(|| self.config.display.scale.map(config::Number::value))
             .or_else(|| from("ZOHARA_DEFAULT_SCALE").and_then(nearest_scale))
-            .unwrap_or(1.0)
     }
 
     pub fn terminal(&self) -> String {

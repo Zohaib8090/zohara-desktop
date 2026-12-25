@@ -3,7 +3,7 @@
 //! The state of the compositor and the Wayland protocols it speaks. It does not know whether it draws into a window or
 //! onto a real screen: the backends (`nested`, `drm`) feed it input and ask it for what to draw.
 
-use std::{cell::RefCell, ffi::OsString, rc::Rc, sync::Arc, time::Instant};
+use std::{cell::RefCell, collections::HashMap, ffi::OsString, rc::Rc, sync::Arc, time::{Duration, Instant}};
 
 use smithay::{
     delegate_dispatch2,
@@ -51,6 +51,7 @@ use smithay::{
 
 use crate::{
     capture::Capture,
+    occlusion,
     config::{self, Config},
     cursor::Cursors,
     foreign::Foreign,
@@ -190,6 +191,10 @@ pub struct State {
     pub super_alone: crate::key_hints::Alone,
     /// Tablet mode: the lid switch, what was asked for, and whether it is on.
     pub tablet: crate::tablet::Tablet,
+    /// The screen turns with the laptop, when a sensor is there ().
+    pub rotation: crate::rotate::Rotation,
+    /// The touch screen: what was chosen for the session, and whether its touches are dropped now.
+    pub touch: crate::touch_switch::Touch,
     /// The touchpad key switched the touchpad off (for this session).
     pub touchpad_off: bool,
     /// The lock keys after the last key event, to name them when one of them changes.
@@ -285,8 +290,12 @@ pub struct State {
     pub text_input: crate::text_field::Tracker,
     /// The window the taskbar's thumbnail is peeked at: the others are seen through (see `thumbs`).
     pub peek: Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+    /// When each hidden window was last told to draw (see `occlusion`).
+    pub frames_sent: RefCell<HashMap<Window, Duration>>,
     /// The menu of a window's title bar, when it is open.
     pub window_menu: Option<crate::frame::WindowMenu>,
+    /// The menu of the empty desktop, when it is open (and the presses and holds that may open it).
+    pub desktop_menu: crate::frame::DesktopMenus,
     /// Programs asked to stop by Force quit (see `unresponsive`).
     pub ending: crate::unresponsive::Ending,
     /// The window switcher (Alt+Tab, Super+Tab) while its key is held.
@@ -410,6 +419,8 @@ impl State {
             suppressed_keys: Default::default(),
             super_alone: Default::default(),
             tablet: Default::default(),
+            rotation: Default::default(),
+            touch: Default::default(),
             touchpad_off: false,
             key_seen: None,
             fingers: Vec::new(),
@@ -469,7 +480,9 @@ impl State {
             shell: Default::default(),
             room: Default::default(),
             peek: None,
+            frames_sent: Default::default(),
             window_menu: None,
+            desktop_menu: Default::default(),
             ending: Default::default(),
             switcher: None,
             overview: None,
@@ -489,7 +502,7 @@ impl State {
     /// The surface under a point and where that surface starts, for pointer and touch focus.
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
         // while a window menu, the window switcher or a chooser is open no program has the pointer
-        if self.choosing() || self.window_menu.is_some() || self.switcher.is_some() || self.overview.is_some() || self.displays.is_some() || self.layouts.is_some() {
+        if self.choosing() || self.window_menu.is_some() || self.desktop_menu.open.is_some() || self.switcher.is_some() || self.overview.is_some() || self.displays.is_some() || self.layouts.is_some() {
             return None;
         }
         if self.lock.locked {
@@ -552,6 +565,7 @@ impl State {
             self.sync_keyboard();
         }
         self.check_window_menu();
+        self.check_desktop_menu();
         self.check_pings();
         self.ending.round(std::time::Instant::now());
         self.sync_night(std::time::Instant::now());
@@ -564,9 +578,12 @@ impl State {
         self.sync_layout_file();
         self.sync_keyboard_room();
         self.sync_tablet();
+        self.sync_rotation();
+        self.sync_touchscreen();
         self.sync_text_file();
         self.sync_text_input_file();
         self.sync_access_file();
+        self.sync_dim_file();
         self.sync_attention_file();
         // `focus_changed` is not told when the keyboard goes to nobody
         self.refresh_shortcut_inhibitors_now();
@@ -595,10 +612,66 @@ impl State {
             }
             return;
         }
-        self.space.elements().for_each(|w| w.send_frame(output, time, Some(std::time::Duration::ZERO), |_, _| Some(output.clone())));
+        self.send_window_frames(output, time);
         for layer in layer_map_for_output(output).layers() {
             layer.send_frame(output, time, Some(std::time::Duration::ZERO), |_, _| Some(output.clone()));
         }
+    }
+
+    /// Frame callbacks for the windows. A window that lies wholly under a solid full-screen or maximised window is told
+    /// to draw at most once a second (see `occlusion`). Nothing is slowed while the overview, the switcher, a peek, a
+    /// capture or a window animation is on, and a picture-in-picture window never is: it is drawn over a full-screen one.
+    fn send_window_frames(&self, output: &Output, time: Duration) {
+        let elements: Vec<Window> = self.space.elements().cloned().collect();
+        let mut sent = self.frames_sent.borrow_mut();
+        let slow = self.peek.is_none() && self.switcher.is_none() && self.overview.is_none() && !self.capture.busy() && !self.windows_moving();
+        sent.retain(|w, _| slow && elements.contains(w));
+        let covers: Vec<occlusion::Cover> = if slow { elements.iter().map(|w| self.cover_of(w)).collect() } else { Vec::new() };
+        for (i, w) in elements.iter().enumerate() {
+            let hidden = slow && !crate::windows::is_pip(w) && self.window_area(w).is_some_and(|area| occlusion::hidden(area, occlusion::above(&covers, i)));
+            if !occlusion::due(sent.get(w).copied(), time, hidden) {
+                continue;
+            }
+            if hidden {
+                sent.insert(w.clone(), time);
+            } else {
+                sent.remove(w);
+            }
+            w.send_frame(output, time, Some(Duration::ZERO), |_, _| Some(output.clone()));
+        }
+    }
+
+    /// The whole of a window on the desktop: its surfaces and popups and, when the compositor draws its frame, the frame.
+    fn window_area(&self, window: &Window) -> Option<Rectangle<i32, Logical>> {
+        // the surfaces are placed from the corner of the surface, which a program's shadow puts before the window's own
+        let at = self.space.element_location(window)? - window.geometry().loc;
+        let bbox = window.bbox_with_popups();
+        let ins = self.insets(window, crate::windows::mode(window));
+        Some(Rectangle::new(
+            (at.x + bbox.loc.x - ins.left, at.y + bbox.loc.y - ins.top).into(),
+            (bbox.size.w + ins.left + ins.right, bbox.size.h + ins.top + ins.bottom).into(),
+        ))
+    }
+
+    /// What a window hides when it lies above others: only a full-screen or maximised one, and only the rectangles its
+    /// own surface declares opaque. A window that is not a Wayland toplevel hides nothing, and neither does one still
+    /// fading in. Which screen's picture is being answered does not matter: a window under it is hidden for all.
+    fn cover_of(&self, window: &Window) -> occlusion::Cover {
+        // a dimmed window is not counted as a cover either
+        let fills = matches!(crate::windows::mode(window), crate::windows::Mode::Fullscreen | crate::windows::Mode::Maximized) && !self.dims(window);
+        let opaque = match (fills, window.toplevel(), self.space.element_location(window)) {
+            (true, Some(toplevel), Some(at)) => {
+                let at = at - window.geometry().loc;
+                smithay::backend::renderer::utils::with_renderer_surface_state(toplevel.wl_surface(), |s| {
+                    s.opaque_regions().map(|rects| rects.iter().map(|r| Rectangle::new((at.x + r.loc.x, at.y + r.loc.y).into(), r.size)).collect::<Vec<_>>())
+                })
+                .flatten()
+                .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        let shown = self.screen_of(window).and_then(|area| self.window_look(window, area)).map_or(0.0, |look| look.alpha);
+        occlusion::Cover { fills, opacity: crate::windows::opacity_of(window) * shown, opaque }
     }
 
     pub fn on_real_screen(&self) -> bool {

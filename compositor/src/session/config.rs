@@ -4,6 +4,7 @@
 //! ```toml
 //! [display]
 //! scale = 1.25                   # 1 to 3, in steps of 0.25
+//! auto_rotate = "tablet"         # the built-in screen turns with the laptop: "tablet" (in tablet mode), "always" or "never"
 //!
 //! [appearance]
 //! wallpaper = "/home/me/Pictures/sea.jpg"
@@ -70,6 +71,9 @@
 //! [tablet]
 //! mode = "auto"                  # tablet mode: auto (the lid switch of libinput), on, or off
 //!
+//! [touchscreen]
+//! enabled = true                # false: the touch screen is off at sign-in (its tile and Touch screen on|off switch it for this session)
+//!
 //! [notices]                      # the cards a change shows on the screen in use; each true unless set false
 //! desktop = true
 //! caps_lock = true
@@ -78,6 +82,8 @@
 //! microphone = true
 //! keyboard_light = true
 //! touchpad = true
+//! touchscreen = true
+//! rotation_lock = true           # "Rotation locked" and "Rotation unlocked"
 //! media = true                   # the title and state after a media key
 //!
 //! [touchpad]
@@ -102,12 +108,20 @@
 //! power = true                   # the power button (sleep, restart, shut down) on the lock screen
 //! message = ""                    # a line of your own on the lock screen, at most 120 characters are shown
 //! media = "controls"              # a playing program's buttons: "controls", "full" (with title and artist) or "off"
+//! reveal = false                 # an eye button beside the typed password: held, it shows the characters
 //!
 //! [power]
 //! screen_off_after = 600         # seconds; 0 never
+//! dim_before_off = 15            # seconds before that the screens are dimmed; 0 never (needs screen_off_after >= 2 x this)
+//! lock_when_idle = true          # lock if the screens went off by idle time and nobody came back
+//! lock_delay = 30                # seconds after the screens went off before that lock; 0 to 3600
 //! suspend_after = 0              # on mains; seconds, 0 never
 //! suspend_after_on_battery = 900
-//! suspend_on_lid_close = true
+//! suspend_on_lid_close = true    # old form of lid_close: false means "nothing"
+//! lid_close = "sleep"            # the lid: "sleep", "lock" (locks and switches the screens off) or "nothing"; wins over the line above
+//! power_button = "sleep"         # the power button: "sleep", "menu" (the power menu), "lock", "shutdown" or "nothing"
+//! critical_battery = "sleep"     # the battery runs out (a card, then 30 s): "sleep", "hibernate", "shutdown" or "nothing"
+//! critical_battery_percent = 3   # the level, 1 to 20, at or below which that starts
 //!
 //! [programs]
 //! terminal = "foot"
@@ -123,6 +137,9 @@
 //! remember = false               # a program's window opens where it was last closed (per app id)
 //! snap_layouts = true            # resting on a maximise button, or Super+Z, offers the layouts; a drag to the top shows them
 //! edge_resistance = 0            # pixels of push at a shared screen edge before the pointer crosses; 0 off
+//! switcher = "thumbnails"        # Alt+Tab: a grid of live pictures; or "list" for the rows
+//! switcher_peek = true           # thumbnails: resting on a window for half a second shows it and dims the others
+//! desktop_menu = true            # right click, or a finger held, on the bare wallpaper opens a menu: terminal, files, run, displays, lock
 //!
 //! [screenshots]
 //! folder = "~/Pictures/Screenshots" # a whole path, or starting with ~ or $XDG_PICTURES_DIR; left out: that one
@@ -154,6 +171,8 @@ use std::{collections::BTreeMap, path::PathBuf, time::SystemTime};
 use serde::Deserialize;
 use smithay::input::keyboard::{Keysym, ModifiersState, xkb};
 
+use crate::critical::CriticalBattery;
+use crate::power_keys::{LidClose, PowerButton};
 use crate::screens::{Rules, Wish, parse_mode};
 use crate::access::Access;
 use crate::gestures::Gestures;
@@ -224,6 +243,8 @@ pub enum Action {
     TouchpadToggle,
     TouchpadOn,
     TouchpadOff,
+    /// The touch screen off or on, for this session (the quick settings tile; no key by default). See touch_switch.rs.
+    TouchscreenToggle,
     /// Super pressed and let go alone. Not a setting: see key_hints.
     StartMenu,
     /// The quick settings of the shell's corner.
@@ -231,6 +252,8 @@ pub enum Action {
     /// The accessibility page of quick settings (Super+Ctrl+A).
     Accessibility,
     PowerMenu,
+    /// The power button: what `[power] power_button` says, acted on only while the compositor holds logind's block.
+    PowerButton,
     /// The list of notifications.
     Notifications,
     /// The clipboard history.
@@ -263,6 +286,8 @@ pub enum Action {
     ColourFilter,
     /// The on-screen keyboard is shown, or hidden if it is shown (Super+Ctrl+O by default).
     OnScreenKeyboard,
+    /// The screen keeps the turn it has while the laptop is turned, or follows it again (Super+O by default).
+    RotationLock,
 }
 
 impl Action {
@@ -270,7 +295,7 @@ impl Action {
     pub fn works_locked(self) -> bool {
         // the magnifier and the colour filter change only how the lock screen looks, and help people who need them to
         // unlock; so does the next layout, without which a password of another alphabet cannot be typed
-        self.media().is_some() || self.view_only() || self.touchpad() || self == Self::NextLayout
+        self.media().is_some() || self.view_only() || self.touchpad() || self == Self::NextLayout || self == Self::PowerButton
     }
 
     /// Changes only how the picture looks: it closes no menu or overview, which the person may want to read.
@@ -362,9 +387,11 @@ impl Action {
             "touchpad-toggle" => Self::TouchpadToggle,
             "touchpad-on" => Self::TouchpadOn,
             "touchpad-off" => Self::TouchpadOff,
+            "touchscreen-toggle" => Self::TouchscreenToggle,
             "quick-settings" => Self::QuickSettings,
             "accessibility" => Self::Accessibility,
             "power-menu" => Self::PowerMenu,
+            "power-button" => Self::PowerButton,
             "notifications" => Self::Notifications,
             "clipboard" => Self::Clipboard,
             "emoji" => Self::Emoji,
@@ -380,6 +407,7 @@ impl Action {
             "magnify-reset" => Self::MagnifyReset,
             "colour-filter" => Self::ColourFilter,
             "on-screen-keyboard" => Self::OnScreenKeyboard,
+            "rotation-lock" => Self::RotationLock,
             _ => return taskbar_named(name),
         })
     }
@@ -452,6 +480,7 @@ const USUAL: &[(Action, &str)] = &[
     (Action::QuickSettings, "Super+A"),
     (Action::Accessibility, "Super+Ctrl+A"),
     (Action::PowerMenu, "Super+X"),
+    (Action::PowerButton, "XF86PowerOff"),
     (Action::Notifications, "Super+Shift+N"),
     (Action::Clipboard, "Super+V"),
     (Action::Emoji, "Super+period"),
@@ -481,6 +510,7 @@ const USUAL: &[(Action, &str)] = &[
     (Action::MagnifyReset, "Super+0"),
     (Action::ColourFilter, "Super+Alt+c"),
     (Action::OnScreenKeyboard, "Super+Ctrl+O"),
+    (Action::RotationLock, "Super+O"),
 ];
 
 /// A key with the modifiers that go with it.
@@ -537,6 +567,9 @@ impl Chord {
 pub struct Display {
     /// Not set: the size chosen elsewhere (`ZOHARA_DEFAULT_SCALE`), else 1.
     pub scale: Option<Number>,
+    /// When the built-in screen turns with the laptop: "tablet" (the default, while tablet mode is on), "always" or
+    /// "never". Not set: "tablet".
+    pub auto_rotate: Option<String>,
 }
 
 /// A number written with or without a decimal point.
@@ -656,12 +689,14 @@ pub struct Notices {
     pub microphone: bool,
     pub keyboard_light: bool,
     pub touchpad: bool,
+    pub touchscreen: bool,
+    pub rotation_lock: bool,
     pub media: bool,
 }
 
 impl Default for Notices {
     fn default() -> Self {
-        Self { desktop: true, caps_lock: true, num_lock: true, layout: true, microphone: true, keyboard_light: true, touchpad: true, media: true }
+        Self { desktop: true, caps_lock: true, num_lock: true, layout: true, microphone: true, keyboard_light: true, touchpad: true, touchscreen: true, rotation_lock: true, media: true }
     }
 }
 
@@ -673,6 +708,8 @@ impl Notices {
             Action::KeyboardLightUp | Action::KeyboardLightDown | Action::KeyboardLightToggle => self.keyboard_light,
             Action::MediaPlayPause | Action::MediaPause | Action::MediaNext | Action::MediaPrevious | Action::MediaStop => self.media,
             Action::TouchpadToggle | Action::TouchpadOn | Action::TouchpadOff => self.touchpad,
+            Action::TouchscreenToggle => self.touchscreen,
+            Action::RotationLock => self.rotation_lock,
             _ => true,
         }
     }
@@ -688,6 +725,19 @@ pub struct Tablet {
 impl Default for Tablet {
     fn default() -> Self {
         Self { mode: "auto".into() }
+    }
+}
+
+/// The touch screen: on, unless `enabled` is false in the settings. A choice made later lasts for the session only.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Touchscreen {
+    pub enabled: bool,
+}
+
+impl Default for Touchscreen {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
@@ -734,11 +784,13 @@ pub struct Lock {
     pub message: String,
     /// `controls`, `full` or `off`: what the lock screen offers for a media player.
     pub media: String,
+    /// An eye button beside the typed password: held, it shows the characters. Off unless set.
+    pub reveal: bool,
 }
 
 impl Default for Lock {
     fn default() -> Self {
-        Self { notifications: "count".into(), power: true, message: String::new(), media: "controls".into() }
+        Self { notifications: "count".into(), power: true, message: String::new(), media: "controls".into(), reveal: false }
     }
 }
 
@@ -752,11 +804,62 @@ pub struct Power {
     pub suspend_after_on_battery: u64,
     /// Suspend when the lid closes (not with a second screen). `logind`'s own lid setting acts as well.
     pub suspend_on_lid_close: bool,
+    /// `sleep`, `menu`, `lock`, `shutdown` or `nothing`: see `power_keys::PowerButton`.
+    pub power_button: String,
+    /// Set only when written: then it wins over `suspend_on_lid_close`.
+    pub lid_close: Option<String>,
+    /// `sleep`, `hibernate`, `shutdown` or `nothing` when the battery runs out: see `critical::CriticalBattery`.
+    pub critical_battery: String,
+    /// The level, 1 to 20 per cent, at or below which the battery counts as running out.
+    pub critical_battery_percent: u64,
+    /// Seconds before `screen_off_after` in which the screens are covered at half strength. 0: never.
+    pub dim_before_off: u64,
+    /// Lock once the screens went off by idle time and `lock_delay` more seconds passed with nobody back.
+    pub lock_when_idle: bool,
+    pub lock_delay: u64,
 }
 
 impl Default for Power {
     fn default() -> Self {
-        Self { screen_off_after: 600, suspend_after: 0, suspend_after_on_battery: 900, suspend_on_lid_close: true }
+        Self {
+            screen_off_after: 600,
+            suspend_after: 0,
+            suspend_after_on_battery: 900,
+            suspend_on_lid_close: true,
+            power_button: "sleep".into(),
+            lid_close: None,
+            critical_battery: "sleep".into(),
+            critical_battery_percent: 3,
+            dim_before_off: 15,
+            lock_when_idle: true,
+            lock_delay: 30,
+        }
+    }
+}
+
+impl Power {
+    /// What the power button does. Checked when read, so an unknown word cannot get here.
+    pub fn button(&self) -> PowerButton {
+        PowerButton::parse(&self.power_button).unwrap_or(PowerButton::Sleep)
+    }
+
+    /// What the lid does: `lid_close` when it is written, else the old switch (false means nothing).
+    pub fn lid(&self) -> LidClose {
+        match &self.lid_close {
+            Some(word) => LidClose::parse(word).unwrap_or(LidClose::Sleep),
+            None if self.suspend_on_lid_close => LidClose::Sleep,
+            None => LidClose::Nothing,
+        }
+    }
+
+    /// What a battery that runs out does. Checked when read, so an unknown word cannot get here.
+    pub fn critical(&self) -> CriticalBattery {
+        CriticalBattery::parse(&self.critical_battery).unwrap_or(CriticalBattery::Sleep)
+    }
+
+    /// The level at or below which the battery runs out, clamped to 1 to 20 per cent.
+    pub fn critical_percent(&self) -> u8 {
+        self.critical_battery_percent.clamp(1, 20) as u8
     }
 }
 
@@ -839,6 +942,24 @@ pub struct Windows {
     pub snap_layouts: Option<bool>,
     /// Pixels of push at an edge shared with another screen before the pointer goes over. 0 (the default) is off.
     pub edge_resistance: u32,
+    /// What Alt+Tab shows: live pictures in a grid, or rows. Not set: thumbnails.
+    pub switcher: SwitcherLook,
+    /// The choice rests on a window for half a second and that window is shown, the others dimmed (thumbnails only).
+    /// Not set: yes.
+    pub switcher_peek: Option<bool>,
+    /// A right click, or a finger held, on the bare wallpaper opens the desktop menu. Not set: yes.
+    pub desktop_menu: Option<bool>,
+}
+
+/// What the window switcher shows: `[windows] switcher`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwitcherLook {
+    /// Cells with a live picture and the title of each window.
+    #[default]
+    Thumbnails,
+    /// The rows of titles, as before.
+    List,
 }
 
 impl Windows {
@@ -862,6 +983,14 @@ impl Windows {
 
     pub fn snap_layouts(&self) -> bool {
         self.snap_layouts != Some(false)
+    }
+
+    pub fn switcher_peek(&self) -> bool {
+        self.switcher_peek != Some(false)
+    }
+
+    pub fn desktop_menu(&self) -> bool {
+        self.desktop_menu != Some(false)
     }
 }
 
@@ -1050,6 +1179,7 @@ struct File {
     night_light: NightLight,
     keyboard: Keyboard,
     tablet: Tablet,
+    touchscreen: Touchscreen,
     notices: Notices,
     touchpad: Pointing,
     mouse: Pointing,
@@ -1076,6 +1206,7 @@ pub struct Config {
     pub night_light: NightLight,
     pub keyboard: Keyboard,
     pub tablet: Tablet,
+    pub touchscreen: Touchscreen,
     pub notices: Notices,
     pub touchpad: Pointing,
     pub mouse: Pointing,
@@ -1107,6 +1238,9 @@ impl Config {
         let mut file: File = toml::from_str(text).map_err(|e| e.to_string())?;
         if file.display.scale.is_some_and(|s| !usable_scale(s.value())) {
             return Err("display.scale must be 1 to 3 in steps of 0.25".into());
+        }
+        if !matches!(file.display.auto_rotate.as_deref().unwrap_or("tablet"), "tablet" | "always" | "never") {
+            return Err("display.auto_rotate is \"tablet\", \"always\" or \"never\"".into());
         }
         let night = &file.night_light;
         if crate::night::clock(&night.from).is_none() || crate::night::clock(&night.to).is_none() {
@@ -1152,6 +1286,25 @@ impl Config {
         let off = file.power.screen_off_after;
         if off != 0 && !(5..=86_400).contains(&off) {
             return Err("power.screen_off_after must be 0 (never) or 5 to 86400 seconds".into());
+        }
+        let dim = file.power.dim_before_off;
+        if dim != 0 && !(3..=600).contains(&dim) {
+            return Err("power.dim_before_off must be 0 (never) or 3 to 600 seconds".into());
+        }
+        if PowerButton::parse(&file.power.power_button).is_none() {
+            return Err("power.power_button is \"sleep\", \"menu\", \"lock\", \"shutdown\" or \"nothing\"".into());
+        }
+        if file.power.lid_close.as_deref().is_some_and(|word| LidClose::parse(word).is_none()) {
+            return Err("power.lid_close is \"sleep\", \"lock\" or \"nothing\"".into());
+        }
+        if file.power.lock_delay > 3_600 {
+            return Err("power.lock_delay must be 0 to 3600 seconds".into());
+        }
+        if CriticalBattery::parse(&file.power.critical_battery).is_none() {
+            return Err("power.critical_battery is \"sleep\", \"hibernate\", \"shutdown\" or \"nothing\"".into());
+        }
+        if !(1..=20).contains(&file.power.critical_battery_percent) {
+            return Err("power.critical_battery_percent must be 1 to 20".into());
         }
         for (name, after) in [("suspend_after", file.power.suspend_after), ("suspend_after_on_battery", file.power.suspend_after_on_battery)] {
             if after != 0 && !(10..=86_400).contains(&after) {
@@ -1221,6 +1374,7 @@ impl Config {
             night_light: file.night_light,
             keyboard: file.keyboard,
             tablet: file.tablet,
+            touchscreen: file.touchscreen,
             notices: file.notices,
             touchpad: file.touchpad,
             mouse: file.mouse,
@@ -1452,7 +1606,7 @@ mod tests {
     fn the_on_screen_keyboard_is_super_control_o_and_can_be_moved() {
         let c = Config::default();
         assert_eq!(c.action_for(&mods(true, false, false, true), Keysym::o), Some(Action::OnScreenKeyboard));
-        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::o), None);
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::o), Some(Action::RotationLock), "Super+O is the rotation lock");
         assert_eq!(Action::named("on-screen-keyboard"), Some(Action::OnScreenKeyboard));
         let moved = Config::from_text("[shortcuts]\non-screen-keyboard = \"Super+Alt+K\"\n").unwrap();
         assert_eq!(moved.action_for(&mods(false, true, false, true), Keysym::k), Some(Action::OnScreenKeyboard));
@@ -1569,9 +1723,94 @@ mod tests {
     }
 
     #[test]
+    fn the_dim_and_idle_lock_keys_are_read_with_their_defaults() {
+        let p = Config::default().power;
+        assert_eq!((p.dim_before_off, p.lock_when_idle, p.lock_delay), (15, true, 30));
+        let p = Config::from_text("[power]\ndim_before_off = 0\nlock_when_idle = false\nlock_delay = 3600\n").unwrap().power;
+        assert_eq!((p.dim_before_off, p.lock_when_idle, p.lock_delay), (0, false, 3600));
+    }
+
+    #[test]
+    fn out_of_range_dim_and_lock_values_are_refused_by_name() {
+        for (bad, key) in [
+            ("[power]\ndim_before_off = 2\n", "dim_before_off"),
+            ("[power]\ndim_before_off = 601\n", "dim_before_off"),
+            ("[power]\nlock_delay = 3601\n", "lock_delay"),
+        ] {
+            let err = Config::from_text(bad).unwrap_err();
+            assert!(err.contains(key), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_power_button_and_lid_settings_are_read_with_their_defaults() {
+        let p = Config::default().power;
+        assert_eq!((p.button(), p.lid()), (PowerButton::Sleep, LidClose::Sleep));
+        let p = Config::from_text("[power]\npower_button = \"shutdown\"\nlid_close = \"lock\"\n").unwrap().power;
+        assert_eq!((p.button(), p.lid()), (PowerButton::Shutdown, LidClose::Lock));
+        assert_eq!(Config::from_text("[power]\npower_button = \"menu\"\n").unwrap().power.button(), PowerButton::Menu);
+    }
+
+    #[test]
+    fn the_old_lid_switch_still_means_nothing_and_lid_close_wins_when_both_are_written() {
+        let old_off = Config::from_text("[power]\nsuspend_on_lid_close = false\n").unwrap().power;
+        assert_eq!(old_off.lid(), LidClose::Nothing);
+        let both = Config::from_text("[power]\nsuspend_on_lid_close = false\nlid_close = \"sleep\"\n").unwrap().power;
+        assert_eq!(both.lid(), LidClose::Sleep, "lid_close is written: it wins");
+        let both = Config::from_text("[power]\nsuspend_on_lid_close = true\nlid_close = \"nothing\"\n").unwrap().power;
+        assert_eq!(both.lid(), LidClose::Nothing);
+        assert_eq!(Config::from_text("[power]\nlid_close = \"lock\"\n").unwrap().power.lid(), LidClose::Lock);
+    }
+
+    #[test]
+    fn the_battery_that_runs_out_has_its_defaults_and_bounds() {
+        let p = Config::default().power;
+        assert_eq!((p.critical(), p.critical_percent()), (CriticalBattery::Sleep, 3));
+        let p = Config::from_text("[power]\ncritical_battery = \"hibernate\"\ncritical_battery_percent = 20\n").unwrap().power;
+        assert_eq!((p.critical(), p.critical_percent()), (CriticalBattery::Hibernate, 20));
+        assert_eq!(Config::from_text("[power]\ncritical_battery = \"nothing\"\n").unwrap().power.critical(), CriticalBattery::Nothing);
+        for (text, key) in [
+            ("[power]\ncritical_battery = \"suspend\"\n", "critical_battery"),
+            ("[power]\ncritical_battery_percent = 0\n", "critical_battery_percent"),
+            ("[power]\ncritical_battery_percent = 21\n", "critical_battery_percent"),
+        ] {
+            let err = Config::from_text(text).unwrap_err().to_string();
+            assert!(err.contains(key), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn unknown_power_button_and_lid_words_are_refused_by_name() {
+        for (bad, key) in [
+            ("[power]\npower_button = \"hibernate\"\n", "power_button"),
+            ("[power]\nlid_close = \"suspend\"\n", "lid_close"),
+        ] {
+            let err = Config::from_text(bad).unwrap_err();
+            assert!(err.contains(key), "{bad}: {err}");
+        }
+    }
+
+    #[test]
     fn suspend_times_are_read() {
         let p = Config::from_text("[power]\nsuspend_after = 1800\nsuspend_after_on_battery = 0\nsuspend_on_lid_close = false\n").unwrap().power;
         assert_eq!((p.suspend_after, p.suspend_after_on_battery, p.suspend_on_lid_close, p.screen_off_after), (1800, 0, false, 600));
+    }
+
+    #[test]
+    fn the_rotation_lock_is_super_o_and_auto_rotate_is_tablet_always_or_never() {
+        let c = Config::default();
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::o), Some(Action::RotationLock));
+        assert_eq!(c.action_for(&mods(true, false, false, true), Keysym::o), Some(Action::OnScreenKeyboard));
+        assert_eq!(Action::named("rotation-lock"), Some(Action::RotationLock));
+        assert_eq!(c.display.auto_rotate, None, "not set: tablet is what the code takes");
+        assert!(c.notices.after(Action::RotationLock));
+        assert!(!Config::from_text("[notices]\nrotation_lock = false\n").unwrap().notices.after(Action::RotationLock));
+        for word in ["tablet", "always", "never"] {
+            assert!(Config::from_text(&format!("[display]\nauto_rotate = \"{word}\"\n")).is_ok(), "{word}");
+        }
+        for bad in ["sometimes", "Always", "", "90"] {
+            assert!(Config::from_text(&format!("[display]\nauto_rotate = \"{bad}\"\n")).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1583,6 +1822,20 @@ mod tests {
         let c = Config::from_text("[notices]\nmedia = false\n").unwrap();
         assert!(!c.notices.after(Action::MediaStop) && c.notices.after(Action::MicMute) && c.notices.desktop);
         assert!(Config::from_text("[notices]\nbattery = false\n").is_err());
+    }
+
+    #[test]
+    fn the_touch_screen_is_on_unless_the_settings_turn_it_off_and_has_a_notice_switch() {
+        assert!(Config::default().touchscreen.enabled);
+        assert!(!Config::from_text("[touchscreen]\nenabled = false\n").unwrap().touchscreen.enabled);
+        assert!(Config::from_text("[touchscreen]\nenabled = \"no\"\n").is_err());
+        assert!(Config::from_text("[touchscreen]\nmode = \"off\"\n").is_err());
+        assert_eq!(Action::named("touchscreen-toggle"), Some(Action::TouchscreenToggle));
+        let c = Config::default();
+        assert!(c.notices.after(Action::TouchscreenToggle));
+        assert!(!Config::from_text("[notices]\ntouchscreen = false\n").unwrap().notices.after(Action::TouchscreenToggle));
+        // no key by default: the tile and the control socket do it
+        assert!(!USUAL.iter().any(|(action, _)| *action == Action::TouchscreenToggle));
     }
 
     #[test]
@@ -1742,6 +1995,7 @@ mod tests {
             "[power]\nsuspend_after = 5\n",
             "[power]\nsuspend_after_on_battery = 100000\n",
             "[power]\nsuspend_on_lid_close = 1\n",
+            "[power]\npower_button = 1\n",
             "not toml [",
         ] {
             assert!(Config::from_text(bad).is_err(), "accepted: {bad}");
@@ -1761,6 +2015,9 @@ mod tests {
             assert!(action.works_locked());
         }
         assert!(!Action::Terminal.works_locked() && !Action::Close.works_locked() && !Action::Screenshot.works_locked());
+        // the power button is acted on while locked, but only the settings say what that does
+        assert_eq!(c.action_for(&none, Keysym::XF86_PowerOff), Some(Action::PowerButton));
+        assert!(Action::PowerButton.works_locked());
     }
 }
 
@@ -1855,6 +2112,20 @@ mod window_settings_tests {
         assert_eq!(Config::from_text("[windows]\nedge_resistance = 24\n").unwrap().windows.edge_resistance, 24);
         assert!(Config::from_text("[windows]\nedge_resistance = 201\n").is_err());
         assert!(Config::from_text("[windows]\nedge_resistance = -1\n").is_err());
+        // the window switcher: thumbnails and the peek unless set; only the two looks and yes or no
+        assert_eq!(Config::default().windows.switcher, SwitcherLook::Thumbnails);
+        assert!(Config::default().windows.switcher_peek());
+        assert_eq!(Config::from_text("[windows]\nswitcher = \"list\"\n").unwrap().windows.switcher, SwitcherLook::List);
+        assert!(!Config::from_text("[windows]\nswitcher_peek = false\n").unwrap().windows.switcher_peek());
+        assert!(Config::from_text("[windows]\nswitcher = \"tiles\"\n").is_err());
+        assert!(Config::from_text("[windows]\nswitcher_peek = \"yes\"\n").is_err());
+        // the desktop menu and the lock screen's eye: on for the menu, off for the eye unless set
+        assert!(Config::default().windows.desktop_menu());
+        assert!(!Config::from_text("[windows]\ndesktop_menu = false\n").unwrap().windows.desktop_menu());
+        assert!(Config::from_text("[windows]\ndesktop_menu = \"yes\"\n").is_err());
+        assert!(!Config::default().lock.reveal);
+        assert!(Config::from_text("[lock]\nreveal = true\n").unwrap().lock.reveal);
+        assert!(Config::from_text("[lock]\nreveal = \"yes\"\n").is_err());
         // the bell: sound unless set
         assert_eq!(Config::default().sounds.bell, Bell::Sound);
         assert_eq!(Config::from_text("[sounds]\nbell = \"flash\"\n").unwrap().sounds.bell, Bell::Flash);

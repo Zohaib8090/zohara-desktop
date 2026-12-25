@@ -21,6 +21,7 @@ mod gestures;
 mod night;
 mod capture;
 mod config;
+mod critical;
 mod corners;
 mod control;
 mod cursor;
@@ -30,6 +31,8 @@ mod foreign;
 mod frame;
 mod grabs;
 mod hover;
+mod dim;
+mod power_keys;
 mod idle;
 mod input;
 mod key_hints;
@@ -41,6 +44,7 @@ mod keymove;
 mod lock;
 mod lock_settings;
 mod moves;
+mod occlusion;
 #[cfg(feature = "drm")]
 mod output_management;
 mod output_power;
@@ -61,6 +65,8 @@ mod tablet;
 mod text_size;
 mod thumbs;
 mod toplevel_icon;
+mod rotate;
+mod touch_switch;
 mod sleep;
 mod state;
 mod unresponsive;
@@ -142,6 +148,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // only a session on the real screen may suspend the machine or be locked before it sleeps (or a test's stand-in)
     if state.on_real_screen() || std::env::var_os("ZOHARA_LOGIND_BUS").is_some() {
         state.watch_sleep();
+    }
+    if state.on_real_screen() || std::env::var_os("ZOHARA_SENSOR_BUS").is_some() {
+        state.watch_rotation();
     }
     state.watch_wallpaper();
     state.watch_shell();
