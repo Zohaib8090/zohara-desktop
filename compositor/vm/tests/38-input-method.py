@@ -43,6 +43,6 @@ try:
         check("holding the keyboard, it is given the keys", 'grabbed key 48 1' in lines('ime.txt'), lines('ime.txt')[-6:])
         sh("pkill -f '[t]yper.py'"); nap(1); click(392, 220); ime('commit gtk')
         check("a GTK text box takes its words too", last('two', 'text').endswith('gtk'), last('two', 'text'))
-    errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager 2>/dev/null | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
+    errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager 2>/dev/null | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
 finally:
     sh("pkill -f '[t]yper.py'; pkill -f '[w]lock.py'; pkill -f '[i]me.py /tmp/wmtest/other'")

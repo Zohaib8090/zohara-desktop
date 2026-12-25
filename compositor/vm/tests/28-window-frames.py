@@ -43,7 +43,7 @@ try:
     click(640, 760); nap(1); back = bar('289-back'); check("and it comes back", back == (x, y, w, h), back)
     # sizes of their own, and the other side
     write('[windows]\\nbuttons = "left"\\n[ui.titlebar]\\nheight = 48\\ntext = 20\\n[ui.buttons]\\nsize = 32\\nspacing = 12\\n[ui.border]\\nwidth = 8\\n')
-    big = bar('290-big'); check("the preset sizes the title bar at once", big is not None and big[3] == 48 and big[2] == w, (big, sh('sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep sizes | tail -2')))
+    big = bar('290-big'); check("the preset sizes the title bar at once", big is not None and big[3] == 48 and big[2] == w, (big, sh('sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep sizes | tail -2')))
     x, y, w, h = big
     check("and the border", pixel('290-big', x - 4, y + 100) == BORDER[1:] and pixel('290-big', x - 10, y + 100) != BORDER[1:], (pixel('290-big', x - 4, y + 100), pixel('290-big', x - 10, y + 100)))
     click(x + 12 + 32 + 12 + 32 + 12 + 16, y + 24); nap(1); full = bar('291-left-max')
@@ -57,6 +57,6 @@ try:
     check("a finger moves it by its title bar", m is not None and m[0] - x >= 120 and m[1] - y >= 70, (b, m))
     x, y, w, h = m
     finger(f'tap {x + w - 18} {y + 16}'); nap(1.5); check("and a tap closes it", feet() == '0', feet())
-    errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
+    errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
 finally:
     sh(f'rm -f {preset}; pkill -x foot')

@@ -28,8 +28,9 @@ def look(path):
 try:
     key('meta_l', 'm'); key('meta_l', 'm')
     sh(f"mkdir -p ~/.config/zohara; printf '[ui.border]\\nwidth = 8\\n' > {preset}")
-    # every row's edge is compared, so the corners are kept square here
-    sh("printf '[appearance]\\ncorner_radius = 0\\n' > ~/.config/zohara/compositor.toml")
+    # every row's edge is compared, so the corners are kept square here, and the bar of layouts that a drag near the top
+    # brings (in the frame's own colour) is off
+    sh("printf '[appearance]\\ncorner_radius = 0\\n[windows]\\nsnap_layouts = false\\n' > ~/.config/zohara/compositor.toml")
     sh(ENV + " setsid foot --title=FAST --window-size-pixels=400x250 -- sleep 300 > foot.log 2>&1 < /dev/null &"); nap(5)
     vm.move(1275, 795); nap(1); first = f'{SHOTS}/310-still.ppm'; vm.qmp('screendump', {'filename': first})
     still = look(first)
@@ -60,7 +61,7 @@ try:
     if trail: print(f'INFO behind the pointer sideways in those snapshots: middle {trail[len(trail) // 2]} points, 9 in 10 within {trail[len(trail) * 9 // 10]}, most {trail[-1]}')
     vm.move(1275, 795); nap(1); end = f'{SHOTS}/312-after.ppm'; vm.qmp('screendump', {'filename': end}); after = look(end)
     check("it comes to rest whole, where it was let go", after is not None and len(after[2]) == 1 and abs(next(iter(after[2])) - (moves[-1][1] - 60)) <= 2, (after, moves[-1][1:]))
-    errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic\\|could not show\\|screen error\\|drawing failed' | tail -4")
+    errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic\\|could not show\\|screen error\\|drawing failed' | tail -4")
     check("the compositor reports no screen error or panic", errs.strip() == '', errs)
 finally:
     sh(f'rm -f {preset} ~/.config/zohara/compositor.toml; pkill -x foot')

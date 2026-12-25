@@ -24,4 +24,4 @@ click(25, 776); nap(1.5); check("the start button opens the menu", 'menu:opened'
 click(900, 300); nap(1)
 sh("sed -i 's/size = 48/size = 64/' /tmp/wmtest/conf/desktop.toml"); nap(3)
 click(640, 400); key('meta_l', 'up'); nap(1); s = state('two'); check("a changed preset applies while it runs", s.get('h') == 736, (s, log_tail()))
-errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i panic | tail -3; grep -i panic /tmp/wmtest/shell.log"); check("no panic", errs.strip() == '', errs)
+errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i panic | tail -3; grep -i panic /tmp/wmtest/shell.log"); check("no panic", errs.strip() == '', errs)

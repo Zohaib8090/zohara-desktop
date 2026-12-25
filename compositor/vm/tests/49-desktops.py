@@ -21,4 +21,4 @@ check("the desktops go round: three on from the third is the second", ground('49
 key('alt', 'tab'); nap(0.6); shot('499-tab'); check("Alt+Tab stays on its desktop", ground('499-tab', 660, 440), pixel('499-tab', 660, 440))
 key('meta_l', '4'); key('meta_l', 'd'); key('meta_l', 'd'); nap(0.6); shot('4910-shown')
 check("show desktop keeps to its own desktop", not ground('4910-shown', 660, 440), pixel('4910-shown', 660, 440))
-errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no errors", errs.strip() == '', errs)
+errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no errors", errs.strip() == '', errs)

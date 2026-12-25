@@ -63,7 +63,7 @@ try:
         sh('echo open > /tmp/zl/lid'); nap(1)
         sh(f'printf "[power]\\nsuspend_on_lid_close = false\\n" > {cfg}'); nap(2.5); sh('echo close > /tmp/zl/lid'); nap(3); sh('echo open > /tmp/zl/lid')
         check("not when that is switched off", suspends() == 4, logind())
-    errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager 2>/dev/null | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
+    errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager 2>/dev/null | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
 finally:
     sh(f'rm -f {cfg}; pkill -f "[f]ake_logind.py"; pkill -f "[d]bus-daemon --session --address=unix:path=/tmp/zl/bus"; pkill -f "[w]lock.py"; pkill -f "[i]dle.py film"')
     sh("sudo pkill -f '^python3 /tmp/wmtest/lid.py'; sudo pkill -f '[s]ystemd-inhibit --what=handle-lid-switch'")

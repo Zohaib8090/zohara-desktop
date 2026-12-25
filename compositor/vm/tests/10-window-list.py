@@ -34,4 +34,4 @@ key('meta_l', 'down'); shot('92-after'); check("and goes back where it was", pix
 do('stop'); check("stop is answered", 'tb finished' in tb(), tb()[-4:])
 do('activate FIVE'); check("windows already listed keep being reported after stop", window('FIVE') == 'activated', tb()[-5:])
 do('close FIVE'); check("and their closing is reported", 'tb closed FIVE' in tb(), tb()[-5:])
-errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i panic | tail -3"); check("no panic", errs.strip() == '', errs)
+errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i panic | tail -3"); check("no panic", errs.strip() == '', errs)

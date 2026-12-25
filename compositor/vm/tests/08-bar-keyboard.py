@@ -19,5 +19,5 @@ finger('tap 385 770'); finger('tap 373 715'); shot('76-touchsub'); check("finger
 finger('tap 900 600'); check("finger outside closes both", last('dock','menu visible').endswith('False') and last('dock','sub visible').endswith('False'), log('dock')[-4:])
 click(150, 22); check("another bar's menu opens afterwards", last('bar','menu visible').endswith('True'), log('bar')[-3:])
 click(385, 770); nap(); check("and moving to the other bar's menu closes it", last('bar','menu visible').endswith('False'), log('bar')[-3:])
-errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i panic | tail -3"); check("no panic", errs.strip() == '', errs)
+errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i panic | tail -3"); check("no panic", errs.strip() == '', errs)
 check("all test programs still alive", sh("pgrep -fc '(win|bar|dock)\\.py'").strip() == '4', sh("pgrep -af '(win|bar|dock)\\.py'"))

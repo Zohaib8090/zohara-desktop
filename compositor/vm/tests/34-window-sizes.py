@@ -33,7 +33,7 @@ try:
     key('meta_l', 'up'); check("a maximised window has no gap", size() == (1280, 800), size())
     key('meta_l', 'down')
     write('[ui.window]\\ngap = 900\\n'); key('meta_l', 'left'); check("a gap out of range changes nothing", size() == (580, 720), size())
-    check("and it is reported", 'ui.window.gap' in sh('sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | tail -20'))
+    check("and it is reported", 'ui.window.gap' in sh('sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | tail -20'))
 finally:
     close_foot()
     sh(f'rm -f {preset}')

@@ -4,11 +4,11 @@
 # The taskbar's status button shows network, sound and battery; its panel switches Wi-Fi and the power mode, moves the
 # sliders and joins a secured Wi-Fi network after asking for the password. The network is made of the VM's two pretend
 # radios: one is the router, the other joins it.
-import os, re
+import os, re, secrets
 from drive import HERE, ENV, vm
 events = lambda: sh('cat /tmp/wmtest/events.log').split('\n')
 RT = 'export XDG_RUNTIME_DIR=/run/user/1000; '
-PASSWORD = 'zohara-test-wifi'
+PASSWORD = secrets.token_hex(8)      # made anew each run, only for the pretend network
 ctl = lambda c: (sh(f'echo "{c}" > /tmp/wmtest/ctl'), nap(2))
 volume = lambda: sh(RT + 'wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null').strip()
 joined = lambda: sh('nmcli -t -f DEVICE,STATE,CONNECTION device | grep "^wlan1:"').strip()
@@ -32,7 +32,7 @@ wait_for(lambda: 'ZoharaTest' in sh('nmcli -t -f SSID device wifi list ifname wl
 ctl('quick-settings'); nap(5); shot('431-panel')
 check("the panel opens and is filled", 'quick:drawn' in events(), (events()[-5:], sh('tail -5 /tmp/wmtest/shell.log')))
 
-NETWORK, WIFI, MODE = (1100, 568), (1022, 517), (1102, 517)
+NETWORK, WIFI, MODE = (1100, 524), (1000, 420), (1106, 420)
 connections = lambda: sh('nmcli -t -f NAME connection show').split('\n')
 check("the network is listed, not joined", joined() in ('wlan1:disconnected:',), joined())
 click(*NETWORK); nap(3); shot('432-password')
@@ -49,14 +49,14 @@ click(*MODE); nap(3)
 check("the power mode button changes the mode", sh('powerprofilesctl get').strip() == 'power-saver', sh('powerprofilesctl get'))
 click(*MODE); nap(3)
 check("and again brings it back", sh('powerprofilesctl get').strip() == 'balanced', sh('powerprofilesctl get'))
-click(1150, 624); nap(2); shot('435-volume')
+click(1150, 580); nap(2); shot('435-volume')
 got = volume()
 check("the volume slider sets the volume", re.match(r'Volume: 0\.[6-9]', got), got)
-click(965, 624); nap(3)
+click(965, 580); nap(3)
 check("the speaker button mutes", '[MUTED]' in volume(), volume())
-click(965, 624); nap(3)
+click(965, 580); nap(3)
 check("and unmutes", '[MUTED]' not in volume(), volume())
-click(1040, 668); nap(2)
+click(1040, 624); nap(2)
 lit = int(sh('cat /tmp/fakebl/panel/brightness').strip())
 check("the brightness slider sets the light", 100 <= lit <= 300, lit)
 click(300, 600); nap(1)
@@ -67,9 +67,17 @@ check("the status button opens it", events()[-5:].count('quick:drawn') >= 1, eve
 key('esc'); nap(1)
 check("Escape closes it", events().count('quick:closed') == closed + 1, events()[-5:])
 ctl('quick-settings'); nap(4); click(*WIFI); nap(6); shot('437-wifi-off')
+# the tile's own colour, not the blue of a lit one: Wi-Fi alone is not airplane mode
+check("switching Wi-Fi off does not light the airplane button", pixel('437-wifi-off', 960, 516) == pixel('437-wifi-off', 1120, 516), (pixel('437-wifi-off', 960, 516), pixel('437-wifi-off', 1120, 516)))
 check("the Wi-Fi button switches Wi-Fi off", sh('nmcli radio wifi').strip() == 'disabled', sh('nmcli radio wifi'))
-click(1022, 561); nap(6); shot('438-wifi-on')
+click(1000, 476); nap(6); shot('438-wifi-on')
 check("and on again", sh('nmcli radio wifi').strip() == 'enabled', sh('nmcli radio wifi'))
+# airplane mode: the Wi-Fi goes off and the button is lit; again, and Wi-Fi comes back
+key('esc'); nap(8); ctl('quick-settings'); nap(6); shot('438-before-airplane'); click(1026, 480); nap(6); shot('438-airplane')
+check("the airplane button switches the radios off", sh('nmcli radio wifi').strip() == 'disabled', sh('nmcli radio wifi'))
+check("and is lit", pixel('438-airplane', 960, 516) != pixel('438-airplane', 1120, 516), (pixel('438-airplane', 960, 516), pixel('438-airplane', 1120, 516)))
+click(1026, 536); nap(6)
+check("again, and Wi-Fi is back", sh('nmcli radio wifi').strip() == 'enabled', sh('nmcli radio wifi'))
 key('esc'); vm.move(600, 300); nap(1); shot('439-before-calendar')
 click(1240, 775); nap(2); shot('440-calendar')
 check("a click on the clock shows the month", pixel('439-before-calendar', 1150, 640) != pixel('440-calendar', 1150, 640), pixel('440-calendar', 1150, 640))
@@ -79,9 +87,9 @@ check("a click elsewhere closes it", pixel('439-before-calendar', 1150, 640) == 
 quiet_file = '/home/tester/.local/state/zohara/do-not-disturb'
 send = lambda title: sh(ENV + f' gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications --method org.freedesktop.Notifications.Notify t 0 "" "{title}" body [] {{}} 20000')
 popped = lambda: sum(e.startswith('notifications:popup') for e in events())
-key('esc'); ctl('quick-settings'); nap(5); click(1208, 517); nap(4); shot('442-quiet-on')
+key('esc'); ctl('quick-settings'); nap(5); click(1212, 420); nap(4); shot('442-quiet-on')
 check("the Quiet button switches do not disturb on", sh(f'ls {quiet_file} 2>/dev/null').strip() == quiet_file, events()[-5:])
-click(1208, 517); nap(4)
+click(1212, 420); nap(4)
 check("and off again", sh(f'ls {quiet_file} 2>/dev/null').strip() == '', events()[-5:])
 key('esc')
 # a second sound output appears as a button, and choosing it moves the sound there
@@ -91,7 +99,7 @@ nap(2); sh(RT + 'pactl set-default-sink second')
 first = sh(RT + 'pactl get-default-sink').strip()
 ctl('quick-settings'); nap(5); shot('443-outputs')
 # the two buttons stand between the volume and the brightness sliders
-shot('443-outputs'); click(1102, 580); nap(4); shot('444-chosen')
+shot('443-outputs'); click(1102, 536); nap(4); shot('444-chosen')
 check("choosing an output switches the sound to it", sh(RT + 'pactl get-default-sink').strip() != first, (first, sh(RT + 'pactl list short sinks')))
 sh(RT + 'pactl unload-module module-null-sink')
 key('esc')

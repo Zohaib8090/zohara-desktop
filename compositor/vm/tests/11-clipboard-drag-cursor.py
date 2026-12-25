@@ -25,4 +25,4 @@ finger('tap 300 187'); typ('y'); check("and so does touch", 'y' in last('one', '
 # foot says which protocols it misses
 sh(ENV + " (timeout 6 foot -- true) > foot.log 2>&1"); warns = sh("grep -i 'does not implement\\|not implemented' /tmp/wmtest/foot.log")
 check("the terminal misses no everyday protocol", all(w not in warns for w in ('primary selection', 'XDG activation', 'fractional scaling', 'server-side cursors')), warns)
-errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i panic | tail -3"); check("no panic", errs.strip() == '', errs)
+errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i panic | tail -3"); check("no panic", errs.strip() == '', errs)

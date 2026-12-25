@@ -30,7 +30,7 @@ try:
     session('sh /tmp/wmtest/start-zshell.sh', ['ZOHARA_POWER_SUPPLY_DIR=/tmp/fakebat', 'ZOHARA_BATTERY_SECONDS=1'])
     preset(with_bell)
     caps = sh(bus + dest + 'GetCapabilities 2>&1')
-    check("the shell answers for notifications", "'body'" in caps and 'markup' not in caps, (caps, log_tail()))
+    check("the shell answers for notifications", "'body'" in caps and "'body-markup'" in caps, (caps, log_tail()))
     vm.move(640, 300); nap(1); shot('350-quiet')
     first = notify('Hello', 'a <b>plain</b> body', "['default', 'Open', 'reply', 'Reply']")
     nap(1.5); shot('351-popup'); b = box('350-quiet', '351-popup')

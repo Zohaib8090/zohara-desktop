@@ -51,6 +51,6 @@ try:
     vm.move(470, 115); nap(0.5); button(True); nap(0.3); vm.move(520, 160); nap(0.5)
     go('fifth'); nap(5); vm.move(900, 600); nap(0.5); button(False); typ('open'); key('ret'); nap(2); shot('148-drag')
     vm.move(1100, 700); nap(1); shot('149-after-move'); check("a drag begun before the lock does not carry on", subprocess.run(['magick', 'compare', '-metric', 'AE', '-fuzz', '4%', f'{SHOTS}/148-drag.png', f'{SHOTS}/149-after-move.png', 'null:'], capture_output=True, text=True).stderr.split()[0] and float(subprocess.run(['magick', 'compare', '-metric', 'AE', '-fuzz', '4%', f'{SHOTS}/148-drag.png', f'{SHOTS}/149-after-move.png', 'null:'], capture_output=True, text=True).stderr.split()[0]) < 1500)
-    errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
+    errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
 finally:
     sh('rm -f ~/.config/zohara/compositor.toml')

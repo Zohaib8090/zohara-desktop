@@ -44,7 +44,10 @@ try:
     sh(ENV + f" DISPLAY={display} GDK_BACKEND=x11 setsid python3 -u win.py XGTK > xgtk.log 2>&1 < /dev/null &")
     check("an X program with a modern toolkit opens", wait_for(lambda: state('xgtk').get('active'), 30), log('xgtk')[-3:])
     nap(2); typ('fromx'); key('ctrl', 'a'); key('ctrl', 'c'); nap(1)
-    key('alt', 'tab'); nap(1.5); key('ctrl', 'a'); key('ctrl', 'v'); nap(1.5)
+    # the terminal was used last, the Wayland window before it: Alt held, Tab twice
+    hold_alt = lambda down: vm.qmp('input-send-event', {'events': [{'type': 'key', 'data': {'down': down, 'key': {'type': 'qcode', 'data': 'alt'}}}]})
+    hold_alt(True); nap(0.4); key('tab'); key('tab'); hold_alt(False); nap(1.5)
+    key('ctrl', 'a'); key('ctrl', 'v'); nap(1.5)
     texts = (last('one', 'text'), last('two', 'text'), sh(ENV + " timeout 5 wl-paste -l").split())
     check("and pastes into a Wayland program", any(t.endswith('fromx') for t in texts[:2]), texts)
 
@@ -83,7 +86,7 @@ try:
     check("the satellite is started again", wait_for(lambda: len(pids()) == 1 and pids() != old, 20), (old, pids()))
     check("the session and its windows are still there", alive() and state('two') != {}, sh('sudo journalctl -u zt --no-pager | tail -8'))
     nap(3); xterm()
-    check("and a new X program shows on the same DISPLAY", wait_for(lambda: box('404-again') is not None, 20), (read('xterm.err'), sh('sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | tail -8')))
+    check("and a new X program shows on the same DISPLAY", wait_for(lambda: box('404-again') is not None, 20), (read('xterm.err'), sh('sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | tail -8')))
     sh("pkill -x xterm")
     for i in range(5):
         old = pids()
@@ -92,7 +95,7 @@ try:
     nap(8)
     check("but not for ever", pids() == [], pids())
     check("the session carries on without it", alive(), sh('sudo journalctl -u zt --no-pager | tail -8'))
-    errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager 2>/dev/null | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
+    errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager 2>/dev/null | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
 
     # ends with the session
     session('sh /tmp/wmtest/start-x11.sh')
@@ -103,6 +106,6 @@ try:
     # not installed
     session('sh /tmp/wmtest/start-x11.sh', ['ZOHARA_X11_SATELLITE=/nonexistent'])
     check("without the satellite the session works and sets no DISPLAY", read('display.txt') == '' and pids() == [] and state('two') != {}, (read('display.txt'), pids()))
-    errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager 2>/dev/null | grep -i 'panic' | tail -3"); check("no panic without it", errs.strip() == '', errs)
+    errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager 2>/dev/null | grep -i 'panic' | tail -3"); check("no panic without it", errs.strip() == '', errs)
 finally:
     sh("pkill -x xterm; pkill -f '[w]lock.py'")

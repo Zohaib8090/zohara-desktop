@@ -24,6 +24,6 @@ try:
     sh(f'mkdir -p ~/.config/zohara && printf "[display]\\nscale = 1\\n" > {cfg}'); nap(3); key('meta_l', 'up'); s = state('two')
     check("the settings file wins over it", (s['w'], s['h']) == (1280, 800), s)
     sh(f'printf "[display]\\nscale = 1.5\\n" > {cfg}'); nap(3); s = state('two'); check("and changes apply at once", abs(s['w'] - 854) <= 1 and abs(s['h'] - 533) <= 1, s)
-    errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic\\|settings not used' | tail -3"); check("no errors", errs.strip() == '', errs)
+    errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic\\|settings not used' | tail -3"); check("no errors", errs.strip() == '', errs)
 finally:
     sh(f'rm -f {cfg}; rm -rf ~/Pictures/Screenshots')

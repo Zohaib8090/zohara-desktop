@@ -32,4 +32,4 @@ finger('drag 320 23 500 200 15'); check("a finger pulls it out", normal(), state
 finger('drag 500 200 6 300 20'); check("a finger dragging to the edge snaps", size() == (640, 800), size())
 finger('drag 320 23 640 6 20'); check("a finger dragging to the top maximises", state('two').get('max'), state('two'))
 key('meta_l', 'down'); key('meta_l', 'left'); key('meta_l', 'm'); key('alt', 'tab'); check("a snapped window comes back snapped after minimising", size() == (640, 800), size())
-errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
+errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)

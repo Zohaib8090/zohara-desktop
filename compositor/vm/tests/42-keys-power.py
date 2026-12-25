@@ -49,7 +49,7 @@ before = volume(); press('volumedown')
 check("volume works on the lock screen", volume() == 'Volume: 0.95', (before, volume()))
 press('brightnessup')
 check("brightness too", light() == '500', light())
-import os; typ(open(os.path.expanduser('~/zohara-vm/touch-test/password')).read().strip()); key('ret'); nap(3); shot('428-unlocked')
+import os; typ(open(os.path.join(D, 'password')).read().strip()); key('ret'); nap(3); shot('428-unlocked')
 check("the password opens it again", sh('pgrep -x zohara-lock | wc -l').strip() == '0', sh('pgrep -a zohara-lock'))
 
 # Log out ends the session, so it is last

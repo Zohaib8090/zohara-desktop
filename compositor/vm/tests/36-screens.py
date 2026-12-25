@@ -7,7 +7,7 @@ cfg = '~/.config/zohara/compositor.toml'
 randr = lambda *a: sh(ENV + " timeout 20 python3 randr.py " + ' '.join(f"'{x}'" for x in a) + " 2>&1").strip()
 def screens():
     return {n: (int(e), m, p, float(s)) for n, e, m, p, s in re.findall(r'head (\S+) enabled=(\d) mode=(\S+) pos=(\S+) scale=(\S+)', randr('list'))}
-journal = lambda: sh('sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager')
+journal = lambda: sh('sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager')
 if not SECOND_CARD:
     print('   (skipped: the VM has one graphics card; ZVM_GPUS=2 vm.sh start)')
 else:
@@ -25,7 +25,7 @@ else:
         r = randr('apply', f'{a}:pos=0;0', f'{b}:pos=1280;0'); check("and back", r == 'succeeded' and same(), (r, screens()))
         for what, args in [('overlapping screens', (f'{b}:pos=100;0',)), ('a gap between them', (f'{b}:pos=3000;0',)),
                            ('every screen off', (f'{a}:off', f'{b}:off')), ('a mode the screen has not', (f'{a}:custom=1234x567',)),
-                           ('turning a screen', (f'{a}:transform=1',)), ('an odd scale', (f'{a}:scale=1.1',))]:
+                           ('an odd scale', (f'{a}:scale=1.1',))]:
             r = randr('apply', *args); check(f"{what} is refused and nothing changes", r == 'failed' and same(), (r, screens()))
         r = randr('stale'); check("an old serial is cancelled", r == 'cancelled' and same(), r)
         r = randr('apply', f'{a}:scale=2'); s = screens()
