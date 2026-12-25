@@ -22,7 +22,7 @@ use smithay::{
 use super::{Drawn, Elements, Screen, closing::Closing, rounded};
 use crate::{animation, frame, state::State, windows};
 
-/// The plain bar left of a title bar whose window is on its way out, moved by `by`.
+/// The plain bar left of a title bar whose window has closed, moved by `by`.
 fn solid_bar((id, rect, [r, g, b]): &(Id, Rectangle<i32, Logical>, [u8; 3]), by: Point<i32, Logical>, scale: Scale<f64>, alpha: f32) -> SolidColorRenderElement {
     let geometry = Rectangle::new(rect.loc + by, rect.size).to_physical_precise_round(scale);
     let part = |c: &u8| f32::from(*c) / 255.0 * alpha;
@@ -41,6 +41,11 @@ where
     let scale = Scale::from(screen.scale);
     // looked for once, not for every window: it is itself a walk over all of them
     let under_pointer = state.frame_at(state.pointer_location);
+    // the desktop beside this one, coming in under the fingers
+    for (window, at, across) in state.dragged_in(screen.area) {
+        let look = animation::Look { alpha: windows::opacity_of(&window), across, ..animation::Look::RESTING };
+        push_away(renderer, state, &window, screen, at, look, out);
+    }
     // windows on their way out are drawn over the others until they are gone
     let length = animation::duration();
     for gone in &state.leaving {
@@ -49,14 +54,17 @@ where
         if gone.sideways.is_some_and(|side| side.screen != screen.area) {
             continue;
         }
+        // a desktop sliding away keeps its frames as they are at rest
+        if gone.sideways.is_some() {
+            let look = animation::Look { alpha: look.alpha * windows::opacity_of(&gone.window), ..look };
+            push_away(renderer, state, &gone.window, screen, gone.at, look, out);
+            continue;
+        }
         let first = out.len();
         let at = gone.at - gone.window.geometry().loc - screen.area.loc + Point::from((look.across, look.down));
         let parts: Vec<WaylandSurfaceRenderElement<R>> =
             gone.window.render_elements(renderer, at.to_physical_precise_round(scale), scale, look.alpha);
         out.extend(parts.into_iter().map(Elements::Surface));
-        if let Some(bar) = &gone.bar {
-            out.push(Elements::Solid(solid_bar(bar, Point::from((look.across, look.down)) - screen.area.loc, scale, look.alpha)));
-        }
         if screen.capture && windows::hidden_from_capture(&gone.window) {
             super::blank(out, first, screen.scale);
         }
@@ -106,7 +114,7 @@ where
         }
         let parts: Vec<WaylandSurfaceRenderElement<R>> = window.render_elements(renderer, at.to_physical_precise_round(scale), scale, look.alpha);
         let first = out.len();
-        push_window(renderer, state, window, screen, parts, out);
+        push_window(renderer, state, window, screen, state.frame_of(window).as_ref(), parts, out);
         frame::elements(renderer, state, window, screen, under_pointer.as_ref(), look, out);
         if let Some(seen) = seen {
             let by = Scale::from((f64::from(seen.size.w) / f64::from(size.w), f64::from(seen.size.h) / f64::from(size.h)));
@@ -128,6 +136,26 @@ where
         }
     }
     layers(renderer, state, screen, &[Layer::Bottom, Layer::Background], out);
+}
+
+/// A window that is not in the space (of the desktop coming in, or of one sliding away), with its frame as at rest.
+fn push_away<R>(renderer: &mut R, state: &State, window: &Window, screen: &Screen, at: Point<i32, Logical>, look: animation::Look, out: &mut Drawn<R>)
+where
+    R: crate::render::rounded::Shade + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
+    let scale = Scale::from(screen.scale);
+    let first = out.len();
+    let drawn = at - window.geometry().loc - screen.area.loc + Point::from((look.across, look.down));
+    let parts: Vec<WaylandSurfaceRenderElement<R>> = window.render_elements(renderer, drawn.to_physical_precise_round(scale), scale, look.alpha);
+    let layout = state.frame_at_place(window, at);
+    push_window(renderer, state, window, screen, layout.as_ref(), parts, out);
+    if let Some(layout) = layout {
+        frame::elements_of(renderer, state, window, screen, layout, None, look, out);
+    }
+    if screen.capture && windows::hidden_from_capture(window) {
+        super::blank(out, first, screen.scale);
+    }
 }
 
 /// How dark a parent is behind its modal dialog: black this solid.
@@ -243,13 +271,13 @@ where
 }
 
 /// A window's own picture; its bottom corners are rounded when the compositor frames it with round corners.
-fn push_window<R>(renderer: &mut R, state: &State, window: &Window, screen: &Screen, parts: Vec<WaylandSurfaceRenderElement<R>>, out: &mut Drawn<R>)
+fn push_window<R>(renderer: &mut R, state: &State, window: &Window, screen: &Screen, layout: Option<&frame::Layout>, parts: Vec<WaylandSurfaceRenderElement<R>>, out: &mut Drawn<R>)
 where
     R: crate::render::rounded::Shade + ImportAll + ImportMem,
     R::TextureId: Clone + Send + 'static,
 {
-    let round = state.frame_of(window).and_then(|layout| {
-        let inner = state.corner_radius(window, &layout) - layout.border;
+    let round = layout.and_then(|layout| {
+        let inner = state.corner_radius(window, layout) - layout.border;
         let surface = window.toplevel()?.wl_surface();
         let pixels = (f64::from(inner) * screen.scale).round() as i32;
         (pixels > 0).then(|| Id::from_wayland_resource(surface)).map(|id| (id, pixels))

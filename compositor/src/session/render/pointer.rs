@@ -18,7 +18,8 @@ use smithay::{
 use super::{Drawn, Elements, Screen};
 use crate::state::State;
 
-pub fn draw<R>(renderer: &mut R, state: &State, screen: &Screen, out: &mut Drawn<R>)
+/// Draws the pointer, then what is dragged. Returns how many of the parts pushed are the pointer itself.
+pub fn draw<R>(renderer: &mut R, state: &State, screen: &Screen, out: &mut Drawn<R>) -> usize
 where
     R: crate::render::rounded::Shade + ImportAll + ImportMem,
     R::TextureId: Clone + Send + 'static,
@@ -49,6 +50,7 @@ where
             CursorImageStatus::Surface(_) => {}
         }
     }
+    let pointer = out.len();
     if let Some(icon) = state.drag_icon.as_ref().filter(|i| !secret(&i.surface)) {
         if on_screen(icon.at) {
             let at = (icon.at + icon.offset.to_f64() - geo.loc.to_f64()).to_physical(scale).to_i32_round();
@@ -56,4 +58,5 @@ where
             out.extend(parts.into_iter().map(Elements::Surface));
         }
     }
+    pointer
 }

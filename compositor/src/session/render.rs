@@ -12,12 +12,15 @@
 pub mod closing;
 mod desktop;
 mod fullscreen;
+pub mod filter;
+mod locate;
 mod lock;
 mod pick;
 mod pointer;
 pub mod rounded;
 use rounded::Shade;
 mod wallpaper;
+pub mod zoom;
 
 use smithay::{
     backend::renderer::{
@@ -29,9 +32,10 @@ use smithay::{
         utils::CommitCounter,
     },
     output::Output,
-    utils::{Logical, Physical, Rectangle, Scale, Size},
+    utils::{Logical, Physical, Point, Rectangle, Scale, Size},
 };
 
+use crate::magnify;
 use crate::state::State;
 
 /// The colour behind everything; black behind the lock.
@@ -55,6 +59,19 @@ smithay::backend::renderer::element::render_elements! {
     StretchedSolid=RescaleRenderElement<SolidColorRenderElement>,
     StretchedSurface=RescaleRenderElement<WaylandSurfaceRenderElement<R>>,
     StretchedRounded=RescaleRenderElement<rounded::Rounded<R>>,
+    // the whole screen drawn through a colour filter (`filter`)
+    Filtered=filter::Filtered<R>,
+    // the parts above, drawn larger by the magnifier (`magnify`, `zoom`)
+    ZoomPicture=zoom::Zoomed<MemoryRenderBufferRenderElement<R>>,
+    ZoomIcon=zoom::Zoomed<TextureRenderElement<R::TextureId>>,
+    ZoomSolid=zoom::Zoomed<SolidColorRenderElement>,
+    ZoomSurface=zoom::Zoomed<WaylandSurfaceRenderElement<R>>,
+    ZoomRounded=zoom::Zoomed<rounded::Rounded<R>>,
+    ZoomClosing=zoom::Zoomed<closing::Closing>,
+    ZoomWallpaper=zoom::Zoomed<RescaleRenderElement<MemoryRenderBufferRenderElement<R>>>,
+    ZoomStretchedSolid=zoom::Zoomed<RescaleRenderElement<SolidColorRenderElement>>,
+    ZoomStretchedSurface=zoom::Zoomed<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>,
+    ZoomStretchedRounded=zoom::Zoomed<RescaleRenderElement<rounded::Rounded<R>>>,
 }
 
 /// What the parts fill, front to back.
@@ -106,6 +123,31 @@ where
     }
 }
 
+/// One part drawn `factor` times larger, from `origin` (see `magnify::rescale_origin`). A part that is already scaled gets
+/// a second scale on top of its own.
+fn zoom_part<R>(part: Elements<R>, origin: Point<i32, Physical>, factor: f64) -> Elements<R>
+where
+    R: rounded::Shade + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
+    fn z<E: Element>(e: E, origin: Point<i32, Physical>, factor: f64) -> zoom::Zoomed<E> {
+        zoom::Zoomed(RescaleRenderElement::from_element(e, origin, factor))
+    }
+    match part {
+        Elements::Picture(e) => Elements::ZoomPicture(z(e, origin, factor)),
+        Elements::Icon(e) => Elements::ZoomIcon(z(e, origin, factor)),
+        Elements::Solid(e) => Elements::ZoomSolid(z(e, origin, factor)),
+        Elements::Surface(e) => Elements::ZoomSurface(z(e, origin, factor)),
+        Elements::Rounded(e) => Elements::ZoomRounded(z(e, origin, factor)),
+        Elements::Closing(e) => Elements::ZoomClosing(z(e, origin, factor)),
+        Elements::Wallpaper(e) => Elements::ZoomWallpaper(z(e, origin, factor)),
+        Elements::StretchedSolid(e) => Elements::ZoomStretchedSolid(z(e, origin, factor)),
+        Elements::StretchedSurface(e) => Elements::ZoomStretchedSurface(z(e, origin, factor)),
+        Elements::StretchedRounded(e) => Elements::ZoomStretchedRounded(z(e, origin, factor)),
+        zoomed => zoomed,
+    }
+}
+
 /// Everything to draw on `output` for the person, front to back.
 pub fn elements<R>(renderer: &mut R, state: &State, output: &Output, with_pointer: bool) -> Drawn<R>
 where
@@ -130,14 +172,48 @@ where
     R: rounded::Shade + ImportAll + ImportMem,
     R::TextureId: Clone + Send + 'static,
 {
+    let (out, pointer) = parts(renderer, state, output, with_pointer, capture);
+    // the magnifier and the shaken pointer: for the person alone, a capture is never changed by them
+    let Some(screen) = Screen::of(state, output).filter(|_| !capture) else { return out };
+    let size = if state.lock.locked { 1.0 } else { state.locate.pointer_size(std::time::Instant::now(), state.animations_on()) };
+    // the magnifier: everything on the screen the view is on is drawn larger
+    let (origin, factor) = state.magnified(output).map_or((Point::from((0, 0)), 1.0), |(view, factor)| {
+        let at = (view - screen.area.loc.to_f64()).to_physical(Scale::from(screen.scale));
+        (magnify::rescale_origin(at, factor), factor)
+    });
+    if factor <= 1.0 && size <= 1.0 {
+        return out;
+    }
+    // the pointer grows about its tip, and is magnified with the rest
+    let tip = (state.pointer_location - screen.area.loc.to_f64()).to_physical(Scale::from(screen.scale)).to_i32_round();
+    let (tip_origin, tip_factor) = magnify::both(tip, size, origin, factor);
+    out.into_iter()
+        .enumerate()
+        .map(|(i, part)| match i < pointer {
+            true => zoom_part(part, tip_origin, tip_factor),
+            false if factor > 1.0 => zoom_part(part, origin, factor),
+            false => part,
+        })
+        .collect()
+}
+
+/// The parts of the picture, front to back, before the magnifier; and how many of the first are the pointer.
+fn parts<R>(renderer: &mut R, state: &State, output: &Output, with_pointer: bool, capture: bool) -> (Drawn<R>, usize)
+where
+    R: rounded::Shade + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
     let mut out = Vec::new();
-    let Some(mut screen) = Screen::of(state, output) else { return out };
+    let mut pointer = 0;
+    let Some(mut screen) = Screen::of(state, output) else { return (out, pointer) };
     screen.capture = capture;
     // kept to find a window's picture again when it closes
     state.drawn_with.replace(Some(renderer.drawn_with()));
     if with_pointer {
-        pointer::draw(renderer, state, &screen, &mut out);
+        pointer = pointer::draw(renderer, state, &screen, &mut out);
     }
+    // the ring that finds the pointer: under the pointer, over the windows
+    locate::draw(state, &screen, &mut out);
     // the shade and outline of a part of the screen being chosen
     if !state.lock.locked {
         pick::draw(state, &screen, &mut out);
@@ -156,14 +232,15 @@ where
     // locked: the lock program and nothing else
     if state.lock.locked {
         lock::draw(renderer, state, &screen, &mut out);
-        return out;
+        return (out, pointer);
     }
     // a full-screen window covers the desktop and the wallpaper; the open overview is drawn over it, with the desktop
-    if let Some(window) = state.fullscreen_on(output).filter(|_| state.overview.is_none()) {
+    // desktops under the fingers slide with their full-screen window too
+    if let Some(window) = state.fullscreen_on(output).filter(|_| state.overview.is_none() && !state.desktops_held()) {
         fullscreen::draw(renderer, state, &screen, &window, &mut out);
-        return out;
+        return (out, pointer);
     }
     desktop::draw(renderer, state, &screen, &mut out);
     wallpaper::draw(renderer, state, &screen, &mut out);
-    out
+    (out, pointer)
 }

@@ -220,6 +220,15 @@ where
     R::TextureId: Clone + Send + 'static,
 {
     let Some(layout) = state.frame_of(window) else { return };
+    elements_of(renderer, state, window, screen, layout, under_pointer, look, out);
+}
+
+/// The frame laid out as `layout`, front to back. Its pictures are the ones kept for the window.
+pub fn elements_of<R>(renderer: &mut R, state: &State, window: &Window, screen: &Screen, layout: Layout, under_pointer: Option<&(Window, Part)>, look: crate::animation::Look, out: &mut Drawn<R>)
+where
+    R: crate::render::rounded::Shade + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
     let metrics = state.frames.metrics;
     let active = window
         .toplevel()

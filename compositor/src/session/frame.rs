@@ -45,7 +45,7 @@ pub use overview::{Overview, OverviewKey, draw as draw_overview};
 pub use switcher::{Held, Switcher, SwitcherKey, draw as draw_switcher, of_program};
 pub use buttons::Button;
 use buttons::Row;
-pub use picture::{Pictures, elements};
+pub use picture::{Pictures, elements, elements_of};
 use picture::{Rgb, blend};
 
 const BTN_LEFT: u32 = 0x110;
@@ -370,10 +370,15 @@ impl State {
 
     /// The frame of a window that is on the screen.
     pub fn frame_of(&self, window: &Window) -> Option<Layout> {
+        self.frame_at_place(window, self.space.element_location(window)?)
+    }
+
+    /// The frame a window has when it stands at `at`: also for one that is drawn while it is not on the screen.
+    pub fn frame_at_place(&self, window: &Window, at: Point<i32, Logical>) -> Option<Layout> {
         if !framed(window) || !windows::has_picture(window.toplevel()?.wl_surface()) {
             return None;
         }
-        Layout::new(&self.frames.metrics, self.space.element_geometry(window)?, windows::mode(window))
+        Layout::new(&self.frames.metrics, Rectangle::new(at, window.geometry().size), windows::mode(window))
     }
 
     /// The radius of this frame's outer corners, in points: none for a maximised or snapped window, and never more

@@ -119,8 +119,6 @@ pub struct Leaving {
     pub since: Instant,
     /// Set for a window that slides off the screen with its desktop, instead of fading.
     pub sideways: Option<Sideways>,
-    /// The title bar above it while it slides, if the compositor framed it, and its colour.
-    pub bar: Option<(Id, Rectangle<i32, Logical>, [u8; 3])>,
 }
 
 impl Leaving {
@@ -271,7 +269,7 @@ impl State {
         let length = duration();
         self.leaving.retain(|l| l.look(length).is_some() && &l.window != window);
         if self.animations_on() && !windows::is_still(window) {
-            self.leaving.push(Leaving { window: window.clone(), at, since: Instant::now(), sideways: None, bar: None });
+            self.leaving.push(Leaving { window: window.clone(), at, since: Instant::now(), sideways: None });
         }
     }
 
@@ -370,6 +368,13 @@ impl State {
         let mut look = mark(window).map_or(Look::RESTING, |m| m.get().look(duration()));
         if let Some((_, solid)) = self.flights.iter().find(|f| &f.window == window).and_then(|f| f.now(duration())) {
             look.alpha *= solid;
+        }
+        // the desktop follows the fingers of a swipe
+        if let Some(drag) = self.gesture.drag.filter(|d| d.share != 0.0 && !windows::is_sticky(window) && !windows::is_still(window)) {
+            if self.screen_of(window) != Some(area) {
+                return None;
+            }
+            look.across = (drag.share * f64::from(area.size.w)).round() as i32;
         }
         if let Some((_, side)) = self.sliding.iter().find(|(w, _)| w == window) {
             if let Some(across) = side.now(duration()) {
