@@ -3,32 +3,99 @@
 //! off the thread that draws.
 
 use std::{
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
+
+use crate::network;
 
 pub const SINK: &str = "@DEFAULT_AUDIO_SINK@";
 pub const SOURCE: &str = "@DEFAULT_AUDIO_SOURCE@";
 /// One step of a key, in percent.
 pub const STEP: u32 = 5;
+/// The longest a program of the settings may run (nmcli's own wait is 20 seconds): a stuck one must not hold the panel.
+pub(crate) const LIMIT: Duration = Duration::from_secs(30);
 
-/// What a program printed, if it ran and succeeded.
+/// What a program printed, if it ran, succeeded and did so within `LIMIT`.
 pub(crate) fn output(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program)
+    output_within(program, args, LIMIT)
+}
+
+/// What a program printed, if it ran, succeeded and finished within `limit`; it is stopped when it does not. Its
+/// output is read while it runs, so a long listing cannot fill the pipe and stall it.
+pub(crate) fn output_within(program: &str, args: &[&str], limit: Duration) -> Option<String> {
+    let mut child = Command::new(program)
         .args(args)
         .env("LC_ALL", "C.UTF-8")
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let mut pipe = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = pipe.read_to_end(&mut text);
+        text
+    });
+    let ok = wait_within(&mut child, limit);
+    let text = reader.join().unwrap_or_default();
+    ok.then(|| String::from_utf8_lossy(&text).into_owned())
 }
+
+/// Waits for a child to exit successfully within `limit`. A child still running after that is killed.
+pub(crate) fn wait_within(child: &mut Child, limit: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if started.elapsed() < limit => thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Held by a test while it starts a program: a test that counts this process's child processes then sees only its own.
+#[cfg(test)]
+pub(crate) static PROGRAM_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) fn done(program: &str, args: &[&str]) -> bool {
     output(program, args).is_some()
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_program_that_runs_too_long_is_stopped() {
+        let _program = crate::system::PROGRAM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let started = Instant::now();
+        assert_eq!(output_within("/bin/sh", &["-c", "sleep 5"], Duration::from_millis(200)), None);
+        assert!(started.elapsed() < Duration::from_secs(4), "stopped at the limit, not after the sleep");
+    }
+
+    #[test]
+    fn a_program_in_time_gives_its_output_and_a_failure_gives_none() {
+        let _program = crate::system::PROGRAM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(output_within("/bin/sh", &["-c", "echo hi"], LIMIT).as_deref(), Some("hi\n"));
+        assert_eq!(output_within("/bin/sh", &["-c", "echo no; exit 3"], LIMIT), None);
+        assert_eq!(output_within("/no/such/program", &[], LIMIT), None);
+    }
+
+    #[test]
+    fn a_long_output_is_read_while_the_program_runs() {
+        let _program = crate::system::PROGRAM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let text = output_within("/bin/sh", &["-c", "head -c 300000 /dev/zero"], LIMIT);
+        assert_eq!(text.map(|t| t.len()), Some(300_000));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -737,27 +804,25 @@ pub fn set_wifi(on: bool) -> bool {
     done("nmcli", &["radio", "wifi", if on { "on" } else { "off" }])
 }
 
-/// Whether a connection of this name is kept, so no password is asked for.
+/// Whether a saved connection joins the network with this name (SSID), so no password is asked for. The connection's
+/// own name is not compared: another network's connection may have the same name.
 pub fn wifi_is_known(name: &str) -> bool {
-    output("nmcli", &["-t", "-f", "NAME", "connection", "show"]).is_some_and(|t| {
-        t.lines()
-            .any(|l| fields(l).first().is_some_and(|f| f == name))
-    })
+    !network::saved_for(name).is_empty()
 }
 
 /// Connects. The password goes to `nmcli` on its input, never on the command line, where others could read it.
+/// A saved connection of this network (by its SSID) is brought up; otherwise the network is joined as new.
 pub fn connect_wifi(name: &str, password: Option<&str>) -> bool {
     // a name starting with a dash would be taken for an option
     if name.starts_with('-') {
         return false;
     }
     let Some(password) = password else {
-        return done("nmcli", &["--wait", "20", "connection", "up", "id", name])
-            || done(
-                "nmcli",
-                &["--wait", "20", "device", "wifi", "connect", name],
-            );
+        let saved = network::saved_for(name);
+        return saved.iter().any(|uuid| network::up(uuid))
+            || done("nmcli", &["--wait", "20", "device", "wifi", "connect", name]);
     };
+    let before = network::all_connections();
     let child = Command::new("nmcli")
         .args(["--ask", "--wait", "20", "device", "wifi", "connect", name])
         .stdin(Stdio::piped())
@@ -770,10 +835,15 @@ pub fn connect_wifi(name: &str, password: Option<&str>) -> bool {
     if let Some(mut input) = child.stdin.take() {
         let _ = writeln!(input, "{password}");
     }
-    let ok = child.wait().is_ok_and(|s| s.success());
+    let ok = wait_within(&mut child, LIMIT);
     if !ok {
-        // a wrong password must not leave a half-made connection that is then tried without asking
-        done("nmcli", &["connection", "delete", "id", name]);
+        // a wrong password must not leave a half-made connection that is then tried without asking; only the one
+        // this join made is deleted, never a saved one of the same name
+        if let Some(before) = before {
+            for uuid in network::made_since(&before, &network::saved_for(name)) {
+                network::delete(&uuid);
+            }
+        }
     }
     ok
 }
@@ -782,12 +852,17 @@ pub fn connect_wifi(name: &str, password: Option<&str>) -> bool {
 // Do not disturb
 // ---------------------------------------------------------------------------
 
+/// The state folder (`$XDG_STATE_HOME`, else `~/.local/state`): what outlasts a restart. A relative path is not used.
+pub(crate) fn state_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state")))
+}
+
 /// The file whose being there means: no pop-ups. It outlasts a restart, as the setting should.
 fn quiet_file() -> Option<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state")))?;
-    Some(state.join("zohara/do-not-disturb"))
+    Some(state_home()?.join("zohara/do-not-disturb"))
 }
 
 /// The automatic state (schedule, full screen) and a hand's "off" over it, for all of the shell.

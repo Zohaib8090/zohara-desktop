@@ -3,6 +3,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    time::Instant,
 };
 
 use gtk4::{
@@ -22,7 +23,10 @@ use shell_model::quick_tiles::{self, Entry, Tile};
 use shell_services::network as nm;
 
 use crate::SurfaceEventCallback;
+use sheet::{HELD, Part, Sheet};
 
+mod access_page;
+mod sheet;
 mod tiles_page;
 mod wifi_page;
 
@@ -40,9 +44,26 @@ enum Page {
     Network,
     /// The tiles: which are shown, and in which order.
     Edit,
+    /// The accessibility choices: keys, pointer, magnifier, colour filter, animations and the text size.
+    Access,
+}
+
+/// What the hotspot's card is in the middle of.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum HotStep {
+    #[default]
+    Shown,
+    /// A new name is typed.
+    Rename,
+    /// A new password is typed.
+    Password,
+    /// Removing it waits for the person's yes.
+    Remove,
 }
 
 struct Now {
+    /// When the reading began: a level the person changed after that is not set back from it.
+    read: Instant,
     network: Network,
     networks: Vec<WifiNetwork>,
     bluetooth: Option<bool>,
@@ -78,9 +99,12 @@ struct Now {
     hotspot: Option<nm::Hotspot>,
     /// The hotspot's password: read only when the person asked to see it.
     secret: Option<String>,
+    /// The accessibility choices as the compositor says them: None when there is no compositor to say so.
+    access: Option<shell_services::control::Access>,
 }
 
 fn read(page: Page, reveal: bool) -> Now {
+    let read = Instant::now();
     let network = system::network();
     let networks = if network.wifi_on == Some(true) {
         system::wifi_list()
@@ -95,6 +119,7 @@ fn read(page: Page, reveal: bool) -> Now {
     };
     let networks = nm::without_own_hotspot(networks, hotspot.as_ref());
     Now {
+        read,
         network,
         networks,
         bluetooth: system::bluetooth(),
@@ -129,11 +154,12 @@ fn read(page: Page, reveal: bool) -> Now {
         } else {
             None
         },
+        access: shell_services::control::access(),
     }
 }
 
-/// What the sound page lists, as text: a change in it draws the page again. The levels are not part of it, so a
-/// slider is not drawn again while it is moved.
+/// What the sound page shows, as text: a change in it draws the page again, so that levels changed elsewhere are
+/// followed. A slider that is held is not moved by that.
 fn sound_key(
     programs: &[Program],
     outputs: &[system::Output],
@@ -141,7 +167,7 @@ fn sound_key(
 ) -> String {
     let streams: Vec<_> = programs
         .iter()
-        .map(|p| (p.index, p.name.as_str(), p.sink, p.muted))
+        .map(|p| (p.index, p.name.as_str(), p.sink, p.muted, p.volume))
         .collect();
     format!(
         "{streams:?}{:?}{:?}",
@@ -224,7 +250,7 @@ impl MediaView {
         self.time.set_text(&clock_text(track));
         self.play.set_icon_name(play_icon(track.playing));
         self.scale.set_visible(track.can_seek && track.length > 0);
-        if !self.busy.get() {
+        if !self.busy.get() && !self.scale.has_css_class(HELD) {
             self.scale.set_range(0.0, seconds(track.length).max(1.0));
             self.scale.set_value(seconds(track.position));
         }
@@ -243,8 +269,10 @@ pub struct QuickSettings {
     body: GtkBox,
     css: CssProvider,
     on_event: Option<SurfaceEventCallback>,
-    /// The secured network a password is being typed for: the panel is not redrawn over it.
-    asking: RefCell<Option<String>>,
+    /// The secured network a password is being typed for. It keeps its row in the list while it is typed.
+    asking: RefCell<Option<WifiNetwork>>,
+    /// A network is being looked up or joined: another press waits.
+    picking: Cell<bool>,
     /// Counts openings and changes, so that a late answer does not redraw over a newer one.
     turn: Cell<u64>,
     note: RefCell<Option<String>>,
@@ -271,6 +299,16 @@ pub struct QuickSettings {
     net_forget: RefCell<Option<String>>,
     /// The tile moved last in the Edit page: it keeps the keyboard focus when the page is drawn again.
     focus_tile: Cell<Option<Tile>>,
+    /// What the accessibility page showed last (see `access_page::access_key`): drawn again only when that changes.
+    access_key: RefCell<String>,
+    /// The parts of the page that is drawn (see `sheet.rs`), and which page that is.
+    parts: RefCell<Vec<Part>>,
+    drawn_page: Cell<Option<Page>>,
+    /// A part waits to be built anew once the person is done with it.
+    stale: Cell<bool>,
+    hot_step: Cell<HotStep>,
+    /// The main page was drawn with one of the options that help on.
+    helping: Cell<bool>,
 }
 
 fn css(look: &LookConfig) -> String {
@@ -346,6 +384,7 @@ impl QuickSettings {
             css: provider,
             on_event,
             asking: RefCell::new(None),
+            picking: Cell::new(false),
             turn: Cell::new(0),
             note: RefCell::new(None),
             looking: Cell::new(false),
@@ -358,9 +397,15 @@ impl QuickSettings {
             shot_choices: Cell::new(false),
             on_delay: RefCell::default(),
             sound_key: RefCell::default(),
+            access_key: RefCell::default(),
             reveal: Cell::new(false),
             net_forget: RefCell::default(),
             focus_tile: Cell::new(None),
+            parts: RefCell::default(),
+            drawn_page: Cell::new(None),
+            stale: Cell::new(false),
+            hot_step: Cell::default(),
+            helping: Cell::new(false),
         });
         this.apply(look, bar_edge);
 
@@ -423,13 +468,24 @@ impl QuickSettings {
         }
     }
 
+    /// Super+Ctrl+A: opens the panel at the accessibility page, or closes it when that page is up.
+    pub fn toggle_accessibility(self: &Rc<Self>) {
+        if self.win.is_visible() && self.page.get() == Page::Access {
+            self.close();
+        } else {
+            self.open_at(Page::Access);
+        }
+    }
+
     pub fn open(self: &Rc<Self>) {
-        self.asking.borrow_mut().take();
-        self.note.borrow_mut().take();
-        self.reveal.set(false);
-        self.net_forget.borrow_mut().take();
+        self.open_at(Page::Main);
+    }
+
+    /// Opens the panel on the page given.
+    fn open_at(self: &Rc<Self>, to: Page) {
+        self.forget_choices();
         self.stop_search();
-        self.page.set(Page::Main);
+        self.page.set(to);
         self.shot_choices.set(false);
         self.win.present();
         self.event("quick:opened");
@@ -444,7 +500,7 @@ impl QuickSettings {
                 let Some(this) = weak.upgrade() else {
                     return;
                 };
-                if !this.win.is_visible() || this.asking.borrow().is_some() || this.typing() {
+                if !this.win.is_visible() {
                     return;
                 }
                 this.refresh();
@@ -466,32 +522,62 @@ impl QuickSettings {
                 if !this.win.is_visible() || this.session.get() != session {
                     return;
                 }
-                let asked = this.page.get() == Page::Main && this.asking.borrow().is_none();
-                let sounding = this.page.get() == Page::Sound;
-                drop(this);
-                if sounding {
-                    // a program or an output that comes or goes draws the sound page again
-                    let now = gio::spawn_blocking(sound_now).await.ok();
-                    let Some(this) = weak.upgrade() else {
-                        return;
-                    };
-                    if this.session.get() == session
-                        && this.page.get() == Page::Sound
-                        && now.is_some_and(|key| key != *this.sound_key.borrow())
-                    {
-                        this.refresh();
-                    }
+                if this.stale.replace(false) {
+                    // a part waited for a drop-down to close or a slider to be let go
+                    this.refresh();
                     continue;
                 }
-                if asked {
-                    let now = gio::spawn_blocking(media::now_playing).await.ok().flatten();
-                    let Some(this) = weak.upgrade() else {
-                        return;
-                    };
-                    if this.session.get() != session {
-                        return;
+                let page = this.page.get();
+                drop(this);
+                match page {
+                    // a switch or the text size changed elsewhere (a key, the settings file) is followed
+                    Page::Access => {
+                        let now = gio::spawn_blocking(access_page::access_now).await.ok();
+                        let Some(this) = weak.upgrade() else {
+                            return;
+                        };
+                        if this.session.get() == session
+                            && this.page.get() == Page::Access
+                            && now.is_some_and(|key| this.access_changed(&key))
+                        {
+                            this.refresh();
+                        }
                     }
-                    this.show_playing(now);
+                    // a program or an output that comes or goes, or a level changed elsewhere
+                    Page::Sound => {
+                        let now = gio::spawn_blocking(sound_now).await.ok();
+                        let Some(this) = weak.upgrade() else {
+                            return;
+                        };
+                        if this.session.get() == session
+                            && this.page.get() == Page::Sound
+                            && now.is_some_and(|key| key != *this.sound_key.borrow())
+                        {
+                            this.refresh();
+                        }
+                    }
+                    Page::Main => {
+                        let now = gio::spawn_blocking(|| {
+                            let helping = shell_services::control::access().is_some_and(|a| a.any_on());
+                            (media::now_playing(), helping)
+                        })
+                        .await;
+                        let Some(this) = weak.upgrade() else {
+                            return;
+                        };
+                        if this.session.get() != session {
+                            return;
+                        }
+                        let Ok((track, helping)) = now else {
+                            continue;
+                        };
+                        // the accessibility tile comes and goes with the options that help
+                        if this.page.get() == Page::Main && helping != this.helping.get() {
+                            this.refresh();
+                        }
+                        this.show_playing(track);
+                    }
+                    _ => {}
                 }
             }
         });
@@ -499,7 +585,7 @@ impl QuickSettings {
 
     /// What plays now: a new track or a new player draws the panel again, the same one moves its bar in place.
     fn show_playing(self: &Rc<Self>, now: Option<Track>) {
-        if !self.win.is_visible() || self.page.get() != Page::Main || self.asking.borrow().is_some() {
+        if !self.win.is_visible() || self.page.get() != Page::Main {
             return;
         }
         let same = match (&now, self.media_view.borrow().as_ref()) {
@@ -528,8 +614,9 @@ impl QuickSettings {
         self.stop_search();
         self.win.set_visible(false);
         // what was typed or shown as a password does not stay in the panel, to be seen at its next opening
-        self.reveal.set(false);
-        if asked || self.page.get() == Page::Network {
+        let shown_password = self.reveal.replace(false);
+        self.hot_step.set(HotStep::Shown);
+        if asked || shown_password || matches!(self.page.get(), Page::Network | Page::Pairing) {
             self.clear();
         }
         self.event("quick:closed");
@@ -537,15 +624,40 @@ impl QuickSettings {
 
     /// Takes everything off the panel.
     fn clear(&self) {
+        let parts = self.parts.take();
         while let Some(child) = self.body.first_child() {
             self.body.remove(&child);
         }
+        drop(parts);
         *self.media_view.borrow_mut() = None;
     }
 
-    /// Whether the keyboard is in a field that is being typed in.
-    fn typing(&self) -> bool {
-        gtk4::prelude::RootExt::focus(&self.win).is_some_and(|w| w.is::<gtk4::Text>())
+    /// What was asked, typed or shown on a page does not stay for the next one.
+    fn forget_choices(&self) {
+        self.asking.borrow_mut().take();
+        self.picking.set(false);
+        self.note.borrow_mut().take();
+        // a shown password leaves the widgets at once, not only when the next page has been read
+        if self.reveal.replace(false) {
+            self.clear();
+        }
+        self.net_forget.borrow_mut().take();
+        self.hot_step.set(HotStep::Shown);
+    }
+
+    /// Starts a drawing of the page. Another page than the one drawn starts from an empty panel.
+    fn sheet<'a>(&self, now: Option<&'a Now>) -> Sheet<'a> {
+        if self.drawn_page.replace(Some(self.page.get())) != Some(self.page.get()) {
+            self.clear();
+        }
+        Sheet::new(self.body.clone(), self.parts.take(), now)
+    }
+
+    /// Ends a drawing.
+    fn done(&self, sheet: Sheet) {
+        let (parts, later) = sheet.finish();
+        *self.parts.borrow_mut() = parts;
+        self.stale.set(later);
     }
 
     /// For the tests: where the named controls are, told once they have their places. Only with an event log.
@@ -619,7 +731,6 @@ impl QuickSettings {
             };
             if let Some(this) = weak.upgrade()
                 && this.turn.get() == turn
-                && this.asking.borrow().is_none()
             {
                 this.draw(&now);
                 this.event("quick:drawn");
@@ -634,12 +745,24 @@ impl QuickSettings {
         what: impl FnOnce() -> bool + Send + 'static,
         failed: &'static str,
     ) {
+        self.then_do(what, failed, |_, _| {});
+    }
+
+    /// The same, with something to do with the panel before it is drawn again: `after` is told whether it worked.
+    fn then_do(
+        self: &Rc<Self>,
+        what: impl FnOnce() -> bool + Send + 'static,
+        failed: &'static str,
+        after: impl FnOnce(&Rc<Self>, bool) + 'static,
+    ) {
+        // what was being read before this change is not drawn over it
+        self.turn.set(self.turn.get() + 1);
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let ok = gio::spawn_blocking(what).await.unwrap_or(false);
             if let Some(this) = weak.upgrade() {
                 *this.note.borrow_mut() = (!ok).then(|| failed.to_owned());
-                this.asking.borrow_mut().take();
+                after(&this, ok);
                 if this.win.is_visible() {
                     this.refresh();
                 }
@@ -649,151 +772,230 @@ impl QuickSettings {
 
     fn draw(self: &Rc<Self>, now: &Now) {
         if self.page.get() == Page::Pairing {
-            // nothing of `now` is on this page, and drawing it again would lose a half-typed PIN
+            // nothing of `now` is on this page: it follows BlueZ
             if self.pairing_key() != *self.drawn.borrow() {
                 self.draw_pairing();
             }
             return;
         }
-        while let Some(child) = self.body.first_child() {
-            self.body.remove(&child);
-        }
         self.looking
             .set(now.network.wifi_on == Some(true) && now.networks.is_empty());
-        *self.media_view.borrow_mut() = None;
-        if self.page.get() == Page::Bluetooth {
-            self.draw_bluetooth(now);
-            return;
+        let mut sheet = self.sheet(Some(now));
+        match self.page.get() {
+            Page::Main => self.draw_main(&mut sheet, now),
+            Page::Bluetooth => self.draw_bluetooth(&mut sheet, now),
+            Page::Sound => self.draw_sound(&mut sheet, now),
+            Page::Network => self.draw_network(&mut sheet, now),
+            Page::Edit => self.draw_tiles(&mut sheet, now),
+            Page::Access => self.draw_access(&mut sheet, now),
+            Page::Pairing => {}
         }
-        if self.page.get() == Page::Sound {
-            self.draw_sound(now);
-            return;
-        }
-        if self.page.get() == Page::Network {
-            self.draw_network(now);
-            return;
-        }
+        self.done(sheet);
         if self.page.get() == Page::Edit {
-            self.draw_tiles(now);
-            return;
+            self.focus_moved_tile();
         }
-        // the tiles in the order the person chose, four in a row; a tile with nothing to show now is left out
-        for tiles in quick_tiles::rows(&now.tiles) {
-            let line = GtkBox::new(Orientation::Horizontal, 8);
-            line.set_homogeneous(true);
-            for tile in tiles {
-                if self.tile_for(&line, tile, now)
-                    && let Some(button) = line.last_child()
-                {
-                    button.set_widget_name(&format!("qs-tile-{}", tile.id()));
-                }
-            }
-            if line.first_child().is_some() {
-                self.body.append(&line);
-            }
-        }
+    }
 
-        if let Some(track) = &now.media {
-            let card = self.media_card(track);
-            self.body.append(&card);
-        }
-        if !now.networks.is_empty() {
-            self.body.append(&self.network_list(&now.networks));
-        } else if self.looking.get() {
-            self.body.append(&Label::new(Some("Looking for networks…")));
-        }
+    /// The note of the last thing that failed, when there is one.
+    fn note_part(&self, sheet: &mut Sheet) {
         if let Some(note) = self.note.borrow().as_ref() {
-            let label = Label::new(Some(note));
-            label.set_wrap(true);
-            self.body.append(&label);
+            sheet.still("note", note, || {
+                let label = Label::new(Some(note));
+                label.set_wrap(true);
+                label.set_xalign(0.0);
+                label
+            });
+        }
+    }
+
+    fn draw_main(self: &Rc<Self>, sheet: &mut Sheet, now: &Now) {
+        // the tiles in the order the person chose, four in a row; a tile with nothing to show now is left out. The
+        // accessibility tile shows by itself while one of the options that help are on.
+        let helping = now.access.as_ref().is_some_and(|a| a.any_on());
+        self.helping.set(helping);
+        let panel = if helping {
+            quick_tiles::with_shown(&now.tiles, Tile::Access)
+        } else {
+            now.tiles.clone()
+        };
+        // all that the tiles' buttons are made from
+        let state = format!(
+            "{:?}",
+            (
+                now.network.wifi_on,
+                now.bluetooth,
+                &now.mode,
+                now.quiet,
+                now.night,
+                now.awake,
+                now.text.map(|t| t.factor),
+                now.access.as_ref().map(|a| a.any_on()),
+                system::airplane_began(),
+            )
+        );
+        for (place, tiles) in quick_tiles::rows(&panel).into_iter().enumerate() {
+            sheet.still(&format!("tiles-{place}"), &format!("{tiles:?}{state}"), || {
+                let line = GtkBox::new(Orientation::Horizontal, 8);
+                line.set_homogeneous(true);
+                for &tile in &tiles {
+                    if self.tile_for(&line, tile, now)
+                        && let Some(button) = line.last_child()
+                    {
+                        button.set_widget_name(&format!("qs-tile-{}", tile.id()));
+                    }
+                }
+                line.set_visible(line.first_child().is_some());
+                line
+            });
         }
 
-        if let Some((level, muted)) = now.volume {
-            let icon = if muted {
-                "audio-volume-muted-symbolic"
-            } else {
-                "audio-volume-high-symbolic"
-            };
-            let mute = Button::from_icon_name(icon);
-            mute.set_tooltip_text(Some(if muted { "Unmute" } else { "Mute" }));
-            let weak = Rc::downgrade(self);
-            mute.connect_clicked(move |_| {
-                if let Some(this) = weak.upgrade() {
-                    // a toggle: the drawn state may be a moment old
-                    this.then_refresh(|| system::toggle_muted(SINK), "Could not mute");
-                }
-            });
-            let row = slider(&mute, level, |percent| {
-                system::set_volume(SINK, percent);
-            });
-            // a chevron opens the page of programs and outputs
-            let more = Button::from_icon_name("go-next-symbolic");
-            more.set_tooltip_text(Some("Programs and outputs"));
-            more.set_widget_name("qs-chevron");
-            let weak = Rc::downgrade(self);
-            more.connect_clicked(move |_| {
-                if let Some(this) = weak.upgrade() {
-                    this.open_page(Page::Sound);
-                }
-            });
-            row.append(&more);
-            self.body.append(&row);
+        match &now.media {
+            Some(track) => {
+                let key = format!("{:?}", (&track.player, &track.track_id, track.length, track.can_seek));
+                sheet.live("media", &key, || {
+                    let card = self.media_card(track);
+                    let weak = Rc::downgrade(self);
+                    let update: sheet::Update = Box::new(move |now: &Now| {
+                        if let (Some(this), Some(track)) = (weak.upgrade(), &now.media)
+                            && let Some(view) = this.media_view.borrow().as_ref()
+                        {
+                            view.update(track);
+                        }
+                    });
+                    (card.upcast(), update)
+                });
+            }
+            None => {
+                self.media_view.borrow_mut().take();
+            }
+        }
+        // the network a password is typed for keeps the list up, also when the last scan did not see it
+        if !now.networks.is_empty() || self.asking.borrow().is_some() {
+            sheet.live("networks", "", || self.network_list());
+        } else if self.looking.get() {
+            sheet.still("looking", "", || Label::new(Some("Looking for networks…")));
+        }
+        self.note_part(sheet);
+
+        if now.volume.is_some() {
+            sheet.live("volume", "", || self.volume_row());
         }
         // a choice only where there is one to make
         if now.outputs.len() > 1 {
-            self.choices(&now.outputs, system::use_output, "Could not switch the sound");
+            self.choices(sheet, "out", &now.outputs, system::use_output, "Could not switch the sound");
         }
         if now.sources.len() > 1 {
-            self.choices(&now.sources, system::use_source, "Could not switch the microphone");
+            self.choices(sheet, "src", &now.sources, system::use_source, "Could not switch the microphone");
         }
         // while something records, its level can be changed here
-        if let Some((level, muted)) = now.mic {
-            let icon = Image::from_icon_name(if muted {
-                "microphone-sensitivity-muted-symbolic"
-            } else {
-                "audio-input-microphone-symbolic"
+        if now.mic.is_some() {
+            sheet.live("mic", "", || {
+                let icon = Image::new();
+                let level = slider(&icon, 0, |percent| {
+                    system::set_volume(SOURCE, percent);
+                });
+                let row = level.row.clone();
+                let update: sheet::Update = Box::new(move |now: &Now| {
+                    if let Some((percent, muted)) = now.mic {
+                        icon.set_icon_name(Some(if muted {
+                            "microphone-sensitivity-muted-symbolic"
+                        } else {
+                            "audio-input-microphone-symbolic"
+                        }));
+                        level.show(f64::from(percent), now.read);
+                    }
+                });
+                (row.upcast(), update)
             });
-            self.body.append(&slider(&icon, level, |percent| {
-                system::set_volume(SOURCE, percent);
-            }));
         }
-        if let Some(level) = now.brightness {
-            let icon = Image::from_icon_name("display-brightness-symbolic");
-            icon.set_margin_start(9);
-            icon.set_margin_end(9);
-            self.body.append(&slider(&icon, level, |percent| {
-                system::set_brightness(percent);
-            }));
+        if let Some(percent) = now.brightness {
+            sheet.live("brightness", "", || {
+                let icon = Image::from_icon_name("display-brightness-symbolic");
+                icon.set_margin_start(9);
+                icon.set_margin_end(9);
+                let level = slider(&icon, percent, |percent| {
+                    system::set_brightness(percent);
+                });
+                let row = level.row.clone();
+                let update: sheet::Update = Box::new(move |now: &Now| {
+                    if let Some(percent) = now.brightness {
+                        level.show(f64::from(percent), now.read);
+                    }
+                });
+                (row.upcast(), update)
+            });
         }
 
         // the size of all text, in steps of 5%: the compositor keeps it and the shell's text follows
-        if let Some(text) = now.text {
-            let level = snapped(text.factor * 100.0, TEXT_SIZE);
-            let letters = Label::new(Some("Aa"));
-            self.body.append(&level_slider(&letters, level, TEXT_SIZE, |percent| {
-                shell_services::control::set_text_size(percent / 100.0);
-            }));
+        if now.text.is_some() {
+            sheet.live("text", "", || text_row(now));
         }
 
-        if let Some(level) = now.keyboard {
-            let icon = Image::from_icon_name("input-keyboard-symbolic");
-            self.body.append(&slider(&icon, level, |percent| {
-                system::set_keyboard_light(percent);
-            }));
+        if let Some(percent) = now.keyboard {
+            sheet.live("keyboard", "", || {
+                let icon = Image::from_icon_name("input-keyboard-symbolic");
+                let level = slider(&icon, percent, |percent| {
+                    system::set_keyboard_light(percent);
+                });
+                let row = level.row.clone();
+                let update: sheet::Update = Box::new(move |now: &Now| {
+                    if let Some(percent) = now.keyboard {
+                        level.show(f64::from(percent), now.read);
+                    }
+                });
+                (row.upcast(), update)
+            });
         }
 
+        if self.shot_choices.get() {
+            sheet.still("shot", "", || self.shot_row());
+        }
+        sheet.live("foot", "", || self.foot());
+    }
+
+    /// The volume: its mute button, its slider and the chevron to the sound page.
+    fn volume_row(self: &Rc<Self>) -> (gtk4::Widget, sheet::Update) {
+        let mute = Button::new();
+        let weak = Rc::downgrade(self);
+        mute.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                // a toggle: the drawn state may be a moment old
+                this.then_refresh(|| system::toggle_muted(SINK), "Could not mute");
+            }
+        });
+        let level = slider(&mute, 0, |percent| {
+            system::set_volume(SINK, percent);
+        });
+        // a chevron opens the page of programs and outputs
+        let more = Button::from_icon_name("go-next-symbolic");
+        more.set_tooltip_text(Some("Programs and outputs"));
+        more.set_widget_name("qs-chevron");
+        let weak = Rc::downgrade(self);
+        more.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.open_page(Page::Sound);
+            }
+        });
+        let row = level.row.clone();
+        row.append(&more);
+        let update: sheet::Update = Box::new(move |now: &Now| {
+            if let Some((percent, muted)) = now.volume {
+                mute.set_icon_name(if muted {
+                    "audio-volume-muted-symbolic"
+                } else {
+                    "audio-volume-high-symbolic"
+                });
+                mute.set_tooltip_text(Some(if muted { "Unmute" } else { "Mute" }));
+                level.show(f64::from(percent), now.read);
+            }
+        });
+        (row.upcast(), update)
+    }
+
+    /// The foot of the panel: the pages' buttons, the battery, the camera and Settings.
+    fn foot(self: &Rc<Self>) -> (gtk4::Widget, sheet::Update) {
         let foot = GtkBox::new(Orientation::Horizontal, 8);
-        let battery = Label::new(
-            now.battery
-                .map(|b| {
-                    format!(
-                        "Battery {}%{}",
-                        b.percent,
-                        if b.charging { ", charging" } else { "" }
-                    )
-                })
-                .as_deref(),
-        );
+        let battery = Label::new(None);
         battery.set_hexpand(true);
         battery.set_xalign(0.0);
         // cut, never wrapped: a second line would move every row above the foot
@@ -852,14 +1054,17 @@ impl QuickSettings {
             }
         });
         foot.append(&settings);
-        if self.shot_choices.get() {
-            self.draw_shot_choices();
-        }
-        self.body.append(&foot);
+        let update: sheet::Update = Box::new(move |now: &Now| {
+            let text = now.battery.map(|b| {
+                format!("Battery {}%{}", b.percent, if b.charging { ", charging" } else { "" })
+            });
+            battery.set_text(text.as_deref().unwrap_or_default());
+        });
+        (foot.upcast(), update)
     }
 
     /// The row above the camera button: an area, or the screen now or after a delay.
-    fn draw_shot_choices(self: &Rc<Self>) {
+    fn shot_row(self: &Rc<Self>) -> GtkBox {
         let row = GtkBox::new(Orientation::Horizontal, 8);
         row.set_homogeneous(true);
         let area = Button::with_label("Area");
@@ -887,9 +1092,14 @@ impl QuickSettings {
             });
             row.append(&button);
         }
-        self.body.append(&row);
-        // the keys go to the first choice
-        area.grab_focus();
+        // the keys go to the first choice, once it is on the panel
+        area.connect_map(|area| {
+            let area = area.clone();
+            glib::idle_add_local_once(move || {
+                area.grab_focus();
+            });
+        });
+        row
     }
 
     fn screenshot_area(self: &Rc<Self>) {
@@ -926,10 +1136,7 @@ impl QuickSettings {
 
     /// Opens a page of the panel from another: nothing of the last page is kept.
     fn open_page(self: &Rc<Self>, to: Page) {
-        self.asking.borrow_mut().take();
-        self.note.borrow_mut().take();
-        self.reveal.set(false);
-        self.net_forget.borrow_mut().take();
+        self.forget_choices();
         self.page.set(to);
         self.refresh();
     }
@@ -961,25 +1168,35 @@ impl QuickSettings {
     }
 
     /// One button for each choice, the one in use marked. `set` makes the choice.
-    fn choices(self: &Rc<Self>, list: &[system::Output], set: fn(&str) -> bool, failed: &'static str) {
+    fn choices(
+        self: &Rc<Self>,
+        sheet: &mut Sheet,
+        kind: &str,
+        list: &[system::Output],
+        set: fn(&str) -> bool,
+        failed: &'static str,
+    ) {
         for out in list {
-            let label = Label::new(Some(&out.name));
-            label.set_xalign(0.0);
-            label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            let button = Button::new();
-            button.set_child(Some(&label));
-            if out.in_use {
-                button.add_css_class("on");
-            }
-            let weak = Rc::downgrade(self);
-            let id = out.id.clone();
-            button.connect_clicked(move |_| {
-                if let Some(this) = weak.upgrade() {
-                    let id = id.clone();
-                    this.then_refresh(move || set(&id), failed);
+            let key = format!("{:?}", (&out.name, out.in_use));
+            sheet.still(&format!("{kind}-{}", out.id), &key, || {
+                let label = Label::new(Some(&out.name));
+                label.set_xalign(0.0);
+                label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                let button = Button::new();
+                button.set_child(Some(&label));
+                if out.in_use {
+                    button.add_css_class("on");
                 }
+                let weak = Rc::downgrade(self);
+                let id = out.id.clone();
+                button.connect_clicked(move |_| {
+                    if let Some(this) = weak.upgrade() {
+                        let id = id.clone();
+                        this.then_refresh(move || set(&id), failed);
+                    }
+                });
+                button
             });
-            self.body.append(&button);
         }
     }
 
@@ -1011,6 +1228,7 @@ impl QuickSettings {
         scale.set_draw_value(false);
         scale.set_hexpand(true);
         scale.set_value(seconds(track.position));
+        watch_held(&scale);
         // no bar where the player cannot seek
         scale.set_visible(track.can_seek && track.length > 0);
         // a seek is sent in microseconds; while one is going, only the newest place is kept
@@ -1073,49 +1291,59 @@ impl QuickSettings {
         button
     }
 
-    /// The sound page: back, each program that plays (its level, mute and output), then the outputs and the
-    /// microphones, each with the ports of the one in use.
-    fn draw_sound(self: &Rc<Self>, now: &Now) {
-        *self.sound_key.borrow_mut() = sound_key(&now.programs, &now.outputs, &now.sources);
+    /// The head of a page: the way back and the page's name, and what else stands beside them.
+    fn head(back: &Button, name: &str) -> GtkBox {
         let head = GtkBox::new(Orientation::Horizontal, 8);
-        head.append(&self.back());
-        let title = Label::new(Some("Sound"));
+        head.append(back);
+        let title = Label::new(Some(name));
         title.set_hexpand(true);
         title.set_xalign(0.0);
         head.append(&title);
-        self.body.append(&head);
+        head
+    }
 
-        self.body.append(&heading("Programs"));
+    /// The sound page: back, each program that plays (its level, mute and output), then the outputs and the
+    /// microphones, each with the ports of the one in use.
+    fn draw_sound(self: &Rc<Self>, sheet: &mut Sheet, now: &Now) {
+        *self.sound_key.borrow_mut() = sound_key(&now.programs, &now.outputs, &now.sources);
+        sheet.still("head", "", || Self::head(&self.back(), "Sound"));
+
+        sheet.still("programs", "", || heading("Programs"));
         if now.programs.is_empty() {
-            self.body.append(&Label::new(Some("Nothing is playing sound")));
+            sheet.still("silent", "", || Label::new(Some("Nothing is playing sound")));
         }
         for (place, program) in now.programs.iter().enumerate() {
-            self.body.append(&self.program_row(place, program, &now.outputs));
+            let index = program.index;
+            let devices: Vec<(u32, &str)> = now.outputs.iter().map(|o| (o.index, o.name.as_str())).collect();
+            let here = program.sink.is_some_and(|sink| devices.iter().any(|d| d.0 == sink));
+            let key = format!("{:?}", (place, &program.name, &program.icon, here, devices));
+            sheet.live(&format!("program-{index}"), &key, || self.program_row(place, program, &now.outputs));
         }
 
-        self.body.append(&heading("Output"));
+        sheet.still("output", "", || heading("Output"));
         // each device with its ports under it
         for device in &now.outputs {
-            self.choices(std::slice::from_ref(device), system::use_output, "Could not switch the sound");
-            self.ports(device, system::use_output_port, "Could not switch the port");
+            self.choices(sheet, "out", std::slice::from_ref(device), system::use_output, "Could not switch the sound");
+            self.ports(sheet, device, system::use_output_port, "Could not switch the port");
         }
         if !now.sources.is_empty() {
-            self.body.append(&heading("Microphone"));
+            sheet.still("microphone", "", || heading("Microphone"));
             for device in &now.sources {
-                self.choices(std::slice::from_ref(device), system::use_source, "Could not switch the microphone");
-                self.ports(device, system::use_source_port, "Could not switch the port");
+                self.choices(sheet, "src", std::slice::from_ref(device), system::use_source, "Could not switch the microphone");
+                self.ports(sheet, device, system::use_source_port, "Could not switch the port");
             }
         }
-        if let Some(note) = self.note.borrow().as_ref() {
-            let label = Label::new(Some(note));
-            label.set_wrap(true);
-            self.body.append(&label);
-        }
+        self.note_part(sheet);
     }
 
     /// One program that plays: its icon and name, its output (a choice when there is more than one), then its
     /// level with a mute button at the left.
-    fn program_row(self: &Rc<Self>, place: usize, program: &Program, outputs: &[system::Output]) -> GtkBox {
+    fn program_row(
+        self: &Rc<Self>,
+        place: usize,
+        program: &Program,
+        outputs: &[system::Output],
+    ) -> (gtk4::Widget, sheet::Update) {
         let card = GtkBox::new(Orientation::Vertical, 6);
         let head = GtkBox::new(Orientation::Horizontal, 8);
         head.append(&Image::from_icon_name(
@@ -1131,6 +1359,8 @@ impl QuickSettings {
         let here = program
             .sink
             .and_then(|sink| outputs.iter().position(|o| o.index == sink));
+        let sinks: Vec<u32> = outputs.iter().map(|o| o.index).collect();
+        let mut picked = None;
         match here {
             Some(position) if outputs.len() > 1 => {
                 // cut: a drop-down is as wide as its longest name, and would widen the panel
@@ -1140,14 +1370,10 @@ impl QuickSettings {
                 pick.set_widget_name(&format!("qs-program-output-{place}"));
                 // set before the handler is connected: showing the place is not a choice
                 pick.set_selected(position as u32);
-                let sinks: Vec<u32> = outputs.iter().map(|o| o.index).collect();
+                let sinks = sinks.clone();
                 let weak = Rc::downgrade(self);
-                pick.connect_selected_notify(move |dropdown| {
-                    let chosen = dropdown.selected() as usize;
-                    if chosen == position {
-                        return;
-                    }
-                    let Some(&sink) = sinks.get(chosen) else {
+                let handler = pick.connect_selected_notify(move |dropdown| {
+                    let Some(&sink) = sinks.get(dropdown.selected() as usize) else {
                         return;
                     };
                     if let Some(this) = weak.upgrade() {
@@ -1159,6 +1385,7 @@ impl QuickSettings {
                 });
                 // on its own line, so that the program's name keeps its room
                 card.append(&pick);
+                picked = Some((pick, handler));
             }
             Some(position) => {
                 let label = Label::new(Some(&shown(&outputs[position].name)));
@@ -1168,19 +1395,16 @@ impl QuickSettings {
             None => {}
         }
 
-        let muted = program.muted;
-        let mute = Button::from_icon_name(if muted {
-            "audio-volume-muted-symbolic"
-        } else {
-            "audio-volume-high-symbolic"
-        });
-        mute.set_tooltip_text(Some(if muted { "Unmute" } else { "Mute" }));
+        let muted = Rc::new(Cell::new(program.muted));
+        let mute = Button::new();
         mute.set_widget_name(&format!("qs-program-mute-{place}"));
         let weak = Rc::downgrade(self);
+        let was = Rc::clone(&muted);
         mute.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
+                let to = !was.get();
                 this.then_refresh(
-                    move || system::set_program_muted(index, !muted),
+                    move || system::set_program_muted(index, to),
                     "Could not mute the program",
                 );
             }
@@ -1188,44 +1412,100 @@ impl QuickSettings {
         let level = slider(&mute, program.volume, move |percent| {
             system::set_program_volume(index, percent);
         });
-        if let Some(scale) = mute.next_sibling() {
-            scale.set_widget_name(&format!("qs-program-level-{place}"));
-        }
-        card.append(&level);
-        card
+        level.scale.set_widget_name(&format!("qs-program-level-{place}"));
+        card.append(&level.row);
+
+        let weak = Rc::downgrade(self);
+        // what was set last from outside, told to the tests
+        let told = Cell::new(program.volume);
+        let update: sheet::Update = Box::new(move |now: &Now| {
+            let Some(program) = now.programs.iter().find(|p| p.index == index) else {
+                return;
+            };
+            muted.set(program.muted);
+            mute.set_icon_name(if program.muted {
+                "audio-volume-muted-symbolic"
+            } else {
+                "audio-volume-high-symbolic"
+            });
+            mute.set_tooltip_text(Some(if program.muted { "Unmute" } else { "Mute" }));
+            if level.show(f64::from(program.volume), now.read)
+                && told.replace(program.volume) != program.volume
+                && let Some(this) = weak.upgrade()
+            {
+                this.event(&format!("quick:level {place} {}", program.volume));
+            }
+            if let Some((pick, handler)) = &picked
+                && let Some(position) = program.sink.and_then(|sink| sinks.iter().position(|s| *s == sink))
+                && pick.selected() != position as u32
+            {
+                pick.block_signal(handler);
+                pick.set_selected(position as u32);
+                pick.unblock_signal(handler);
+            }
+        });
+        (card.upcast(), update)
     }
 
     /// The ports of a device, one button each, set in under it, the one in use marked. A device with one port has none
     /// to show.
-    fn ports(self: &Rc<Self>, device: &system::Output, set: fn(&str, &str) -> bool, failed: &'static str) {
+    fn ports(
+        self: &Rc<Self>,
+        sheet: &mut Sheet,
+        device: &system::Output,
+        set: fn(&str, &str) -> bool,
+        failed: &'static str,
+    ) {
         if device.ports.len() < 2 {
             return;
         }
         for port in &device.ports {
-            let label = Label::new(Some(&port.name));
-            label.set_xalign(0.0);
-            label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            let button = Button::new();
-            button.set_child(Some(&label));
-            button.set_margin_start(24);
-            if device.port.as_deref() == Some(port.id.as_str()) {
-                button.add_css_class("on");
-            }
-            let weak = Rc::downgrade(self);
-            let (device_id, port_id) = (device.id.clone(), port.id.clone());
-            button.connect_clicked(move |_| {
-                if let Some(this) = weak.upgrade() {
-                    let (device_id, port_id) = (device_id.clone(), port_id.clone());
-                    this.then_refresh(move || set(&device_id, &port_id), failed);
+            let in_use = device.port.as_deref() == Some(port.id.as_str());
+            let key = format!("{:?}", (&port.name, in_use));
+            sheet.still(&format!("port-{}-{}", device.id, port.id), &key, || {
+                let label = Label::new(Some(&port.name));
+                label.set_xalign(0.0);
+                label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                let button = Button::new();
+                button.set_child(Some(&label));
+                button.set_margin_start(24);
+                if in_use {
+                    button.add_css_class("on");
                 }
+                let weak = Rc::downgrade(self);
+                let (device_id, port_id) = (device.id.clone(), port.id.clone());
+                button.connect_clicked(move |_| {
+                    if let Some(this) = weak.upgrade() {
+                        let (device_id, port_id) = (device_id.clone(), port_id.clone());
+                        this.then_refresh(move || set(&device_id, &port_id), failed);
+                    }
+                });
+                button
             });
-            self.body.append(&button);
         }
     }
 
     /// The Bluetooth page: back, the switch, and each paired device with its battery and a connect or disconnect button.
-    fn draw_bluetooth(self: &Rc<Self>, now: &Now) {
-        let head = GtkBox::new(Orientation::Horizontal, 8);
+    fn draw_bluetooth(self: &Rc<Self>, sheet: &mut Sheet, now: &Now) {
+        sheet.still("head", &format!("{:?}", now.bluetooth), || self.bluetooth_head(now.bluetooth));
+
+        if now.bluetooth == Some(false) {
+            sheet.still("off", "", || Label::new(Some("Bluetooth is off")));
+        } else if now.devices.is_empty() {
+            sheet.still("none", "", || Label::new(Some("No paired devices")));
+        }
+        // nothing can be connected while it is off
+        let reachable = if now.bluetooth == Some(false) { &[][..] } else { &now.devices[..] };
+        for device in reachable {
+            let forgetting = self.forgetting.borrow().as_deref() == Some(device.path.as_str());
+            let battery = device.battery.filter(|_| device.connected);
+            let key = format!("{:?}", (&device.name, device.connected, battery, forgetting));
+            sheet.still(&format!("device-{}", device.path), &key, || self.device_row(device, forgetting));
+        }
+        self.note_part(sheet);
+    }
+
+    fn bluetooth_head(self: &Rc<Self>, state: Option<bool>) -> GtkBox {
         let back = Button::from_icon_name("go-previous-symbolic");
         back.set_tooltip_text(Some("Back"));
         let weak = Rc::downgrade(self);
@@ -1235,12 +1515,8 @@ impl QuickSettings {
                 this.refresh();
             }
         });
-        head.append(&back);
-        let title = Label::new(Some("Bluetooth"));
-        title.set_hexpand(true);
-        title.set_xalign(0.0);
-        head.append(&title);
-        if let Some(on) = now.bluetooth {
+        let head = Self::head(&back, "Bluetooth");
+        if let Some(on) = state {
             // before the switch, so that the switch and the rows below keep their places
             if on {
                 let add = Button::with_label("Add a device");
@@ -1264,63 +1540,54 @@ impl QuickSettings {
             });
             head.append(&switch);
         }
-        self.body.append(&head);
+        head
+    }
 
-        if now.bluetooth == Some(false) {
-            self.body.append(&Label::new(Some("Bluetooth is off")));
-        } else if now.devices.is_empty() {
-            self.body.append(&Label::new(Some("No paired devices")));
+    /// One paired device, with the question under it while its removal waits.
+    fn device_row(self: &Rc<Self>, device: &Device, forgetting: bool) -> GtkBox {
+        let card = GtkBox::new(Orientation::Vertical, 10);
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.append(&Image::from_icon_name("bluetooth-symbolic"));
+        let name = Label::new(Some(&shown(&device.name)));
+        name.set_hexpand(true);
+        name.set_xalign(0.0);
+        name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        row.append(&name);
+        if let Some(level) = device.battery.filter(|_| device.connected) {
+            row.append(&Label::new(Some(&format!("{level}%"))));
         }
-        // nothing can be connected while it is off
-        let reachable = if now.bluetooth == Some(false) { &[][..] } else { &now.devices[..] };
-        for device in reachable {
-            let row = GtkBox::new(Orientation::Horizontal, 8);
-            row.append(&Image::from_icon_name("bluetooth-symbolic"));
-            let name = Label::new(Some(&shown(&device.name)));
-            name.set_hexpand(true);
-            name.set_xalign(0.0);
-            name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            row.append(&name);
-            if let Some(level) = device.battery.filter(|_| device.connected) {
-                row.append(&Label::new(Some(&format!("{level}%"))));
-            }
-            let (path, connect) = (device.path.clone(), !device.connected);
-            let button = Button::with_label(if connect { "Connect" } else { "Disconnect" });
-            if device.connected {
-                button.add_css_class("on");
-            }
-            let weak = Rc::downgrade(self);
-            button.connect_clicked(move |_| {
-                if let Some(this) = weak.upgrade() {
-                    let path = path.clone();
-                    this.then_refresh(
-                        move || system::set_device_connected(&path, connect),
-                        "Could not change the connection",
-                    );
-                }
-            });
-            // before the connect button, so that the connect button keeps its place at the right
-            let forget = Button::with_label("Forget");
-            let weak = Rc::downgrade(self);
-            let path = device.path.clone();
-            forget.connect_clicked(move |_| {
-                if let Some(this) = weak.upgrade() {
-                    *this.forgetting.borrow_mut() = Some(path.clone());
-                    this.refresh();
-                }
-            });
-            row.append(&forget);
-            row.append(&button);
-            self.body.append(&row);
-            if self.forgetting.borrow().as_deref() == Some(device.path.as_str()) {
-                self.body.append(&self.forget_question(&device.path, &device.name));
-            }
+        let (path, connect) = (device.path.clone(), !device.connected);
+        let button = Button::with_label(if connect { "Connect" } else { "Disconnect" });
+        if device.connected {
+            button.add_css_class("on");
         }
-        if let Some(note) = self.note.borrow().as_ref() {
-            let label = Label::new(Some(note));
-            label.set_wrap(true);
-            self.body.append(&label);
+        let weak = Rc::downgrade(self);
+        button.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                let path = path.clone();
+                this.then_refresh(
+                    move || system::set_device_connected(&path, connect),
+                    "Could not change the connection",
+                );
+            }
+        });
+        // before the connect button, so that the connect button keeps its place at the right
+        let forget = Button::with_label("Forget");
+        let weak = Rc::downgrade(self);
+        let path = device.path.clone();
+        forget.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                *this.forgetting.borrow_mut() = Some(path.clone());
+                this.refresh();
+            }
+        });
+        row.append(&forget);
+        row.append(&button);
+        card.append(&row);
+        if forgetting {
+            card.append(&self.forget_question(&device.path, &device.name));
         }
+        card
     }
 
     /// Asked before a paired device is forgotten: Forget or Keep.
@@ -1368,30 +1635,26 @@ impl QuickSettings {
 
     /// The "Add a device" page: the question BlueZ asks (if any), what is found, and a Pair button for each device.
     fn draw_pairing(self: &Rc<Self>) {
-        while let Some(child) = self.body.first_child() {
-            self.body.remove(&child);
-        }
         let bluez = Bluez::get();
-        let head = GtkBox::new(Orientation::Horizontal, 8);
-        let back = Button::from_icon_name("go-previous-symbolic");
-        back.set_tooltip_text(Some("Back"));
-        let weak = Rc::downgrade(self);
-        back.connect_clicked(move |_| {
-            if let Some(this) = weak.upgrade() {
-                this.stop_search();
-                this.page.set(Page::Bluetooth);
-                this.refresh();
-            }
+        let mut sheet = self.sheet(None);
+        sheet.still("head", "", || {
+            let back = Button::from_icon_name("go-previous-symbolic");
+            back.set_tooltip_text(Some("Back"));
+            let weak = Rc::downgrade(self);
+            back.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.stop_search();
+                    this.page.set(Page::Bluetooth);
+                    this.refresh();
+                }
+            });
+            Self::head(&back, "Add a device")
         });
-        head.append(&back);
-        let title = Label::new(Some("Add a device"));
-        title.set_hexpand(true);
-        title.set_xalign(0.0);
-        head.append(&title);
-        self.body.append(&head);
 
+        // the same question keeps its card, and what is typed in it
         if let Some(question) = bluez.question() {
-            self.body.append(&self.question_card(&question));
+            let key = format!("{:?}@{}", question.ask, question.device);
+            sheet.still("question", &key, || self.question_card(&question));
         }
         let started = bluez.started();
         let status = match bluez.search() {
@@ -1402,37 +1665,38 @@ impl QuickSettings {
             _ => "",
         };
         if !status.is_empty() {
-            let label = Label::new(Some(status));
-            label.set_wrap(true);
-            label.set_xalign(0.0);
-            self.body.append(&label);
+            sheet.still("status", status, || {
+                let label = Label::new(Some(status));
+                label.set_wrap(true);
+                label.set_xalign(0.0);
+                label
+            });
         }
         for device in bluez.found() {
-            let row = GtkBox::new(Orientation::Horizontal, 8);
-            row.append(&Image::from_gicon(&gio::ThemedIcon::from_names(icon_names(device.kind))));
-            let name = Label::new(Some(&shown(&device.name)));
-            name.set_hexpand(true);
-            name.set_xalign(0.0);
-            name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            row.append(&name);
-            let pair = Button::with_label("Pair");
-            pair.set_sensitive(started.is_none());
-            let weak = Rc::downgrade(self);
-            let path = device.path.clone();
-            pair.connect_clicked(move |_| {
-                if let Some(this) = weak.upgrade() {
-                    this.pair_device(&path);
-                }
+            let key = format!("{:?}", (&device.name, icon_names(device.kind), started.is_some()));
+            sheet.still(&format!("found-{}", device.path), &key, || {
+                let row = GtkBox::new(Orientation::Horizontal, 8);
+                row.append(&Image::from_gicon(&gio::ThemedIcon::from_names(icon_names(device.kind))));
+                let name = Label::new(Some(&shown(&device.name)));
+                name.set_hexpand(true);
+                name.set_xalign(0.0);
+                name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                row.append(&name);
+                let pair = Button::with_label("Pair");
+                pair.set_sensitive(started.is_none());
+                let weak = Rc::downgrade(self);
+                let path = device.path.clone();
+                pair.connect_clicked(move |_| {
+                    if let Some(this) = weak.upgrade() {
+                        this.pair_device(&path);
+                    }
+                });
+                row.append(&pair);
+                row
             });
-            row.append(&pair);
-            self.body.append(&row);
         }
-        if let Some(note) = self.note.borrow().as_ref() {
-            let label = Label::new(Some(note));
-            label.set_wrap(true);
-            label.set_xalign(0.0);
-            self.body.append(&label);
-        }
+        self.note_part(&mut sheet);
+        self.done(sheet);
         *self.drawn.borrow_mut() = self.pairing_key();
     }
 
@@ -1528,59 +1792,55 @@ impl QuickSettings {
         self.draw_pairing();
     }
 
-    fn network_list(self: &Rc<Self>, networks: &[WifiNetwork]) -> ScrolledWindow {
+    /// The networks of the main page, strongest first, in a list that scrolls.
+    fn network_list(self: &Rc<Self>) -> (gtk4::Widget, sheet::Update) {
         let list = GtkBox::new(Orientation::Vertical, 4);
-        for net in networks.iter().take(20) {
-            let row = GtkBox::new(Orientation::Horizontal, 8);
-            row.append(&Image::from_icon_name(match net.signal {
-                0..=33 => "network-wireless-signal-weak-symbolic",
-                34..=66 => "network-wireless-signal-good-symbolic",
-                _ => "network-wireless-signal-excellent-symbolic",
-            }));
-            let name = Label::new(Some(&net.name));
-            name.set_hexpand(true);
-            name.set_xalign(0.0);
-            name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            row.append(&name);
-            if net.secured {
-                row.append(&Image::from_icon_name("system-lock-screen-symbolic"));
-            }
-            let button = Button::new();
-            button.set_child(Some(&row));
-            if net.in_use {
-                button.add_css_class("on");
-            }
-            let holder = GtkBox::new(Orientation::Vertical, 4);
-            holder.append(&button);
-            let weak = Rc::downgrade(self);
-            let net = net.clone();
-            let slot = holder.clone();
-            button.connect_clicked(move |_| {
-                let Some(this) = weak.upgrade() else {
-                    return;
-                };
-                if net.in_use || this.asking.borrow().is_some() {
-                    return;
-                }
-                this.pick(&slot, &net);
-            });
-            list.append(&holder);
-        }
         let scroll = ScrolledWindow::new();
         scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
         scroll.set_propagate_natural_height(true);
         scroll.set_max_content_height(220);
-        scroll.set_min_content_height((networks.len().min(5) * 40) as i32);
         scroll.set_child(Some(&list));
-        scroll
+        let weak = Rc::downgrade(self);
+        let rows = RefCell::new(Vec::new());
+        let held = scroll.clone();
+        let update: sheet::Update = Box::new(move |now: &Now| {
+            let Some(this) = weak.upgrade() else { return };
+            let networks = this.listed(&now.networks, 20);
+            held.set_min_content_height((networks.len().min(5) * 40) as i32);
+            let mut sheet = Sheet::new(list.clone(), rows.take(), Some(now));
+            for (place, net) in networks.iter().enumerate() {
+                this.network_part(&mut sheet, place, net);
+            }
+            *rows.borrow_mut() = sheet.finish().0;
+        });
+        (scroll.upcast(), update)
+    }
+
+    /// The first `most` networks of a scan, and the one a password is typed for, whether the scan saw it or not.
+    fn listed(&self, networks: &[WifiNetwork], most: usize) -> Vec<WifiNetwork> {
+        let mut list: Vec<WifiNetwork> = networks.iter().take(most).cloned().collect();
+        if let Some(asked) = self.asking.borrow().as_ref()
+            && !list.iter().any(|n| n.name == asked.name)
+        {
+            list.push(asked.clone());
+        }
+        list
     }
 
     /// Connects to a network, asking for its password first when it is secured and new.
-    fn pick(self: &Rc<Self>, slot: &GtkBox, net: &WifiNetwork) {
-        *self.asking.borrow_mut() = Some(net.name.clone());
+    fn pick(self: &Rc<Self>, net: &WifiNetwork) {
+        if self.picking.get() || self.asking.borrow().as_ref().is_some_and(|a| a.name == net.name) {
+            return;
+        }
+        // another network is pressed: the password asked before is given up
+        let had = self.asking.borrow_mut().take().is_some();
+        self.picking.set(true);
+        if had {
+            self.refresh();
+        }
         let weak = Rc::downgrade(self);
-        let slot = slot.clone();
         let net = net.clone();
+        let (session, page) = (self.session.get(), self.page.get());
         glib::spawn_future_local(async move {
             let name = net.name.clone();
             let known = gio::spawn_blocking(move || system::wifi_is_known(&name))
@@ -1589,35 +1849,62 @@ impl QuickSettings {
             let Some(this) = weak.upgrade() else {
                 return;
             };
+            // the panel or the page was left meanwhile
+            if !this.picking.get() || this.session.get() != session || this.page.get() != page {
+                return;
+            }
             if known || !net.secured {
                 let name = net.name.clone();
-                this.then_refresh(
+                this.then_do(
                     move || system::connect_wifi(&name, None),
                     "Could not connect",
+                    |this, _| this.picking.set(false),
                 );
                 return;
             }
-            let entry = PasswordEntry::new();
-            entry.set_show_peek_icon(true);
-            entry.set_placeholder_text(Some("Password, then Enter"));
-            let weak = Rc::downgrade(&this);
-            let name = net.name.clone();
-            entry.connect_activate(move |entry| {
-                let Some(this) = weak.upgrade() else {
-                    return;
-                };
-                let password = entry.text().to_string();
-                entry.set_sensitive(false);
-                let name = name.clone();
-                this.then_refresh(
-                    move || system::connect_wifi(&name, Some(&password)),
-                    "Could not connect. Check the password.",
-                );
-            });
-            slot.append(&entry);
-            entry.grab_focus();
-            this.event("quick:password");
+            this.picking.set(false);
+            *this.asking.borrow_mut() = Some(net);
+            this.refresh();
         });
+    }
+
+    /// The field for a network's password, under its row. It takes the keyboard once it is on the panel.
+    fn password_entry(self: &Rc<Self>, net: &WifiNetwork) -> PasswordEntry {
+        let entry = PasswordEntry::new();
+        entry.set_show_peek_icon(true);
+        entry.set_placeholder_text(Some("Password, then Enter"));
+        entry.set_widget_name("qs-net-password");
+        let weak = Rc::downgrade(self);
+        let name = net.name.clone();
+        entry.connect_activate(move |entry| {
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            let password = entry.text().to_string();
+            entry.set_sensitive(false);
+            // one join at a time
+            this.picking.set(true);
+            let name = name.clone();
+            this.then_do(
+                move || system::connect_wifi(&name, Some(&password)),
+                "Could not connect. Check the password.",
+                |this, _| {
+                    this.picking.set(false);
+                    this.asking.borrow_mut().take();
+                },
+            );
+        });
+        let weak = Rc::downgrade(self);
+        entry.connect_map(move |entry| {
+            let (entry, weak) = (entry.clone(), weak.clone());
+            glib::idle_add_local_once(move || {
+                entry.grab_focus();
+                if let Some(this) = weak.upgrade() {
+                    this.event("quick:password");
+                }
+            });
+        });
+        entry
     }
 }
 
@@ -1648,11 +1935,18 @@ fn heading(text: &str) -> Label {
     label
 }
 
+/// Most characters of a tile's name that are drawn; a longer one is cut.
+const TILE_CHARS: i32 = 13;
+
 /// A tile: an icon over its name, marked when it is on.
 fn tile_button(icon: &str, name: &str, on: bool) -> Button {
     let content = GtkBox::new(Orientation::Vertical, 4);
     content.append(&Image::from_icon_name(icon));
-    content.append(&Label::new(Some(name)));
+    // a long name is cut with dots, so that the tile does not grow wider than its neighbours
+    let label = Label::new(Some(name));
+    label.set_max_width_chars(TILE_CHARS);
+    label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    content.append(&label);
     let button = Button::new();
     button.set_child(Some(&content));
     if on {
@@ -1680,12 +1974,73 @@ fn snapped(value: f64, span: Span) -> f64 {
     ((value / span.snap).round() * span.snap).clamp(span.least, span.most)
 }
 
+/// A row with a level to drag: the row, the slider, and what keeps a new reading from moving it under the hand.
+struct Level {
+    row: GtkBox,
+    scale: Scale,
+    number: Label,
+    span: Span,
+    handler: glib::SignalHandlerId,
+    /// A change is being made.
+    busy: Rc<Cell<bool>>,
+    /// When the last change the person made was done.
+    written: Rc<Cell<Option<Instant>>>,
+}
+
+/// Whether a level read at `read` may be set on a slider: not while it is held or its change is being made, and not
+/// from a reading that began before the last change was done.
+fn may_set(held: bool, busy: bool, read: Instant, written: Option<Instant>) -> bool {
+    !held && !busy && written.is_none_or(|done| read >= done)
+}
+
+impl Level {
+    /// Sets the level as read, unless the person is at it. True when it was set.
+    fn show(&self, value: f64, read: Instant) -> bool {
+        if !may_set(self.scale.has_css_class(HELD), self.busy.get(), read, self.written.get()) {
+            return false;
+        }
+        // blocked: showing a level is no change of it
+        self.scale.block_signal(&self.handler);
+        self.scale.set_value(value);
+        self.scale.unblock_signal(&self.handler);
+        self.number.set_text(&format!("{:.0}%", snapped(value, self.span)));
+        true
+    }
+}
+
+/// Marks a slider while the pointer or a finger holds it.
+fn watch_held(scale: &Scale) {
+    // GTK's fine adjustment: held still for half a second, a slider then moves only a part of the way the hand does, and
+    // the level is not where the pointer is. Shift and a press still does it.
+    let controllers = scale.observe_controllers();
+    for hold in (0..controllers.n_items()).filter_map(|i| controllers.item(i)?.downcast::<gtk4::GestureLongPress>().ok()) {
+        hold.set_propagation_phase(gtk4::PropagationPhase::None);
+    }
+    let watch = gtk4::EventControllerLegacy::new();
+    watch.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let held = scale.downgrade();
+    watch.connect_event(move |_, event| {
+        if let Some(scale) = held.upgrade() {
+            match event.event_type() {
+                gdk::EventType::ButtonPress | gdk::EventType::TouchBegin => scale.add_css_class(HELD),
+                gdk::EventType::ButtonRelease | gdk::EventType::TouchEnd | gdk::EventType::TouchCancel => {
+                    scale.remove_css_class(HELD);
+                }
+                _ => {}
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    scale.add_controller(watch);
+    scale.connect_unmap(|scale| scale.remove_css_class(HELD));
+}
+
 /// A row with something on the left and a percentage to drag.
 fn slider(
     left: &impl IsA<gtk4::Widget>,
     level: u8,
     set: impl Fn(u8) + Send + Clone + 'static,
-) -> GtkBox {
+) -> Level {
     level_slider(left, f64::from(level), PERCENT, move |value| set(value as u8))
 }
 
@@ -1695,43 +2050,66 @@ fn level_slider(
     level: f64,
     span: Span,
     set: impl Fn(f64) + Send + Clone + 'static,
-) -> GtkBox {
+) -> Level {
     let row = GtkBox::new(Orientation::Horizontal, 8);
     row.append(left);
     let scale = Scale::with_range(Orientation::Horizontal, span.least, span.most, span.step);
     scale.set_hexpand(true);
     scale.set_value(level);
+    watch_held(&scale);
     let number = Label::new(Some(&format!("{:.0}%", snapped(level, span))));
     number.set_width_chars(4);
     number.set_xalign(1.0);
     // one change at a time: while one is being made, only the newest wish is kept
     let wanted = Rc::new(Cell::new(None::<f64>));
     let busy = Rc::new(Cell::new(false));
+    let written = Rc::new(Cell::new(None));
     let label = number.clone();
-    scale.connect_value_changed(move |scale| {
+    let (making, done) = (Rc::clone(&busy), Rc::clone(&written));
+    let handler = scale.connect_value_changed(move |scale| {
         let value = snapped(scale.value(), span);
         label.set_text(&format!("{value:.0}%"));
         wanted.set(Some(value));
-        if busy.replace(true) {
+        if making.replace(true) {
             return;
         }
-        let (wanted, busy, set) = (Rc::clone(&wanted), Rc::clone(&busy), set.clone());
+        let (wanted, busy, done, set) = (Rc::clone(&wanted), Rc::clone(&making), Rc::clone(&done), set.clone());
         glib::spawn_future_local(async move {
             while let Some(next) = wanted.take() {
                 let set = set.clone();
                 let _ = gio::spawn_blocking(move || set(next)).await;
             }
+            done.set(Some(Instant::now()));
             busy.set(false);
         });
     });
     row.append(&scale);
     row.append(&number);
-    row
+    Level { row, scale, number, span, handler, busy, written }
+}
+
+/// The slider for the size of all text.
+fn text_row(now: &Now) -> (gtk4::Widget, sheet::Update) {
+    let letters = Label::new(Some("Aa"));
+    let factor = now.text.map_or(1.0, |t| t.factor);
+    let level = level_slider(&letters, snapped(factor * 100.0, TEXT_SIZE), TEXT_SIZE, |percent| {
+        shell_services::control::set_text_size(percent / 100.0);
+    });
+    level.scale.set_widget_name("qs-text");
+    let row = level.row.clone();
+    let update: sheet::Update = Box::new(move |now: &Now| {
+        if let Some(text) = now.text {
+            level.show(snapped(text.factor * 100.0, TEXT_SIZE), now.read);
+        }
+    });
+    (row.upcast(), update)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{airplane_on, clock, clock_text, play_icon, seconds, sound_key};
+    use std::time::{Duration, Instant};
+
+    use super::{airplane_on, clock, clock_text, may_set, play_icon, seconds, sound_key};
     use shell_services::media::Track;
     use shell_services::system::{Output, Port, Program};
 
@@ -1758,13 +2136,25 @@ mod tests {
     }
 
     #[test]
-    fn the_sound_page_is_drawn_again_for_a_program_or_output_that_changes_only() {
+    fn the_sound_page_is_drawn_again_for_what_changes_elsewhere() {
         let outputs = [device(0, true)];
         let base = sound_key(&[stream(1, 40)], &outputs, &[]);
-        assert_eq!(base, sound_key(&[stream(1, 90)], &outputs, &[]), "a level is not listed");
+        assert_eq!(base, sound_key(&[stream(1, 40)], &outputs, &[]));
+        assert_ne!(base, sound_key(&[stream(1, 90)], &outputs, &[]), "a level changed by another program");
         assert_ne!(base, sound_key(&[stream(1, 40), stream(2, 40)], &outputs, &[]), "a program comes");
         assert_ne!(base, sound_key(&[stream(1, 40)], &[device(0, false)], &[]), "the output in use changes");
         assert_ne!(base, sound_key(&[stream(1, 40)], &outputs, &[device(3, true)]), "a microphone comes");
+    }
+
+    #[test]
+    fn a_slider_is_not_set_under_the_hand_or_from_an_old_reading() {
+        let done = Instant::now();
+        let later = done + Duration::from_millis(5);
+        assert!(may_set(false, false, later, None));
+        assert!(may_set(false, false, later, Some(done)));
+        assert!(!may_set(true, false, later, None), "held");
+        assert!(!may_set(false, true, later, None), "its change is being made");
+        assert!(!may_set(false, false, done, Some(later)), "read before the change was done");
     }
 
     fn track(position: i64, length: i64) -> Track {

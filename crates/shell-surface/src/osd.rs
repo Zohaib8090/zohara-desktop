@@ -27,6 +27,8 @@ pub struct Osd {
     hide: RefCell<Option<glib::SourceId>>,
     /// The card now names the held modifiers, so that letting them go may take it away.
     held: Cell<bool>,
+    /// The card of a locked modifier (icon and words), put back when another card has had its moment.
+    locked: RefCell<Option<(String, String)>>,
 }
 
 impl Osd {
@@ -87,6 +89,7 @@ impl Osd {
             detail,
             hide: RefCell::new(None),
             held: Cell::new(false),
+            locked: RefCell::default(),
         })
     }
 
@@ -111,23 +114,33 @@ impl Osd {
 
     /// Shows a few words with a named icon, and no bar.
     pub fn show_text(self: &Rc<Self>, icon: &str, text: &str) {
+        self.words(icon, text);
+        self.appear();
+    }
+
+    /// Puts the words on the card.
+    fn words(&self, icon: &str, text: &str) {
         self.icon.set_icon_name(Some(icon));
         self.number.set_text(text);
         self.number.set_width_chars(-1);
         self.bar.set_visible(false);
         self.held.set(false);
         self.detail.set_visible(false);
-        self.appear();
     }
 
-    /// Names the modifiers sticky keys holds.
-    pub fn show_held(self: &Rc<Self>, icon: &str, text: &str) {
+    /// Names the modifiers sticky keys holds. A locked one keeps the card up: it goes only when they are let go.
+    pub fn show_held(self: &Rc<Self>, icon: &str, text: &str, locked: bool) {
+        *self.locked.borrow_mut() = locked.then(|| (icon.to_owned(), text.to_owned()));
         self.show_text(icon, text);
         self.held.set(true);
+        if locked && let Some(timer) = self.hide.borrow_mut().take() {
+            timer.remove();
+        }
     }
 
     /// Takes away the card of held modifiers, if it is the one up: another card stays.
     pub fn hide_held(&self) {
+        self.locked.borrow_mut().take();
         if self.held.replace(false) {
             if let Some(timer) = self.hide.borrow_mut().take() {
                 timer.remove();
@@ -145,7 +158,14 @@ impl Osd {
         let timer = glib::timeout_add_local_once(SHOWN_FOR, move || {
             if let Some(osd) = this.upgrade() {
                 osd.hide.borrow_mut().take();
-                osd.win.set_visible(false);
+                let locked = osd.locked.borrow().clone();
+                match locked {
+                    Some((icon, text)) => {
+                        osd.words(&icon, &text);
+                        osd.held.set(true);
+                    }
+                    None => osd.win.set_visible(false),
+                }
             }
         });
         *self.hide.borrow_mut() = Some(timer);
