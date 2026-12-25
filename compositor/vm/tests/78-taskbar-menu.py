@@ -5,7 +5,7 @@
 # each time it is started (win.py calls itself python3). The menu's place on the screen and its look are kept as screenshots only; its items are not
 # clicked here.
 # ONE's button is where tests 29 and 53 click it; TWO is in use when the test starts.
-BUTTON = (90, 776)
+BUTTON = (132, 776)
 events = lambda: sh('cat /tmp/wmtest/events.log').split()
 started = lambda: sh('cat /tmp/wmtest/newinst 2>/dev/null').split()
 in_use = lambda n: state(n).get('active') is True
