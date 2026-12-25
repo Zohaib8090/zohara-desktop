@@ -432,6 +432,8 @@ pub struct Overview {
     pending: Option<(usize, Instant)>,
     /// When the overview began to be left: the windows go back to their places, and then it ends.
     leaving: Option<Instant>,
+    /// How far it is open while fingers on the touchpad hold it (0 to 1); None when it moves by the clock.
+    held: Option<f64>,
     /// The full-screen windows when it was opened. A window full screen at the start stays so (its picture is shown in
     /// the grid); one that goes full screen after that ends the overview.
     full: Vec<Window>,
@@ -470,6 +472,9 @@ impl Rename {
 impl Overview {
     /// How far the movement to the places has got, 0 to 1.
     fn progress(&self, length: Duration, animate: bool) -> f64 {
+        if let Some(held) = self.held {
+            return held;
+        }
         if !animate || length.is_zero() {
             return 1.0;
         }
@@ -504,6 +509,11 @@ impl Overview {
             _ => None,
         }
     }
+}
+
+/// The part of the time after which `animation::ease` has come `share` of the way.
+fn time_at(share: f64) -> f64 {
+    1.0 - (1.0 - share.clamp(0.0, 1.0)).cbrt()
 }
 
 /// Writes where each picture and each desktop of the strip is, for the tests that click on them.
@@ -949,7 +959,7 @@ impl State {
         log_places(&views, &tiles);
         let band = Band::at(self.frames.text);
         let full = self.space.outputs().filter_map(|o| self.fullscreen_on(o)).collect();
-        self.overview = Some(Overview { views, tiles, band, chosen: 0, since: Instant::now(), press: None, known, rename: None, pending: None, leaving: None, full });
+        self.overview = Some(Overview { views, tiles, band, chosen: 0, since: Instant::now(), press: None, known, rename: None, pending: None, leaving: None, held: None, full });
         self.pointer_back();
     }
 
@@ -991,6 +1001,8 @@ impl State {
             o.press = None;
             o.rename = None;
             o.pending = None;
+            // fingers that held it no longer do: it goes back by the clock
+            o.held = None;
             o.leaving = Some(Instant::now());
         }
         eprintln!("overview: leaving");
@@ -998,6 +1010,40 @@ impl State {
         if let Err(e) = self.handle.insert_source(Timer::from_duration(duration), |_, _, _| TimeoutAction::Drop) {
             eprintln!("zohara-session: no timer to leave the overview: {e}");
             self.close_overview();
+        }
+    }
+
+    /// Fingers take hold of an open overview: from now it is as far open as they say. False when it cannot be held.
+    pub fn overview_hold(&mut self, share: f64) -> bool {
+        let homes: Vec<Option<Rect>> = self.overview.as_ref().map_or_else(Vec::new, |o| o.tiles.iter().map(|t| if t.minimised { None } else { self.real_rect(&t.window) }).collect());
+        let Some(o) = self.overview.as_mut().filter(|o| o.leaving.is_none()) else { return false };
+        if o.held.is_none() {
+            for (tile, home) in o.tiles.iter_mut().zip(homes) {
+                if let Some(home) = home {
+                    tile.from = home;
+                }
+            }
+            o.press = None;
+        }
+        o.held = Some(share.clamp(0.0, 1.0));
+        true
+    }
+
+    /// The fingers let go: the overview goes on from where it is, open or closed.
+    pub fn overview_let_go(&mut self, open: bool) {
+        let Some(share) = self.overview.as_mut().and_then(|o| o.held.take()) else { return };
+        if !open {
+            self.leave_overview();
+        }
+        let length = animation::duration();
+        let now = Instant::now();
+        // the clock is set back to where the movement already is
+        let back = |share: f64| now.checked_sub(length.mul_f64(time_at(share))).unwrap_or(now);
+        if let Some(o) = self.overview.as_mut() {
+            match o.leaving {
+                Some(_) => o.leaving = Some(back(1.0 - share)),
+                None => o.since = back(share),
+            }
         }
     }
 
@@ -1098,7 +1144,8 @@ impl State {
         let Some(old) = self.overview.take() else { return };
         let now = Instant::now();
         let had = !old.tiles.is_empty();
-        let p = old.progress(animation::duration(), self.animations_on());
+        // held by fingers, the windows keep where they start from: the fingers still say how far they are
+        let p = if old.held.is_some() { 0.0 } else { old.progress(animation::duration(), self.animations_on()) };
         let mut items: Vec<(Window, Rect)> = old
             .tiles
             .iter()
@@ -1130,7 +1177,7 @@ impl State {
         }
         let chosen = keep.and_then(|w| tiles.iter().position(|t| t.window == w)).unwrap_or(index.min(tiles.len().saturating_sub(1)));
         let band = Band::at(self.frames.text);
-        self.overview = Some(Overview { views, tiles, band, chosen, since: now, press: None, known, rename: old.rename, pending: old.pending, leaving: None, full: old.full });
+        self.overview = Some(Overview { views, tiles, band, chosen, since: now, press: None, known, rename: old.rename, pending: old.pending, leaving: None, held: old.held, full: old.full });
     }
 
     /// The keys while a desktop's name is typed: letters and Backspace change it, Return keeps it, Escape gives it up.
@@ -1429,6 +1476,13 @@ mod tests {
         assert_eq!(r.text, "Mail", "a control character is not typing");
         r.backspace();
         assert_eq!(r.text, "");
+    }
+
+    #[test]
+    fn a_held_overview_goes_on_from_where_it_is() {
+        for share in [0.0, 0.3, 0.9, 1.0] {
+            assert!((animation::ease(time_at(share)) - share).abs() < 1e-9);
+        }
     }
 
     #[test]

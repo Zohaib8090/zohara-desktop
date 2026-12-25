@@ -312,6 +312,8 @@ impl State {
         let length = animation::duration();
         // a slide still under way goes on from where it is; the windows of the desktop before that had left are not drawn
         let before = std::mem::take(&mut self.sliding);
+        // where the fingers of a swipe left the desktops, as a share of a screen's width
+        let dragged = std::mem::take(&mut self.gesture.slide_start);
         self.leaving.retain(|l| l.sideways.is_none());
         // a window on every desktop comes along
         self.space.elements().chain(self.minimized.iter()).filter(|w| windows::is_sticky(w)).for_each(|w| windows::set_desktop(w, to));
@@ -322,13 +324,14 @@ impl State {
                 let from = before.iter().find(|(w, _)| *w == window).and_then(|(_, s)| s.now(length)).unwrap_or(0);
                 let sideways = (slide && !windows::is_still(&window)).then(|| self.screen_of(&window)).flatten().map(|screen| {
                     let (to_x, _) = animation::slide_span(screen.size.w, right);
+                    let from = from + (dragged * f64::from(screen.size.w)).round() as i32;
                     animation::Sideways { from, to: to_x, screen, since: Instant::now() }
                 });
                 windows::remember_place(&window, at);
                 window.set_activated(false);
                 self.space.unmap_elem(&window);
                 if let Some(sideways) = sideways {
-                    gone.push(Leaving { window: window.clone(), at, since: Instant::now(), sideways: Some(sideways), bar: self.bar_above(&window, at) });
+                    gone.push(Leaving { window: window.clone(), at, since: Instant::now(), sideways: Some(sideways) });
                 }
                 self.parked.push(window);
             }
@@ -348,7 +351,8 @@ impl State {
             }
             if let Some(screen) = self.screen_of(&window).filter(|_| slide) {
                 let (_, from_x) = animation::slide_span(screen.size.w, right);
-                self.sliding.push((window.clone(), animation::Sideways { from: from_x, to: 0, screen, since: Instant::now() }));
+                let from = from_x + (dragged * f64::from(screen.size.w)).round() as i32;
+                self.sliding.push((window.clone(), animation::Sideways { from, to: 0, screen, since: Instant::now() }));
             }
         }
         self.focus_top();
