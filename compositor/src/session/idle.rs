@@ -1,9 +1,14 @@
 //! Nobody is there: programs that asked are told (`ext-idle-notify`), and after a while the screens are switched off,
 //! unless a visible program asks for them to stay on (a film, `idle-inhibit`). Any key, movement or touch wakes them.
 
-use std::{collections::HashSet, time::{Duration, Instant}};
+use std::{
+    collections::HashSet,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    time::{Duration, Instant},
+};
 
 use smithay::{
+    backend::renderer::element::Id,
     desktop::{WindowSurfaceType, layer_map_for_output},
     reexports::{
         calloop::timer::{TimeoutAction, Timer},
@@ -32,6 +37,18 @@ pub struct Idle {
     pointer_seen: Instant,
     /// Not drawn for now (the settings hide it). Where it is and what is under it are not changed.
     pub pointer_hidden: bool,
+    /// The black cover of the dim: one id for the whole session, so an unchanged cover is not drawn again.
+    pub dim_id: Id,
+    /// The light chosen in software (`screen-dim`), 100 at start and never saved.
+    pub software_percent: u8,
+    /// The light last written to the state file, so it is written only when it changes.
+    pub dim_written: Option<u8>,
+    /// Locked already for this idle period: set by the idle lock, cleared by any input.
+    pub locked_this_period: bool,
+    /// The latest input lit screens that were off, by idle time or a program: the press only woke them (`power_keys`).
+    pub woke: bool,
+    /// No password can unlock this account (`passwd -S` says `L`, as for some live sessions).
+    shut_out: Arc<AtomicBool>,
 }
 
 /// Whether the pointer has been still long enough to hide: `after` seconds, 0 never.
@@ -50,11 +67,47 @@ impl Idle {
             screens_off: false,
             pointer_seen: Instant::now(),
             pointer_hidden: false,
+            dim_id: Id::new(),
+            software_percent: 100,
+            dim_written: None,
+            locked_this_period: false,
+            woke: false,
+            shut_out: ask_whether_shut_out(),
         }
     }
 }
 
+/// Whether `passwd -S` says that the account's password is disabled. No answer, or any other, is no.
+fn says_disabled(status: &str) -> bool {
+    status.split_whitespace().nth(1) == Some("L")
+}
+
+/// Asked once, in a thread: the session does not wait for it. An account whose password is disabled later is not seen
+/// before the next sign-in.
+fn ask_whether_shut_out() -> Arc<AtomicBool> {
+    let answer = Arc::new(AtomicBool::new(false));
+    let told = answer.clone();
+    let _ = std::thread::Builder::new().name("account".into()).spawn(move || {
+        let out = std::process::Command::new("/usr/bin/passwd")
+            .arg("-S")
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        if out.is_ok_and(|o| o.status.success() && says_disabled(&String::from_utf8_lossy(&o.stdout))) {
+            eprintln!("idle: this account's password is disabled, so the screen is not locked by itself");
+            told.store(true, Ordering::Relaxed);
+        }
+    });
+    answer
+}
+
 impl Idle {
+    /// Whether nobody could unlock this account: then it is not locked by idle time alone.
+    pub fn shut_out(&self) -> bool {
+        self.shut_out.load(Ordering::Relaxed)
+    }
+
     /// Whether the screens are held on from quick settings.
     pub fn held(&self) -> bool {
         self.held_by.is_some()
@@ -91,9 +144,11 @@ impl State {
     /// A key, movement or touch.
     pub fn someone_is_here(&mut self) {
         self.idle.last_input = Instant::now();
+        self.idle.locked_this_period = false;
         self.forget_idle_suspend();
         let seat = self.seat.clone();
         self.idle.notifier.notify_activity(&seat);
+        self.idle.woke = self.idle.screens_off || !self.power.off.is_empty();
         if self.idle.screens_off {
             self.idle.screens_off = false;
             #[cfg(feature = "drm")]
@@ -185,11 +240,15 @@ impl State {
             let after = state.config.power.screen_off_after;
             if after > 0 && !state.idle.screens_off && state.idle.last_input.elapsed() >= Duration::from_secs(after) && !state.kept_awake() {
                 state.idle.screens_off = true;
+                state.hide_shown_password();
                 #[cfg(feature = "drm")]
                 state.screens_off();
                 state.announce_power();
             }
+            state.lock_left_dark();
             state.idle_suspend();
+            state.critical_battery();
+            state.sync_blocks();
             state.hide_still_pointer();
             TimeoutAction::ToDuration(LOOK)
         });
@@ -202,6 +261,14 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_disabled_password_stops_the_idle_lock() {
+        assert!(super::says_disabled("live L 2026-12-25 -1 -1 -1 -1\n"));
+        for other in ["zed P 2026-12-25 0 99999 7 -1", "kid NP 2026-12-25", "L", ""] {
+            assert!(!super::says_disabled(other), "{other}");
+        }
+    }
 
     #[test]
     fn the_screens_are_held_for_our_shell_or_a_known_sender() {
