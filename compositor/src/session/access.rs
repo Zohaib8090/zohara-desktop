@@ -65,6 +65,12 @@ const HELD_NAMES: [&str; 4] = ["shift", "ctrl", "alt", "super"];
 /// Which modifiers sticky keys holds: for each, None when it does not, else whether it is locked.
 pub type Held = [Option<bool>; 4];
 
+/// What the shell is to be told now, if anything. `told` is what it was told last: nothing is said while the screen is
+/// locked, so that stays as it was, and a change made there (also letting a key go) is told after the unlock.
+pub fn to_tell(held: Held, told: Held, locked: bool) -> Option<Held> {
+    (!locked && held != told).then_some(held)
+}
+
 /// What the shell's notice is told: `shift ctrl-locked`, or `none`. Only these words, never what was typed.
 pub fn held_words(held: Held) -> String {
     let words: Vec<String> = held
@@ -622,10 +628,10 @@ impl Access {
     }
 
     /// The state file that quick settings can read: a line for each switch, the magnifier's step and the filter.
-    pub fn state_text(&self, magnifier: u8, filter: Filter) -> String {
+    pub fn state_text(&self, magnifier: u8, filter: Filter, animations: bool) -> String {
         let mut copy = self.clone();
         let mut text: String = SWITCHES.iter().map(|(name, which)| format!("{name} {}\n", if *copy.switch(*which) { "on" } else { "off" })).collect();
-        text.push_str(&format!("magnifier {magnifier}\ncolour-filter {}\n", filter.name()));
+        text.push_str(&format!("magnifier {magnifier}\ncolour-filter {}\nanimations {}\n", filter.name(), if animations { "on" } else { "off" }));
         text
     }
 
@@ -940,12 +946,21 @@ mod tests {
     }
 
     #[test]
+    fn a_key_let_go_at_the_lock_screen_is_told_after_the_unlock() {
+        let (none, ctrl): (Held, Held) = ([None; 4], [None, Some(true), None, None]);
+        assert_eq!(to_tell(ctrl, none, false), Some(ctrl));
+        assert_eq!(to_tell(ctrl, ctrl, false), None, "no change");
+        assert_eq!(to_tell(none, ctrl, true), None, "nothing is said while locked");
+        assert_eq!(to_tell(none, ctrl, false), Some(none), "after the unlock the card is taken away");
+    }
+
+    #[test]
     fn the_state_file_lists_every_switch() {
         let mut a = Access::default();
         a.turn(Switch::BounceKeys, Some(true));
-        let text = a.state_text(3, Filter::Invert);
+        let text = a.state_text(3, Filter::Invert, false);
         assert!(text.contains("sticky-keys off\n") && text.contains("bounce-keys on\n"));
-        assert!(text.ends_with("magnifier 3\ncolour-filter invert\n"));
+        assert!(text.ends_with("magnifier 3\ncolour-filter invert\nanimations off\n"));
     }
 
     #[test]

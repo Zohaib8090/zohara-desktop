@@ -15,6 +15,7 @@ use smithay::{
 
 use crate::{
     access::{self, Button, Change, Feed, Kind, Mouse, Pointer, Zoom},
+    access_memory::Pick,
     config::Action,
     state::State,
 };
@@ -106,11 +107,8 @@ impl State {
     /// typed. Only the modifiers' names are said.
     pub(crate) fn say_held(&mut self) {
         let held = self.keys.held();
-        if held == self.held_said {
-            return;
-        }
-        self.held_said = held;
-        if !self.lock.locked {
+        if let Some(held) = access::to_tell(held, self.held_said, self.lock.locked) {
+            self.held_said = held;
             self.spawn(&format!("exec zohara-shell --notice held {}", access::held_words(held)));
         }
     }
@@ -200,6 +198,11 @@ impl State {
 
     /// A request over the control socket.
     pub(crate) fn access_change(&mut self, change: Change) {
+        let pick = match change {
+            Change::Switch(which, _) => Pick::Switch(which),
+            Change::Colour(_) => Pick::Filter,
+            Change::Magnifier(_) => Pick::Magnifier,
+        };
         match change {
             Change::Switch(which, on) => {
                 self.access.turn(which, on);
@@ -210,5 +213,6 @@ impl State {
             Change::Magnifier(Zoom::Out) => self.act(Action::MagnifyOut),
             Change::Magnifier(Zoom::Off) => self.act(Action::MagnifyReset),
         }
+        self.remember_access(pick);
     }
 }
