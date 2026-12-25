@@ -413,7 +413,7 @@ impl State {
     /// Whether the window in use has the shortcuts off. Never on the lock screen, nor while a panel of ours takes
     /// keys. Asked of the window with the keyboard: with none, an inhibitor left active counts for nothing.
     pub fn shortcuts_inhibited(&self) -> bool {
-        if self.lock.locked || self.pick.is_some() || self.window_menu.is_some() || self.key_move.is_some() || self.switcher.is_some() || self.overview.is_some() {
+        if self.lock.locked || self.choosing() || self.window_menu.is_some() || self.key_move.is_some() || self.switcher.is_some() || self.overview.is_some() {
             return false;
         }
         let focused = self.seat.get_keyboard().and_then(|k| k.current_focus());

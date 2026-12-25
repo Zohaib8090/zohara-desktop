@@ -154,6 +154,8 @@ pub struct State {
     pub lock_settings_written: Option<String>,
     /// What the stay-awake file last said.
     pub awake_written: Option<bool>,
+    /// The names of the programs reading the screen, as last written for the shell's privacy sign.
+    pub readers_written: Option<String>,
     /// What the schedule said when it was last looked at: `None` with no schedule (see `night`).
     pub night_sched: Option<bool>,
     /// When the schedule was last looked at.
@@ -173,6 +175,10 @@ pub struct State {
     pub layouts: Option<crate::frame::Picker>,
     /// Set while a part of the screen is being chosen for a picture.
     pub pick: Option<crate::region::Pick>,
+    /// The colour picker, while it is open (`colour_picker`).
+    pub colour_picker: Option<crate::colour_picker::ColourPicker>,
+    /// Where a small window being dragged was lately, for a flick (`pip`).
+    pub pip_drag: Vec<(Instant, Point<f64, Logical>)>,
     /// A screenshot asked for with a delay, waiting.
     pub delayed_shot: Option<smithay::reexports::calloop::RegistrationToken>,
     pub popups: PopupManager,
@@ -385,6 +391,7 @@ impl State {
             lock_mode_written: None,
             lock_settings_written: None,
             awake_written: None,
+            readers_written: None,
             night_sched: None,
             night_checked: None,
             night_checked_at: None,
@@ -395,6 +402,8 @@ impl State {
             layout_bar: None,
             layouts: None,
             pick: None,
+            colour_picker: None,
+            pip_drag: Vec::new(),
             delayed_shot: None,
             popups: PopupManager::default(),
             popup_grab: None,
@@ -479,8 +488,8 @@ impl State {
 
     /// The surface under a point and where that surface starts, for pointer and touch focus.
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
-        // while a window menu or the window switcher is open no program has the pointer
-        if self.window_menu.is_some() || self.switcher.is_some() || self.overview.is_some() || self.displays.is_some() || self.layouts.is_some() {
+        // while a window menu, the window switcher or a chooser is open no program has the pointer
+        if self.choosing() || self.window_menu.is_some() || self.switcher.is_some() || self.overview.is_some() || self.displays.is_some() || self.layouts.is_some() {
             return None;
         }
         if self.lock.locked {
@@ -513,6 +522,7 @@ impl State {
         self.tend_shell(std::time::Instant::now());
         self.space.refresh();
         self.popups.cleanup();
+        self.sync_pips();
         self.forget_dead_pictures();
         // not from `focus_changed`: that can run while the pointer is locked, and reading it there would hang
         self.end_stale_pointer_hold();
@@ -550,6 +560,7 @@ impl State {
         self.sync_lock_mode_file();
         self.sync_lock_settings_file();
         self.sync_awake_file();
+        self.sync_readers_file();
         self.sync_layout_file();
         self.sync_keyboard_room();
         self.sync_tablet();

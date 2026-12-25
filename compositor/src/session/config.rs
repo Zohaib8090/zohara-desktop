@@ -8,6 +8,7 @@
 //! [appearance]
 //! wallpaper = "/home/me/Pictures/sea.jpg"
 //! text_scale = 1.25              # 0.8 to 2.0 for all text (titles, menus, overview, the shell); 1 when absent
+//! dim_inactive = false           # true: the windows not in use are dimmed
 //!
 //! [night_light]                  # warmer colours; Super+N switches it by hand
 //! on = false
@@ -17,6 +18,9 @@
 //! to = "07:00"                   # custom: the time it goes off
 //! latitude = 24.9                # sunset only, with longitude; without them: from 19:00 to 07:00
 //! longitude = 67.0
+//!
+//! [colour_pick]                  # the colour picker (Super+Shift+C)
+//! form = "hex"                   # "hex" (#RRGGBB) or "rgb" (rgb(r, g, b))
 //!
 //! [desktops]
 //! count = 4                      # 1 to 16 desktops
@@ -175,6 +179,8 @@ pub enum Action {
     ScreenshotArea,
     /// A picture of the window in use alone (Alt+Print).
     ScreenshotWindow,
+    /// The colour of a pixel is copied (Super+Shift+C).
+    PickColour,
     SnapLeft,
     SnapRight,
     Lock,
@@ -311,6 +317,7 @@ impl Action {
             "screenshot" => Self::Screenshot,
             "screenshot-area" => Self::ScreenshotArea,
             "screenshot-window" => Self::ScreenshotWindow,
+            "pick-colour" => Self::PickColour,
             "snap-left" => Self::SnapLeft,
             "snap-right" => Self::SnapRight,
             "lock" => Self::Lock,
@@ -401,6 +408,7 @@ const USUAL: &[(Action, &str)] = &[
     (Action::Screenshot, "Print"),
     (Action::ScreenshotArea, "Super+Shift+S"),
     (Action::ScreenshotWindow, "Alt+Print"),
+    (Action::PickColour, "Super+Shift+C"),
     (Action::SnapLeft, "Super+Left"),
     (Action::SnapRight, "Super+Right"),
     (Action::Lock, "Super+L"),
@@ -605,6 +613,8 @@ pub struct Appearance {
     pub snap_assist: Option<bool>,
     /// While a modal dialog is open over its parent, the parent is dimmed behind it. Off unless set.
     pub dim_parent: bool,
+    /// The windows that are not in use are dimmed. Off unless set.
+    pub dim_inactive: bool,
     /// The size of all text, as a factor of the usual one (`text_size`). Not set: 1.
     pub text_scale: Option<f64>,
 }
@@ -891,6 +901,20 @@ impl Default for Screenshots {
     }
 }
 
+/// The colour picker (`colour_picker`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ColourPick {
+    /// How a picked colour is copied: `hex` (`#RRGGBB`) or `rgb` (`rgb(r, g, b)`).
+    pub form: String,
+}
+
+impl Default for ColourPick {
+    fn default() -> Self {
+        Self { form: "hex".into() }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Desktops {
@@ -1034,6 +1058,7 @@ struct File {
     lock: Lock,
     windows: Windows,
     sounds: Sounds,
+    colour_pick: ColourPick,
     screenshots: Screenshots,
     desktops: Desktops,
     corners: Corners,
@@ -1060,6 +1085,7 @@ pub struct Config {
     pub windows: Windows,
     pub sounds: Sounds,
     pub screenshots: Screenshots,
+    pub colour_pick: ColourPick,
     pub desktops: Desktops,
     pub corners: Corners,
     pub gestures: Gestures,
@@ -1138,6 +1164,9 @@ impl Config {
         if crate::lock_settings::Media::parse(&file.lock.media).is_none() {
             return Err("lock.media is \"controls\", \"full\" or \"off\"".into());
         }
+        if !matches!(file.colour_pick.form.as_str(), "hex" | "rgb") {
+            return Err("colour_pick.form is \"hex\" or \"rgb\"".into());
+        }
         if !(1..=crate::desktops::MOST).contains(&file.desktops.count) {
             return Err(format!("desktops.count must be 1 to {}", crate::desktops::MOST));
         }
@@ -1201,6 +1230,7 @@ impl Config {
             windows: file.windows,
             sounds: file.sounds,
             screenshots: file.screenshots,
+            colour_pick: file.colour_pick,
             desktops: file.desktops,
             corners: file.corners,
             screens,
@@ -1768,6 +1798,18 @@ mod window_settings_tests {
         let c = Config::from_text("").unwrap();
         assert!(c.shortcuts.iter().any(|(_, a)| *a == Action::ForceClose));
         assert!(Config::from_text("[shortcuts]\nforce-close = \"Super+Shift+K\"\n").is_ok());
+    }
+
+    #[test]
+    fn dimming_unused_windows_and_the_picked_colours_form() {
+        assert!(!Config::from_text("").unwrap().appearance.dim_inactive);
+        assert!(Config::from_text("[appearance]\ndim_inactive = true\n").unwrap().appearance.dim_inactive);
+        assert_eq!(Config::from_text("").unwrap().colour_pick.form, "hex");
+        assert_eq!(Config::from_text("[colour_pick]\nform = \"rgb\"\n").unwrap().colour_pick.form, "rgb");
+        assert!(Config::from_text("[colour_pick]\nform = \"hsl\"\n").is_err());
+        let c = Config::default();
+        let held = ModifiersState { shift: true, logo: true, ..Default::default() };
+        assert_eq!(c.action_for(&held, Keysym::c), Some(Action::PickColour));
     }
 
     #[test]
