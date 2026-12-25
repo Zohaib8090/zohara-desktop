@@ -189,12 +189,15 @@ impl State {
 
     /// Menus close and drags end: nothing begun before the lock may carry on behind or over it.
     fn let_go_of_everything(&mut self) {
+        self.drop_gesture();
         self.close_window_menu();
         self.close_switcher();
         self.close_overview();
         self.close_layouts();
         self.end_close_pick();
         self.dismiss_popups();
+        // after the panels closed, so that a modifier let go here works none of them
+        self.let_go_of_keys();
         let keyboard = self.seat.get_keyboard().unwrap();
         if keyboard.is_grabbed() {
             keyboard.unset_grab(self);
