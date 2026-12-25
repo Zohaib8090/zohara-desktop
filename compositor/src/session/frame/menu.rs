@@ -71,7 +71,7 @@ impl From<&WindowMenuSizes> for MenuMetrics {
 }
 
 /// Where a menu asked for at `at` goes: just below and right of it, moved so that it stays on `screen`.
-fn placed(at: (i32, i32), metrics: &MenuMetrics, rows: i32, screen: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+pub(super) fn placed(at: (i32, i32), metrics: &MenuMetrics, rows: i32, screen: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
     let (w, h) = (metrics.width, metrics.row * rows + 2 * EDGE);
     let x = (at.0 + 1).min(screen.loc.x + screen.size.w - w).max(screen.loc.x);
     let y = (at.1 + 1).min(screen.loc.y + screen.size.h - h).max(screen.loc.y);
@@ -92,7 +92,7 @@ fn rows(force_quit: bool, see_through: bool) -> Vec<&'static str> {
 }
 
 /// Which entry is at a point.
-fn row_at(area: Rectangle<i32, Logical>, row: i32, rows: usize, pos: Point<f64, Logical>) -> Option<usize> {
+pub(super) fn row_at(area: Rectangle<i32, Logical>, row: i32, rows: usize, pos: Point<f64, Logical>) -> Option<usize> {
     if row <= 0 || !area.to_f64().contains(pos) {
         return None;
     }
@@ -101,7 +101,7 @@ fn row_at(area: Rectangle<i32, Logical>, row: i32, rows: usize, pos: Point<f64, 
 }
 
 /// The next entry up or down, going round; from none, the first or last.
-fn step(selected: Option<usize>, down: bool, rows: usize) -> usize {
+pub(super) fn step(selected: Option<usize>, down: bool, rows: usize) -> usize {
     match selected {
         None => if down { 0 } else { rows - 1 },
         Some(i) => (i + if down { 1 } else { rows - 1 }) % rows,

@@ -31,6 +31,7 @@ use crate::{
 };
 
 pub mod buttons;
+mod desktop_menu;
 mod displays;
 mod menu;
 mod overview;
@@ -38,6 +39,8 @@ pub mod layouts;
 mod picture;
 pub mod size_label;
 mod switcher;
+mod switcher_grid;
+pub use desktop_menu::{DesktopMenus, draw as draw_desktop_menu};
 pub use displays::{DisplayPanel, draw as draw_displays};
 pub use layouts::{Picker, Strip, draw as draw_layouts};
 pub use menu::{MenuKey, WindowMenu, draw as draw_menu};

@@ -136,9 +136,9 @@ impl Strip {
             return;
         }
         self.selected = Some(match (self.selected, key) {
-            (None, SwitcherKey::Previous) => n - 1,
+            (None, SwitcherKey::Previous | SwitcherKey::Up) => n - 1,
             (None, _) => 0,
-            (Some(i), SwitcherKey::Previous) => (i + n - 1) % n,
+            (Some(i), SwitcherKey::Previous | SwitcherKey::Up) => (i + n - 1) % n,
             (Some(i), _) => (i + 1) % n,
         });
     }
@@ -329,7 +329,7 @@ impl State {
     /// Arrows and Tab move the mark, Enter chooses it, Escape gives up (`Shortcut::Layout`).
     pub fn layout_key(&mut self, key: SwitcherKey) {
         match key {
-            SwitcherKey::Next | SwitcherKey::Previous => {
+            SwitcherKey::Next | SwitcherKey::Previous | SwitcherKey::Up | SwitcherKey::Down => {
                 if let Some(p) = self.layouts.as_mut() {
                     p.strip.step(key);
                 }

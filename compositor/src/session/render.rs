@@ -172,6 +172,21 @@ where
     R: rounded::Shade + ImportAll + ImportMem,
     R::TextureId: Clone + Send + 'static,
 {
+    let mut out = draw_scene(renderer, state, output, with_pointer, capture);
+    // the dim cover is in front of everything, the lock screen included, and never in a capture
+    if !capture {
+        if let Some(cover) = crate::dim::cover(state, output) {
+            out.insert(0, Elements::Solid(cover));
+        }
+    }
+    out
+}
+
+fn draw_scene<R>(renderer: &mut R, state: &State, output: &Output, with_pointer: bool, capture: bool) -> Drawn<R>
+where
+    R: rounded::Shade + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
     let (out, pointer) = parts(renderer, state, output, with_pointer, capture);
     // the magnifier and the shaken pointer: for the person alone, a capture is never changed by them
     let Some(screen) = Screen::of(state, output).filter(|_| !capture) else { return out };
@@ -225,6 +240,7 @@ where
     // the window menu is above everything but the pointer (it is closed when the screen locks)
     if !state.lock.locked {
         crate::frame::draw_menu(renderer, state, &screen, &mut out);
+        crate::frame::draw_desktop_menu(renderer, state, &screen, &mut out);
         crate::frame::draw_switcher(renderer, state, &screen, &mut out);
         crate::frame::draw_displays(renderer, state, &screen, &mut out);
         crate::frame::draw_layouts(renderer, state, &screen, &mut out);

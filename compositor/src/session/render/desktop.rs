@@ -87,7 +87,15 @@ where
             out.push(Elements::Solid(solid_bar(bar, down, scale, alpha)));
         }
     }
-    for (from_front, window) in state.space.elements().rev().enumerate() {
+    // the window the switcher peeks at is drawn in front of the others, for its picture only: the stacking is the same
+    let mut order: Vec<&smithay::desktop::Window> = state.space.elements().rev().collect();
+    if let Some(peeked) = state.switcher.as_ref().and_then(|s| s.peeked()) {
+        if let Some(i) = order.iter().position(|w| *w == peeked) {
+            let front = order.remove(i);
+            order.insert(0, front);
+        }
+    }
+    for (from_front, window) in order.into_iter().enumerate() {
         let Some(at) = state.space.element_location(window) else { continue };
         let Some(mut look) = state.window_look(window, screen.area) else { continue };
         // while a thumbnail is peeked at, the other windows are seen through
