@@ -17,10 +17,14 @@ pub enum Tile {
     StayAwake,
     BatterySaver,
     TextSize,
+    /// The on-screen keyboard shown or hidden.
+    Keyboard,
+    /// The accessibility page: the keys, the pointer, the magnifier, the colour filter, animations and the text size.
+    Access,
 }
 
 /// Every tile, in the default order.
-pub const ALL: [Tile; 9] = [
+pub const ALL: [Tile; 11] = [
     Tile::Wifi,
     Tile::Bluetooth,
     Tile::Power,
@@ -30,10 +34,14 @@ pub const ALL: [Tile; 9] = [
     Tile::StayAwake,
     Tile::BatterySaver,
     Tile::TextSize,
+    Tile::Keyboard,
+    Tile::Access,
 ];
 
-/// Tiles that are hidden until the person shows them in the Edit page.
-const HIDDEN_AT_START: [Tile; 3] = [Tile::StayAwake, Tile::BatterySaver, Tile::TextSize];
+/// Tiles that are hidden until the person shows them in the Edit page. The accessibility tile also shows by itself while
+/// one of the options that help is on (see `with_shown`).
+const HIDDEN_AT_START: [Tile; 5] =
+    [Tile::StayAwake, Tile::BatterySaver, Tile::TextSize, Tile::Keyboard, Tile::Access];
 
 impl Tile {
     /// The word a state file names the tile by.
@@ -48,6 +56,8 @@ impl Tile {
             Tile::StayAwake => "stay-awake",
             Tile::BatterySaver => "battery-saver",
             Tile::TextSize => "text-size",
+            Tile::Keyboard => "keyboard",
+            Tile::Access => "accessibility",
         }
     }
 
@@ -129,6 +139,12 @@ pub fn shown(list: &[Entry]) -> Vec<Tile> {
 /// Tiles in one row of the panel.
 const ROW: usize = 4;
 
+/// The list with `tile` shown, as the panel draws it when the tile must show by itself. The Edit page keeps the list
+/// the person chose.
+pub fn with_shown(list: &[Entry], tile: Tile) -> Vec<Entry> {
+    list.iter().map(|e| if e.tile == tile { Entry { shown: true, ..*e } } else { *e }).collect()
+}
+
 /// The shown tiles in their rows. A row is made by the place in the list, not by what can be drawn now: a tile with
 /// nothing to show leaves its row short, and the tiles of the next row do not move up into it.
 pub fn rows(list: &[Entry]) -> Vec<Vec<Tile>> {
@@ -192,7 +208,19 @@ mod tests {
                 Tile::NightLight
             ]
         );
-        assert_eq!(list.iter().filter(|e| !e.shown).count(), 3);
+        // the hidden ones: stay awake, battery saver, text size, the keyboard and the accessibility page
+        assert_eq!(list.iter().filter(|e| !e.shown).count(), 5);
+    }
+
+    #[test]
+    fn the_accessibility_tile_shows_by_itself_only_when_asked_for_here() {
+        let list = default_layout();
+        assert!(!shown(&list).contains(&Tile::Access));
+        let forced = with_shown(&list, Tile::Access);
+        assert!(shown(&forced).contains(&Tile::Access));
+        assert_eq!(list.len(), forced.len(), "the list keeps every tile");
+        assert!(!shown(&list).contains(&Tile::Access), "the list the person chose is not changed");
+        assert_eq!(Tile::from_id("accessibility"), Some(Tile::Access));
     }
 
     #[test]

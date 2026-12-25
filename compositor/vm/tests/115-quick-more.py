@@ -1,15 +1,16 @@
 # session: start-zshell.sh
 # env: ZOHARA_BACKLIGHT_DIR=/tmp/fakebl
 # Quick settings, second round of the panel: the network page (a hidden network joined by name, a wrong password leaving
-# nothing behind, Disconnect, Forget, a WireGuard connection on and off, a hotspot made with its password kept off command
-# lines and logs), the Edit page (tiles hidden and moved by arrows, keys and drag, kept in the state folder), a bad state
+# nothing behind, what is typed staying through a redraw, Disconnect, Forget, a listed network joined although a saved
+# connection of its name is for another network, a WireGuard connection on and off, a hotspot made with its password kept off
+# command lines and logs, renamed, given a new password and removed), the Edit page (tiles hidden and moved by arrows, keys and drag, kept in the state folder), a bad state
 # file ignored, and the stay-awake, battery saver and text size tiles. Wi-Fi is the pretend radios of test 43: one is a
 # router that does not show its name, the other is this computer's.
 # The controls are clicked where the shell says they are (its `quick:at name=x,y,w,h` line in the event log).
 # NOT TESTED: real radios, a real VPN with a peer, whether the screen stays lit with stay awake (the compositor's own
 # state file is read), a device that joins the hotspot.
 import base64, os, secrets
-from drive import HERE, ENV, vm
+from drive import HERE, ENV, vm, wait_for
 events = lambda: sh('cat /tmp/wmtest/events.log').splitlines()
 PASSWORD = secrets.token_hex(8)      # made anew each run, only for the pretend network
 STATE = '$HOME/.local/state/zohara/quick-tiles.txt'
@@ -43,7 +44,7 @@ ARGS = 'grep -v wpa_supplicant /tmp/wmtest/args'
 try:
     sh('sudo pkill -f "[w]pa_supplicant -B -i wlan0"; sudo pkill -f "[d]nsmasq --port=0"; sudo modprobe mac80211_hwsim radios=2; sleep 2; '
        'sudo nmcli device set wlan0 managed no; sudo nmcli radio wifi on; '
-       'for n in $(nmcli -t -f NAME connection show | grep -E "^(ZoharaHidden|Zohara hotspot|testvpn)"); do sudo nmcli connection delete "$n"; done')
+       'for n in $(nmcli -t -f NAME connection show | grep -E "^(ZoharaHidden|ZoharaListed|Zohara hotspot|testvpn)"); do sudo nmcli connection delete "$n"; done')
     sh('cat > /tmp/ap.conf', data=f'network={{\nssid="ZoharaHidden"\nignore_broadcast_ssid=1\nmode=2\nfrequency=2412\nkey_mgmt=WPA-PSK\nproto=RSN\npairwise=CCMP\npsk="{PASSWORD}"\n}}\n'.encode())
     sh('sudo wpa_supplicant -B -i wlan0 -c /tmp/ap.conf; sudo ip addr replace 10.99.0.1/24 dev wlan0; '
        'sudo dnsmasq --port=0 -i wlan0 --bind-interfaces -F 10.99.0.10,10.99.0.50 --dhcp-option=3; sleep 3')
@@ -65,7 +66,10 @@ try:
     check("a wrong password does not join", 'ZoharaHidden' not in joined(), joined())
     check("and leaves no connection behind", 'ZoharaHidden' not in profiles(), profiles())
     reopen(); press('qs-net', wait=4)
-    press('qs-hidden-name', wait=1); typ('ZoharaHidden'); press('qs-hidden-password', wait=1); typ(PASSWORD)
+    press('qs-hidden-name', wait=1); typ('ZoharaHidden')
+    # two redraws while the name stands typed: it must still be there when Connect is pressed
+    press('qs-vpn-0', wait=8); press('qs-vpn-0', wait=8)
+    press('qs-hidden-password', wait=1); typ(PASSWORD)
     watch_commands()
     press('qs-hidden-join', wait=25); shot('1153-joined')
     check("the hidden network is joined with its password", joined() == 'wlan1:connected:ZoharaHidden', joined())
@@ -81,6 +85,25 @@ try:
     check("Forget asks first", 'ZoharaHidden' in profiles(), profiles())
     press('qs-net-forget-yes', wait=8)
     check("and then the connection is gone", 'ZoharaHidden' not in profiles(), profiles())
+
+    # a listed network, while a saved connection of the same name joins another network
+    sh('sudo pkill -f "[w]pa_supplicant -B -i wlan0"; sleep 1')
+    sh('cat > /tmp/ap.conf', data=f'network={{\nssid="ZoharaListed"\nmode=2\nfrequency=2412\nkey_mgmt=WPA-PSK\nproto=RSN\npairwise=CCMP\npsk="{PASSWORD}"\n}}\n'.encode())
+    sh('sudo wpa_supplicant -B -i wlan0 -c /tmp/ap.conf; sleep 3')
+    sh("sudo nmcli connection add type wifi ifname '*' con-name ZoharaListed ssid ZoharaOther autoconnect no")
+    other = lambda: sh('nmcli -g 802-11-wireless.ssid connection show id ZoharaListed 2>/dev/null').strip()
+    on_air = lambda: sh('nmcli -t -f ACTIVE,SSID device wifi list ifname wlan1 | grep "^yes"').strip()
+    wait_for(lambda: 'ZoharaListed' in sh('nmcli -t -f SSID device wifi list ifname wlan1 --rescan yes'), 40, 3)
+    reopen(); press('qs-net', wait=6)
+    press('qs-join-0', wait=4); shot('1155-listed')
+    check("the other network's saved connection does not count: the password is asked for", 'qs-net-password' in places(), sorted(places()))
+    typ('wrongpassword'); key('ret'); nap(30)
+    check("a wrong password does not join it", on_air() != 'yes:ZoharaListed', on_air())
+    check("and the saved connection of the same name is still there", other() == 'ZoharaOther', other())
+    press('qs-join-0', wait=4); typ(PASSWORD[:5])
+    press('qs-vpn-0', wait=8); press('qs-vpn-0', wait=8)
+    press('qs-net-password', wait=1); key('end'); typ(PASSWORD[5:]); key('ret'); nap(25)
+    check("a password typed across a redraw joins the network", on_air() == 'yes:ZoharaListed', on_air())
 
     press('qs-vpn-0', wait=8)
     check("the VPN switch turns the connection on", 'testvpn' in active(), active())
@@ -100,6 +123,31 @@ try:
         check("and in no log", leaks(secret, 'cat /tmp/wmtest/shell.log /tmp/wmtest/events.log; sudo journalctl -b --no-pager') == '0')
     press('qs-hotspot-switch', wait=10)
     check("the switch turns the hotspot off", 'Zohara hotspot' not in active(), active())
+
+    spot = lambda what: sh(f'nmcli -e no -s -g {what} connection show id "Zohara hotspot" 2>/dev/null').strip()
+    uuid, old = spot('connection.uuid'), spot('802-11-wireless-security.psk')
+    press('qs-hotspot-rename', wait=3); press('qs-hotspot-name', wait=1); key('ctrl', 'a'); typ('ZoharaNew')
+    press('qs-hotspot-rename-save', wait=10); shot('1157-renamed')
+    check("Rename gives the hotspot a new name", spot('802-11-wireless.ssid') == 'ZoharaNew', spot('802-11-wireless.ssid'))
+    check("and keeps its password and the connection", spot('802-11-wireless-security.psk') == old and spot('connection.uuid') == uuid)
+    check("a hotspot that was off stays off", 'Zohara hotspot' not in active(), active())
+    press('qs-hotspot-newpass', wait=3)
+    watch_commands()
+    press('qs-hotspot-newpass-save', wait=10)
+    new = spot('802-11-wireless-security.psk')
+    check("New password changes it", new != old and 8 <= len(new) <= 63, len(new))
+    if new:
+        check("the new password was on no command line", leaks(new, ARGS) == '0')
+    press('qs-hotspot-show'); reopen(); press('qs-net', wait=4)
+    check("a shown password is not shown again after the panel was closed", 'qs-hotspot-hide' not in places() and 'qs-hotspot-show' in places(), sorted(places()))
+    press('qs-hotspot-remove', wait=3); shot('1157-remove')
+    check("Remove asks first", spot('connection.uuid') == uuid, spot('connection.uuid'))
+    press('qs-hotspot-remove-yes', wait=10)
+    check("and then the hotspot is gone", 'Zohara hotspot' not in profiles(), profiles())
+    check("and the form to make one is back", 'qs-hotspot-make' in places(), sorted(places()))
+    sh("sudo nmcli connection add type wifi ifname '*' con-name 'Zohara hotspot' ssid NotAHotspot autoconnect no")
+    reopen(); press('qs-net', wait=4)
+    check("a connection to a network with the hotspot's name is not taken for the hotspot", 'qs-hotspot-make' in places(), sorted(places()))
 
     # the Edit page: a tick hides a tile, the arrows, Alt+Down and a drag move one
     press('qs-back'); press('qs-edit'); shot('1158-edit')
@@ -140,5 +188,5 @@ try:
     check("no panic", errs.strip() == '', errs)
 finally:
     sh('rm -f ' + STATE + ' /tmp/wmtest/secret /tmp/wmtest/args $HOME/.local/state/zohara/text-size.toml; powerprofilesctl set balanced 2>/dev/null; '
-       'for n in ZoharaHidden "Zohara hotspot" testvpn; do sudo nmcli connection delete id "$n" 2>/dev/null; done; '
+       'for n in ZoharaHidden ZoharaListed "ZoharaListed 1" "Zohara hotspot" testvpn; do sudo nmcli connection delete id "$n" 2>/dev/null; done; '
        'sudo pkill -f "[w]pa_supplicant -B -i wlan0"; sudo pkill -f "[d]nsmasq --port=0"; sudo modprobe -r mac80211_hwsim')

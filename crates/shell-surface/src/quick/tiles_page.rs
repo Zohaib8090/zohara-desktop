@@ -10,7 +10,7 @@ use gtk4::{
 use shell_model::quick_tiles::{self, Entry, Tile};
 use shell_services::{control, system, tiles};
 
-use super::{Now, Page, QuickSettings, airplane_on};
+use super::{Now, Page, QuickSettings, airplane_on, sheet::Sheet};
 
 /// The name a tile has in the Edit page and on its button.
 fn tile_name(tile: Tile) -> &'static str {
@@ -24,6 +24,8 @@ fn tile_name(tile: Tile) -> &'static str {
         Tile::StayAwake => "Stay awake",
         Tile::BatterySaver => "Battery saver",
         Tile::TextSize => "Text size",
+        Tile::Keyboard => "Keyboard",
+        Tile::Access => "Accessibility",
     }
 }
 
@@ -144,6 +146,18 @@ impl QuickSettings {
                     "Could not change the power mode",
                 );
             }
+            Tile::Access => {
+                let Some(access) = &now.access else {
+                    return false;
+                };
+                self.page_tile(
+                    row,
+                    "preferences-desktop-accessibility-symbolic",
+                    "Accessibility",
+                    access.any_on(),
+                    Page::Access,
+                );
+            }
             Tile::TextSize => {
                 let Some(text) = now.text else {
                     return false;
@@ -164,44 +178,61 @@ impl QuickSettings {
                     "Could not change the text size",
                 );
             }
+            Tile::Keyboard => {
+                // the shell's own keyboard, asked the way the keys ask: this program with `--toggle keyboard`
+                self.tile(
+                    row,
+                    "input-keyboard-symbolic",
+                    "Keyboard",
+                    false,
+                    || {
+                        std::env::current_exe()
+                            .ok()
+                            .and_then(|exe| std::process::Command::new(exe).args(["--toggle", "keyboard"]).status().ok())
+                            .is_some_and(|status| status.success())
+                    },
+                    "Could not show the keyboard",
+                );
+            }
         }
         true
     }
 
     /// The Edit page: each tile with a tick to show it, a row to drag by, and Up and Down buttons. On a focused row,
     /// Alt+Up and Alt+Down move it too.
-    pub(super) fn draw_tiles(self: &Rc<Self>, now: &Now) {
-        let head = GtkBox::new(Orientation::Horizontal, 8);
-        head.append(&self.back());
-        let title = Label::new(Some("Tiles"));
-        title.set_hexpand(true);
-        title.set_xalign(0.0);
-        head.append(&title);
-        self.body.append(&head);
-        let hint = Label::new(Some(
-            "Tick a tile to show it. Drag a row, or use the arrows, to move it.",
-        ));
-        hint.set_wrap(true);
-        hint.set_xalign(0.0);
-        self.body.append(&hint);
-
-        let focus = self.focus_tile.take();
-        let mut focused = None;
+    pub(super) fn draw_tiles(self: &Rc<Self>, sheet: &mut Sheet, now: &Now) {
+        sheet.still("head", "", || Self::head(&self.back(), "Tiles"));
+        sheet.still("hint", "", || {
+            let hint = Label::new(Some(
+                "Tick a tile to show it. Drag a row, or use the arrows, to move it.",
+            ));
+            hint.set_wrap(true);
+            hint.set_xalign(0.0);
+            hint
+        });
         let count = now.tiles.len();
         for (index, entry) in now.tiles.iter().enumerate() {
-            let row = self.tile_row(entry, index, count);
-            if focus == Some(entry.tile) {
-                focused = row.first_child();
+            let key = format!("{:?}", (entry.shown, index, count));
+            sheet.still(&format!("row-{}", entry.tile.id()), &key, || self.tile_row(entry, index, count));
+        }
+        self.note_part(sheet);
+    }
+
+    /// The tick of the tile moved last takes the keyboard again.
+    pub(super) fn focus_moved_tile(&self) {
+        let Some(tile) = self.focus_tile.take() else {
+            return;
+        };
+        let wanted = format!("qs-check-{}", tile.id());
+        let mut row = self.body.first_child();
+        while let Some(widget) = row {
+            if let Some(check) = widget.first_child()
+                && check.widget_name() == wanted.as_str()
+            {
+                check.grab_focus();
+                return;
             }
-            self.body.append(&row);
-        }
-        if let Some(widget) = focused {
-            widget.grab_focus();
-        }
-        if let Some(note) = self.note.borrow().as_ref() {
-            let label = Label::new(Some(note));
-            label.set_wrap(true);
-            self.body.append(&label);
+            row = widget.next_sibling();
         }
     }
 
