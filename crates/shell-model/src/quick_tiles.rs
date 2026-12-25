@@ -23,12 +23,16 @@ pub enum Tile {
     Access,
     /// Tablet mode on or off. It draws nothing on a computer with no touchscreen.
     Tablet,
+    /// The screen keeps its turn while the laptop is turned. It draws nothing with no sensor for the turn.
+    RotationLock,
+    /// The touch screen on or off for this session. It draws nothing on a computer with no touch screen.
+    Touchscreen,
     /// Opens the colour picker.
     ColourPicker,
 }
 
 /// Every tile, in the default order.
-pub const ALL: [Tile; 13] = [
+pub const ALL: [Tile; 15] = [
     Tile::Wifi,
     Tile::Bluetooth,
     Tile::Power,
@@ -41,13 +45,15 @@ pub const ALL: [Tile; 13] = [
     Tile::Keyboard,
     Tile::Access,
     Tile::Tablet,
+    Tile::RotationLock,
+    Tile::Touchscreen,
     Tile::ColourPicker,
 ];
 
 /// Tiles that are hidden until the person shows them in the Edit page. The accessibility tile also shows by itself while
 /// one of the options that help is on (see `with_shown`).
-const HIDDEN_AT_START: [Tile; 6] =
-    [Tile::StayAwake, Tile::BatterySaver, Tile::TextSize, Tile::Keyboard, Tile::Access, Tile::ColourPicker];
+const HIDDEN_AT_START: [Tile; 7] =
+    [Tile::StayAwake, Tile::BatterySaver, Tile::TextSize, Tile::Keyboard, Tile::Access, Tile::Touchscreen, Tile::ColourPicker];
 
 impl Tile {
     /// The word a state file names the tile by.
@@ -65,6 +71,8 @@ impl Tile {
             Tile::Keyboard => "keyboard",
             Tile::Access => "accessibility",
             Tile::Tablet => "tablet",
+            Tile::RotationLock => "rotation-lock",
+            Tile::Touchscreen => "touchscreen",
             Tile::ColourPicker => "colour-picker",
         }
     }
@@ -215,11 +223,15 @@ mod tests {
                 Tile::Airplane,
                 Tile::NightLight,
                 // draws nothing without a touchscreen
-                Tile::Tablet
+                Tile::Tablet,
+                // draws nothing without a sensor for the turn
+                Tile::RotationLock,
             ]
         );
-        // the hidden ones: stay awake, battery saver, text size, the keyboard, the accessibility page and the colour picker
-        assert_eq!(list.iter().filter(|e| !e.shown).count(), 6);
+        // the hidden ones: stay awake, battery saver, text size, the keyboard, the accessibility page, the touch screen and the colour picker
+        assert_eq!(list.iter().filter(|e| !e.shown).count(), 7);
+        assert!(!shown(&list).contains(&Tile::Touchscreen), "hidden until added on the Edit page");
+        assert_eq!(Tile::from_id("touchscreen"), Some(Tile::Touchscreen));
     }
 
     #[test]
@@ -240,9 +252,10 @@ mod tests {
             rows(&default_layout()),
             vec![
                 vec![Tile::Wifi, Tile::Bluetooth, Tile::Power, Tile::Quiet],
-                vec![Tile::Airplane, Tile::NightLight, Tile::Tablet],
+                vec![Tile::Airplane, Tile::NightLight, Tile::Tablet, Tile::RotationLock],
             ]
         );
+        assert_eq!(Tile::from_id("rotation-lock"), Some(Tile::RotationLock));
         assert!(rows(&[]).is_empty());
     }
 
