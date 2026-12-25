@@ -4,7 +4,8 @@
 //! `screenshot 0`, `3` or `10` (our own shell alone, known by its process),
 //! `layout next`, `stay-awake on` or `off` (our own shell alone when we started one; held while the asker runs),
 //! `text-scale 1.25` (the text size of quick settings), or an accessibility switch (`sticky-keys on`, `magnifier in`,
-//! `colour-filter next`, see `access::Change`). Those change what the keys and the settings change, nothing else. The
+//! `colour-filter next`, see `access::Change`), `tablet on`, `off`, `auto` or `toggle`. Those change what the keys and
+//! the settings change, nothing else. The
 //! compositor writes the night light state and whether
 //! the screen is locked back to files there (`on` or `off`), and the keyboard layout in use (`layout_text`), which the
 //! shell reads. Only programs of this person can reach the directory. The shell's side is `shell-services/src/control.rs`:
@@ -26,7 +27,7 @@ use smithay::{
     utils::IsAlive,
 };
 
-use crate::{access, shots, state::State, text_size, thumbs};
+use crate::{access, shots, state::State, tablet, text_size, thumbs};
 
 /// Windows listed as asking for attention, and the longest program id or title written. The shell caps the same way
 /// (`shell_model::marks`).
@@ -70,6 +71,8 @@ pub enum Request {
     StayAwake(bool),
     /// Animations on or off, as the accessibility page has them (kept for the next start).
     Animations(bool),
+    /// Tablet mode on, off, the other way, or as the settings and the lid switch say.
+    Tablet(tablet::Ask),
 }
 
 /// A request line, or None when it is not one.
@@ -95,6 +98,10 @@ pub fn parse(line: &str) -> Option<Request> {
     if first == "text-scale" {
         let factor: f64 = words.next()?.parse().ok()?;
         return (words.next().is_none() && text_size::usable(factor)).then_some(Request::TextScale(factor));
+    }
+    if first == "tablet" {
+        let ask = tablet::Ask::parse(words.next()?)?;
+        return words.next().is_none().then_some(Request::Tablet(ask));
     }
     let request = match (first, words.next()?) {
         ("night-light", "on") => Request::NightLight(Some(true)),
@@ -209,6 +216,7 @@ impl State {
                 self.animations_hand = Some(on);
                 self.remember_access(crate::access_memory::Pick::Animations);
             }
+            Request::Tablet(ask) => self.tablet.ask(ask),
             // taken where the sender is known (`listen_control`)
             Request::StayAwake(_) => {}
         }
@@ -279,6 +287,33 @@ impl State {
         if self.locked_written != Some(on) {
             self.locked_written = Some(on);
             self.write_state("zohara-locked", on);
+        }
+    }
+
+    /// Called every round: what the shell may say on the lock screen about notifications (`count`, `programs` or `off`).
+    pub fn sync_lock_mode_file(&mut self) {
+        let mode = self.config.lock.notifications.clone();
+        if self.lock_mode_written.as_deref() != Some(mode.as_str()) {
+            self.write_file("zohara-lock-notifications", &format!("{mode}\n"));
+            self.lock_mode_written = Some(mode);
+        }
+    }
+
+    /// Called every round (and before the lock program starts): the lock screen's settings (`lock_settings`).
+    pub fn sync_lock_settings_file(&mut self) {
+        let lock = &self.config.lock;
+        let text = crate::lock_settings::LockSettings {
+            power: lock.power,
+            media: crate::lock_settings::Media::parse(&lock.media).unwrap_or_default(),
+            animations: self.animations_on(),
+            notifications: lock.notifications.clone(),
+            message: lock.message.clone(),
+            wallpaper: self.chosen_wallpaper().map(|w| w.trim().to_owned()).unwrap_or_default(),
+        }
+        .render();
+        if self.lock_settings_written.as_deref() != Some(text.as_str()) {
+            self.write_file("zohara-lock-settings", &text);
+            self.lock_settings_written = Some(text);
         }
     }
 
