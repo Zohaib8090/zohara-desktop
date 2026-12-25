@@ -38,10 +38,10 @@ build() {
 
 check() {
     cd "$startdir/../../compositor"
-    CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked --features drm --bin zohara-session
-    CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked -p zohara-lock -p zohara-lock-sys
+    CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked --no-fail-fast --features drm --bin zohara-session
+    CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked --no-fail-fast -p zohara-lock -p zohara-lock-sys
     cd "$startdir/../.."
-    CARGO_TARGET_DIR="$srcdir/target-shell" cargo test --release --locked --workspace
+    CARGO_TARGET_DIR="$srcdir/target-shell" cargo test --release --locked --no-fail-fast --workspace
 }
 
 package() {
