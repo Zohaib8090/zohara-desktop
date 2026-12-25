@@ -316,6 +316,8 @@ pub enum PartSpec {
         #[serde(default = "default_true")]
         show_count: bool,
     },
+    /// The removable drives (USB sticks and cards): a button with a card, shown only while one is plugged in.
+    Drives,
     Workspaces {
         #[serde(default = "default_true")]
         show_names: bool,
@@ -375,6 +377,7 @@ pub const PART_NAMES: &[&str] = &[
     "battery",
     "media",
     "notifications",
+    "drives",
     "workspaces",
     "window-title",
     "app-menu",
@@ -406,6 +409,7 @@ impl PartSpec {
             Self::Battery { .. } => "battery",
             Self::Media { .. } => "media",
             Self::Notifications { .. } => "notifications",
+            Self::Drives => "drives",
             Self::Workspaces { .. } => "workspaces",
             Self::WindowTitle { .. } => "window-title",
             Self::AppMenu => "app-menu",
@@ -419,6 +423,22 @@ impl PartSpec {
             Self::SystemMonitor { .. } => "system-monitor",
         }
     }
+}
+
+/// The bars as they are built: a preset saved before the drive button existed has no `drives` part, so one is put after
+/// the first status button. It shows only while a drive is plugged in. A preset that places it itself is left as it is.
+pub fn with_drive_button(bars: &[BarConfig]) -> Vec<BarConfig> {
+    let mut bars = bars.to_vec();
+    if bars.iter().any(|b| b.part.contains(&PartSpec::Drives)) {
+        return bars;
+    }
+    for bar in &mut bars {
+        if let Some(at) = bar.part.iter().position(|p| matches!(p, PartSpec::QuickSettings { .. })) {
+            bar.part.insert(at + 1, PartSpec::Drives);
+            break;
+        }
+    }
+    bars
 }
 
 fn default_true() -> bool {
@@ -435,4 +455,40 @@ pub struct LauncherConfig {
     pub style: String,
     pub width: u16,
     pub recommended: bool,
+}
+
+#[cfg(test)]
+mod drive_button_tests {
+    use super::*;
+
+    fn bar(part: Vec<PartSpec>) -> BarConfig {
+        BarConfig {
+            id: "b".into(),
+            screen: BarScreen::Primary,
+            edge: Edge::Bottom,
+            size: 48,
+            length: BarLength::Fill,
+            align: BarAlign::Center,
+            floating: false,
+            margin: 0,
+            visibility: BarVisibility::Always,
+            part,
+            sizes: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_saved_preset_without_the_drive_button_gets_one_by_the_status_button() {
+        let status = PartSpec::QuickSettings { compact: false };
+        let built = with_drive_button(&[bar(vec![status.clone()]), bar(vec![status.clone()])]);
+        assert_eq!(built[0].part, vec![status.clone(), PartSpec::Drives]);
+        assert_eq!(built[1].part, vec![status.clone()], "one is enough");
+        // placed by the preset itself, or no status button: left as it is
+        let own = [bar(vec![PartSpec::Drives, status])];
+        assert_eq!(with_drive_button(&own), own.to_vec());
+        let none = [bar(vec![PartSpec::Drives])];
+        assert_eq!(with_drive_button(&none), none.to_vec());
+        let plain = [bar(vec![PartSpec::AppMenu])];
+        assert_eq!(with_drive_button(&plain), plain.to_vec());
+    }
 }
