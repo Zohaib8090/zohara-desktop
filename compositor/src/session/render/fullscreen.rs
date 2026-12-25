@@ -20,6 +20,12 @@ where
 {
     let scale = Scale::from(screen.scale);
     super::desktop::layers(renderer, state, screen, &[Layer::Overlay], out);
+    // the small windows stay over it
+    for small in state.space.elements().rev().filter(|w| *w != window && crate::windows::is_pip(w)) {
+        let Some(at) = state.space.element_location(small) else { continue };
+        let look = crate::animation::Look { alpha: crate::windows::opacity_of(small), ..crate::animation::Look::RESTING };
+        super::desktop::push_away(renderer, state, small, screen, at, look, out);
+    }
     if let Some(at) = state.space.element_location(window) {
         let at = at - window.geometry().loc - screen.area.loc;
         let parts: Vec<WaylandSurfaceRenderElement<R>> = window.render_elements(renderer, at.to_physical_precise_round(scale), scale, 1.0);

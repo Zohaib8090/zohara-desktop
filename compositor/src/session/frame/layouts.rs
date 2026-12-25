@@ -213,7 +213,7 @@ impl State {
         if !self.config.windows.snap_layouts() || self.lock.locked || self.layouts.is_some() || self.switcher.is_some() || self.overview.is_some() {
             return;
         }
-        if self.pick.is_some() || self.displays.is_some() || self.window_menu.is_some() || self.key_move.is_some() {
+        if self.choosing() || self.displays.is_some() || self.window_menu.is_some() || self.key_move.is_some() {
             return;
         }
         // not while something is dragged, or a button is held on a frame

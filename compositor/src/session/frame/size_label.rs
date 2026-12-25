@@ -58,6 +58,22 @@ pub fn show_moving(state: &mut State, window: &Window) {
     }
 }
 
+/// The font of the compositor's own words, when one was found.
+pub fn font(state: &State) -> Option<&FontVec> {
+    state.frames.pictures.font.as_ref()
+}
+
+/// The colours of the size label: the box and the words.
+pub const LABEL: [u8; 3] = [28, 30, 38];
+pub const WORDS: [u8; 3] = [255, 255, 255];
+
+/// A picture of some words on a box of `bg`, the words in `fg`, and the picture's size in points.
+pub fn picture(font: &FontVec, words: &str, bg: [u8; 3], fg: [u8; 3]) -> (MemoryRenderBuffer, Size<i32, Logical>) {
+    let (pixels, (width, height)) = paint(font, words, bg, fg);
+    let picture = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (width, height), PICTURE_SCALE, Transform::Normal, None);
+    (picture, Size::from((width / PICTURE_SCALE, height / PICTURE_SCALE)))
+}
+
 fn write(state: &mut State, window: &Window, size: Size<i32, Logical>) {
     if size.w <= 0 || size.h <= 0 {
         return;
@@ -67,18 +83,12 @@ fn write(state: &mut State, window: &Window, size: Size<i32, Logical>) {
         return;
     }
     let Some(font) = state.frames.pictures.font.as_ref() else { return };
-    let (pixels, (width, height)) = paint(font, &words);
-    let picture = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (width, height), PICTURE_SCALE, Transform::Normal, None);
-    state.size_label = Some(SizeLabel {
-        window: window.clone(),
-        text: words,
-        picture,
-        size: Size::from((width / PICTURE_SCALE, height / PICTURE_SCALE)),
-    });
+    let (picture, size) = picture(font, &words, LABEL, WORDS);
+    state.size_label = Some(SizeLabel { window: window.clone(), text: words, picture, size });
 }
 
-/// The picture of some words on a dark label, in pixels: premultiplied, blue first, and the size in pixels.
-fn paint(font: &FontVec, words: &str) -> (Vec<u8>, (i32, i32)) {
+/// The picture of some words on a box, in pixels: premultiplied, blue first, and the size in pixels.
+fn paint(font: &FontVec, words: &str, bg: [u8; 3], fg: [u8; 3]) -> (Vec<u8>, (i32, i32)) {
     let size = PxScale::from(TEXT * PICTURE_SCALE as f32);
     let scaled = font.as_scaled(size);
     let letters: Vec<char> = words.chars().take(MOST_LETTERS).collect();
@@ -94,7 +104,7 @@ fn paint(font: &FontVec, words: &str) -> (Vec<u8>, (i32, i32)) {
     let mut pixels = vec![0u8; w as usize * h as usize * 4];
     for y in 0..h {
         for x in 0..w {
-            blend(&mut pixels, w, x, y, [28, 30, 38], 1.0);
+            blend(&mut pixels, w, x, y, bg, 1.0);
         }
     }
     let baseline = pad as f32 + scaled.ascent();
@@ -109,7 +119,7 @@ fn paint(font: &FontVec, words: &str) -> (Vec<u8>, (i32, i32)) {
         if let Some(outline) = font.outline_glyph(glyph) {
             let bounds = outline.px_bounds();
             outline.draw(|gx, gy, coverage| {
-                blend(&mut pixels, w, bounds.min.x as i32 + gx as i32, bounds.min.y as i32 + gy as i32, [255, 255, 255], coverage);
+                blend(&mut pixels, w, bounds.min.x as i32 + gx as i32, bounds.min.y as i32 + gy as i32, fg, coverage);
             });
         }
     }
@@ -150,7 +160,7 @@ mod tests {
     #[test]
     fn the_picture_is_a_whole_number_of_points_and_the_words_fit_in_it() {
         let Some(font) = crate::frame::picture::Pictures::new().font else { return };
-        let (pixels, (w, h)) = paint(&font, &text(Size::from((1920, 1080))));
+        let (pixels, (w, h)) = paint(&font, &text(Size::from((1920, 1080))), LABEL, WORDS);
         assert_eq!(pixels.len(), w as usize * h as usize * 4);
         assert!(w % PICTURE_SCALE == 0 && h % PICTURE_SCALE == 0 && w > 0 && h > 0);
         // every pixel is solid: the label is a dark box, not a see-through one

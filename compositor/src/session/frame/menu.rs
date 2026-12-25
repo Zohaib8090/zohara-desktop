@@ -32,10 +32,13 @@ use crate::{
 pub(super) const EDGE: i32 = 6;
 
 /// What the menu offers, top to bottom: entries of the button table.
-const ENTRIES: [&str; 10] = ["minimise", "maximise", "fullscreen", "snap-left", "snap-right", "move", "resize", "above", "all-desktops", "close"];
+const ENTRIES: [&str; 11] = ["minimise", "maximise", "fullscreen", "snap-left", "snap-right", "move", "resize", "above", "all-desktops", "small", "close"];
 
 /// Offered before "close" only while its window is not responding (see `unresponsive`).
 const FORCE_QUIT: &str = "force-quit";
+
+/// Offered only while its window is seen through (the wheel with Super and Ctrl, or a window rule).
+const FULL_OPACITY: &str = "full-opacity";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MenuMetrics {
@@ -75,12 +78,15 @@ fn placed(at: (i32, i32), metrics: &MenuMetrics, rows: i32, screen: Rectangle<i3
     Rectangle::new((x, y).into(), (w, h).into())
 }
 
-/// The rows of a menu, top to bottom: the usual ones, and Force quit before Close when it is offered.
-fn rows(force_quit: bool) -> Vec<&'static str> {
+/// The rows of a menu, top to bottom: the usual ones, and before Close "Full opacity" and Force quit when they are
+/// offered.
+fn rows(force_quit: bool, see_through: bool) -> Vec<&'static str> {
     let mut entries = ENTRIES.to_vec();
-    if force_quit {
-        let at = entries.iter().position(|n| *n == "close").unwrap_or(entries.len());
-        entries.insert(at, FORCE_QUIT);
+    for (name, offered) in [(FULL_OPACITY, see_through), (FORCE_QUIT, force_quit)] {
+        if offered {
+            let at = entries.iter().position(|n| *n == "close").unwrap_or(entries.len());
+            entries.insert(at, name);
+        }
     }
     entries
 }
@@ -163,6 +169,9 @@ impl WindowMenu {
             ("above", _) => "Keep above others",
             ("all-desktops", _) if windows::is_sticky(&self.window) => "Only this desktop",
             ("all-desktops", _) => "On all desktops",
+            ("small", _) if windows::is_pip(&self.window) => "Normal size",
+            ("small", _) => "Small, in the corner",
+            (FULL_OPACITY, _) => "Full opacity",
             (FORCE_QUIT, _) => "Force quit",
             _ => "Close",
         }).collect()
@@ -184,7 +193,7 @@ impl State {
             .or_else(|| self.output_for(&window).and_then(|o| self.space.output_geometry(&o)));
         let Some(screen) = screen else { return };
         let stuck = windows::is_not_responding(&window);
-        let entries = rows(stuck && self.force_quit_target(&window).is_some());
+        let entries = rows(stuck && self.force_quit_target(&window).is_some(), windows::opacity_of(&window) < 1.0);
         let area = placed((at.x.floor() as i32, at.y.floor() as i32), &self.frames.metrics.menu, entries.len() as i32, screen);
         self.window_menu = Some(WindowMenu { window, area, entries, stuck, selected: None, pressed: None, picture: RefCell::default() });
         self.cursor_status = CursorImageStatus::default_named();
@@ -289,6 +298,8 @@ impl State {
             "resize" => self.start_key_move(&window, keymove::Kind::Resize),
             "above" => self.set_above(&window, !windows::is_above(&window)),
             "all-desktops" => self.set_on_all_desktops(&window, !windows::is_sticky(&window)),
+            "small" => self.toggle_pip(&window),
+            FULL_OPACITY => windows::set_opacity(&window, 1.0),
             _ => {}
         }
         let Some(button): Option<&Button> = buttons::named(name) else {
@@ -468,15 +479,22 @@ mod tests {
         assert_eq!(MenuKey::of(Keysym::Escape), Some(MenuKey::Close));
         assert_eq!(MenuKey::of(Keysym::a), None);
         // every entry is a button there is, or one only the menu has
-        assert!(ENTRIES.iter().all(|n| buttons::named(n).is_some() || ["move", "resize", "above", "all-desktops"].contains(n)));
+        assert!(ENTRIES.iter().all(|n| buttons::named(n).is_some() || ["move", "resize", "above", "all-desktops", "small"].contains(n)));
         assert!(buttons::named(FORCE_QUIT).is_none(), "Force quit is the menu's own entry");
     }
 
     #[test]
+    fn full_opacity_is_a_row_only_for_a_window_seen_through() {
+        assert!(!rows(false, false).contains(&FULL_OPACITY));
+        let with = rows(true, true);
+        assert_eq!(&with[with.len() - 3..], [FULL_OPACITY, FORCE_QUIT, "close"]);
+    }
+
+    #[test]
     fn force_quit_is_a_row_only_when_offered_and_comes_before_close() {
-        assert_eq!(rows(false).len(), ENTRIES.len());
-        assert!(!rows(false).contains(&FORCE_QUIT));
-        let with = rows(true);
+        assert_eq!(rows(false, false).len(), ENTRIES.len());
+        assert!(!rows(false, false).contains(&FORCE_QUIT));
+        let with = rows(true, false);
         assert_eq!(with.len(), ENTRIES.len() + 1);
         assert_eq!(with[with.len() - 2..], [FORCE_QUIT, "close"]);
     }

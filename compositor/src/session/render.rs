@@ -216,7 +216,7 @@ where
     locate::draw(state, &screen, &mut out);
     // the shade and outline of a part of the screen being chosen
     if !state.lock.locked {
-        pick::draw(state, &screen, &mut out);
+        pick::draw(renderer, state, &screen, &mut out);
     }
     // the size of a window being resized: not in a capture, and never while locked
     if !state.lock.locked && !capture {
