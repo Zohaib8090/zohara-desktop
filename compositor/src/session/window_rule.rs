@@ -10,6 +10,7 @@
 //! "*" = { title = "*bank*", hide_from_capture = true }   # the name on the left is the program: "*" is any
 //! "mpv" = { opacity = 0.9, corner_radius = 0, animation = false, idle_inhibit = "fullscreen", on_all_desktops = true }
 //! "gimp" = { keep_aspect = true, no_border = true }   # resized in its proportions; no title bar, border or shadow from us
+//! "clock" = { pip = true }                            # opens small in a corner, above the others, on all desktops
 //! ```
 //!
 //! `blur = false` and `shadow = false` are accepted and change nothing: this compositor draws neither.
@@ -27,7 +28,7 @@ const MOST_SIDE: i64 = 16_384;
 /// Keys a table may hold. Others are named in the log.
 const KEYS: &[&str] = &[
     "app_id", "title", "start", "size", "position", "center", "desktop", "screen", "opacity", "blur", "shadow", "animation",
-    "corner_radius", "above", "on_all_desktops", "idle_inhibit", "hide_from_capture", "keep_aspect", "no_border",
+    "corner_radius", "above", "on_all_desktops", "idle_inhibit", "hide_from_capture", "keep_aspect", "no_border", "pip",
 ];
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -60,6 +61,8 @@ pub struct Rule {
     pub keep_aspect: bool,
     /// No title bar, border or shadow from the compositor: the program draws its own.
     pub no_border: bool,
+    /// Opens small in a corner, above the others and on all desktops (`pip`).
+    pub pip: bool,
 }
 
 impl Rule {
@@ -114,6 +117,7 @@ pub fn parse(key: &str, value: &toml::Value) -> Result<Rule, String> {
     rule.hide_from_capture = yes("hide_from_capture")?.unwrap_or(false);
     rule.keep_aspect = yes("keep_aspect")?.unwrap_or(false);
     rule.no_border = yes("no_border")?.unwrap_or(false);
+    rule.pip = yes("pip")?.unwrap_or(false);
     rule.animation = yes("animation")?;
     // nothing to change: neither is drawn
     yes("blur")?;
@@ -305,6 +309,7 @@ mod tests {
         assert!(r.keep_aspect && r.no_border);
         assert!(!parse("x", &table("{ title = \"a\", size = [1, 1] }")).unwrap().no_border, "off unless set");
         assert_eq!(parse("x", &table("{ opacity = 1 }")).unwrap().opacity, Some(1.0));
+        assert!(parse("x", &table("{ pip = true }")).unwrap().pip);
         assert!(parse("x", &table("{ center = true }")).unwrap().center, "no size needed");
     }
 

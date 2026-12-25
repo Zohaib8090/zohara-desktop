@@ -205,6 +205,10 @@ struct Placement {
     rule_at: Option<RuleAt>,
     /// Kept out of screenshots and recordings. Once set it stays for the window's life.
     hidden_from_capture: bool,
+    /// Small in a corner (`pip`).
+    pip: Option<crate::pip::Pip>,
+    /// A rule asked for it to open small (`pip = true`).
+    wants_pip: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -222,9 +226,41 @@ struct RuleLook {
 /// A rule's place for a window: its top left corner, from the usable area's, or `None` for the middle.
 type RuleAt = Option<(i32, i32)>;
 
-/// How solid a rule wants the window, 1 when no rule says.
+/// How solid the window is drawn: as a rule or the person wants it, 1 when neither says.
 pub fn opacity_of(window: &Window) -> f32 {
     placement(window).look.opacity.unwrap_or(1.0)
+}
+
+/// The least a window can be seen.
+pub const LEAST_OPACITY: f32 = 0.2;
+
+pub fn set_opacity(window: &Window, opacity: f32) {
+    placement(window).look.opacity = Some(opacity.clamp(LEAST_OPACITY, 1.0));
+}
+
+/// The opacity after the wheel turned `notches` (down is positive, and lets more through).
+pub fn wheeled(opacity: f32, notches: f64) -> f32 {
+    ((f64::from(opacity) - 0.1 * notches).clamp(f64::from(LEAST_OPACITY), 1.0)) as f32
+}
+
+pub fn pip_of(window: &Window) -> Option<crate::pip::Pip> {
+    placement(window).pip.clone()
+}
+
+pub fn set_pip(window: &Window, pip: Option<crate::pip::Pip>) {
+    placement(window).pip = pip;
+}
+
+pub fn is_pip(window: &Window) -> bool {
+    placement(window).pip.is_some()
+}
+
+/// The place and size a maximised or full-screen window is to go back to.
+pub fn keep_restore(window: &Window, rect: Rectangle<i32, Logical>) {
+    let mut p = placement(window);
+    if p.mode != Mode::Normal {
+        p.restore = Some(rect);
+    }
 }
 
 pub fn set_by_tablet(window: &Window, on: bool) {
@@ -713,7 +749,7 @@ impl State {
         window.and_then(|w| self.output_for(&w)).or_else(|| self.output_at(self.pointer_location))
     }
 
-    fn output_at(&self, pos: Point<f64, Logical>) -> Option<Output> {
+    pub(crate) fn output_at(&self, pos: Point<f64, Logical>) -> Option<Output> {
         self.space.outputs().find(|o| self.space.output_geometry(o).is_some_and(|g| g.to_f64().contains(pos))).cloned()
     }
 
@@ -734,7 +770,8 @@ impl State {
         // a window kept above others gives way to a full-screen one until it is the one in use
         let focused = self.focused_window();
         let top = self.space.elements().rev().find(|w| {
-            self.space.element_geometry(w).is_some_and(|g| g.overlaps(geo)) && (!is_above(w) || mode(w) == Mode::Fullscreen || focused.as_ref() == Some(*w))
+            // a small window over a full-screen one leaves it full screen, also while it is used
+            !is_pip(w) && self.space.element_geometry(w).is_some_and(|g| g.overlaps(geo)) && (!is_above(w) || mode(w) == Mode::Fullscreen || focused.as_ref() == Some(*w))
         })?;
         (mode(top) == Mode::Fullscreen && self.output_for(top).as_ref() == Some(output)).then(|| top.clone())
     }
@@ -769,7 +806,8 @@ impl State {
         }
         // from the front: a window's own surfaces (its menus reach over its frame), then its frame
         let candidates: Vec<&Window> = match &full {
-            Some(w) => vec![w],
+            // the small windows stay over a full-screen one
+            Some(w) => self.space.elements().rev().filter(|p| is_pip(p)).chain([w]).collect(),
             None => self.space.elements().rev().collect(),
         };
         for window in candidates {
@@ -915,9 +953,17 @@ impl State {
         self.space.elements().find(|w| is_modal(w) && self.parent_window(w).as_ref() == Some(window)).cloned()
     }
 
-    /// Whether a window is dimmed behind a modal dialog open over it (`dim_parent`): its body, title bar and border.
-    pub fn dims_parent(&self, window: &Window) -> bool {
-        self.config.appearance.dim_parent && self.modal_child_of(window).is_some()
+    /// Whether a window is dimmed, its body, title bar and border: behind a modal dialog open over it (`dim_parent`), or
+    /// as one not in use (`dim_inactive`). A small window in a corner is not dimmed for being unused.
+    pub fn dims(&self, window: &Window) -> bool {
+        let look = &self.config.appearance;
+        look.dim_parent && self.modal_child_of(window).is_some()
+            || look.dim_inactive && !is_pip(window) && self.window_in_use().is_some_and(|used| used != *window)
+    }
+
+    /// The window in use: the one with the keyboard, or, while a panel has it, the one that had it last.
+    fn window_in_use(&self) -> Option<Window> {
+        self.focused_window().or_else(|| self.space.elements().max_by_key(|w| placement(w).used).cloned())
     }
 
     /// Whether a window is down with a minimised window it is a dialog of (however deep): it comes back with that one,
@@ -1367,6 +1413,11 @@ impl State {
 
     /// Shows, or takes away, the outline of where the dragged window would land.
     pub fn show_drop(&mut self, window: &Window, from: Point<f64, Logical>, at: Point<f64, Logical>, finger: bool) {
+        // a small window snaps nowhere: it goes to a corner when let go
+        if is_pip(window) {
+            self.pip_dragged(at);
+            return;
+        }
         // the layouts bar at the top, while the window is dragged there
         self.layout_bar = match self.drop_begins(window, from, at) {
             true => self.output_at(at).and_then(|output| self.bar_strip(window, &output, at)),
@@ -1388,6 +1439,9 @@ impl State {
     pub fn dropped_window(&mut self, window: &Window, from: Point<f64, Logical>, at: Point<f64, Logical>, finger: bool) {
         self.snap_hint.set(None);
         self.layout_bar = None;
+        if is_pip(window) {
+            return self.pip_dropped(window, at);
+        }
         match self.drop_target(window, from, at, finger) {
             Some((DropAt::Part(side), _)) => self.snap(window, side),
             Some((DropAt::Zone(zone, layout), _)) => {
@@ -1397,6 +1451,18 @@ impl State {
             Some((DropAt::Whole, _)) => self.maximize(window),
             None => {}
         }
+    }
+
+    /// An ordinary window of this size, out of any maximised, snapped, stretched or full-screen state.
+    pub(crate) fn put_normal(&mut self, window: &Window, size: Size<i32, Logical>) {
+        {
+            let mut p = placement(window);
+            p.mode = Mode::Normal;
+            p.restore = None;
+            p.stretched = None;
+            p.by_tablet = false;
+        }
+        configure(window, Mode::Normal, Some(size));
     }
 
     /// Puts a window back as it was before it was maximised or made full screen.
@@ -1579,6 +1645,7 @@ impl State {
             keep_aspect: rule.keep_aspect,
             no_border: rule.no_border,
         };
+        placement(window).wants_pip = rule.pip;
         // no frame of ours: the program draws its own, from the first configure on
         if rule.no_border {
             self.let_program_frame(&toplevel);
@@ -1720,6 +1787,8 @@ impl State {
             return;
         }
         let rect = match mode(window) {
+            // a small window's own size is the one it had before
+            Mode::Normal if is_pip(window) => pip_of(window).map_or(now, |p| p.before),
             Mode::Normal => now,
             _ => restore_of(window).filter(|r| r.size.w > 0 && r.size.h > 0).unwrap_or(now),
         };
@@ -1756,6 +1825,16 @@ impl State {
             p.placed = true;
             p.rule_at.take()
         };
+        // once its size is known, a window that is to be small goes to its corner: a rule's, or a program's own
+        // picture-in-picture by its title. Never a dialog: it is placed over its parent as ever
+        let dialog = window.toplevel().is_some_and(|t| t.parent().is_some());
+        if let Some(output) = self.output_for(window).filter(|_| !dialog) {
+            let room = self.usable(&output).size;
+            let asked = window.toplevel().is_some_and(|t| crate::pip::asks(&title_of(t.wl_surface()), size, room));
+            if asked || std::mem::take(&mut placement(window).wants_pip) {
+                return self.enter_pip(window);
+            }
+        }
         if let Some(at) = rule_at {
             if let Some(output) = self.output_for(window) {
                 let area = self.insets(window, Mode::Normal).inside(self.usable(&output));
@@ -1772,7 +1851,6 @@ impl State {
         let Some(output) = self.output_for(window) else { return };
         let area = self.insets(window, Mode::Normal).inside(self.usable(&output));
         // `place = "center"`: a window of its own, not a dialog, goes to the middle of its screen
-        let dialog = window.toplevel().is_some_and(|t| t.parent().is_some());
         if self.config.windows.place == crate::config::Place::Center && !dialog && !placement(window).remembered {
             self.space.relocate_element(window, centred_in(area, size));
         }
@@ -2064,6 +2142,15 @@ mod tests {
 #[cfg(test)]
 mod chain_tests {
     use super::{above_in_line, below, comes_back_with, follow};
+
+    #[test]
+    fn the_wheel_steps_a_tenth_and_stops_at_a_fifth_and_at_solid() {
+        use super::wheeled;
+        assert!((wheeled(1.0, 1.0) - 0.9).abs() < 1e-6);
+        assert!((wheeled(0.5, -1.0) - 0.6).abs() < 1e-6);
+        assert_eq!(wheeled(0.25, 3.0), 0.2);
+        assert_eq!(wheeled(0.95, -2.0), 1.0);
+    }
 
     #[test]
     fn only_a_window_down_with_its_parent_has_no_card_of_its_own() {
