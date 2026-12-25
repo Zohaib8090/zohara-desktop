@@ -1,5 +1,6 @@
 # session: start-zshell.sh
 # env: ZOHARA_LEDS_DIR=/tmp/fakeleds
+# env: ZOHARA_BACKLIGHT_DIR=/tmp/nobacklight
 # Quick settings, second round, with stand-ins from guest/fake-devices.py: a Bluetooth adapter with two paired devices and
 # one that is not, a music player, a microphone that records, and a keyboard light folder. The controls are clicked and
 # what reaches the stand-ins is read from their logs. The panel grows upwards, so its lower rows are at fixed places.
@@ -19,6 +20,9 @@ def ask(words):
 def click(x, y, wait=2):
     vm.move(x, y); nap(0.4); button(True); nap(0.1); button(False); nap(wait)
 source = sh(RT + 'pactl get-default-source').strip()
+# A folder with a light that says nothing: no brightness slider, neither the backlight's nor (the VM has no backlight)
+# the software one, so the rows stand where the clicks expect them.
+sh('mkdir -p /tmp/nobacklight/none')
 try:
     sh('mkdir -p /tmp/fakeleds/asus::kbd_backlight && echo 1 > /tmp/fakeleds/asus::kbd_backlight/brightness && echo 3 > /tmp/fakeleds/asus::kbd_backlight/max_brightness')
     # the real service starts by itself when an adapter appears, and would take the name

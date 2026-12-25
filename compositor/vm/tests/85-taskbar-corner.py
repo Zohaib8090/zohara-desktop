@@ -38,7 +38,7 @@ try:
     sh('cat > /tmp/wmtest/conf/desktop.toml', with_status.encode()); nap(7)
     sh(RT + 'wpctl set-mute @DEFAULT_AUDIO_SINK@ 0; wpctl set-volume @DEFAULT_AUDIO_SINK@ 40%')
     found = None
-    for x in range(1210, 1040, -6):
+    for x in range(1190, 1020, -6):
         click_at(x, 'middle')
         if '[MUTED]' in volume():
             # the right edge was found: the middle of the picture is a little further left
@@ -66,7 +66,7 @@ try:
         picture('853-moon-gone')
         check("without do not disturb it is as before", crop('850-before', area) == crop('853-moon-gone', area), 'moon or count stayed')
     # the pictures beside the clock stand still while its seconds pass
-    strip = '90x40+1090+756'
+    strip = '90x40+1070+756'
     vm.move(600, 300); nap(2); still = []
     for n in range(4):
         shot(f'856-still-{n}'); still.append(crop(f'856-still-{n}', strip)); nap(1.1)
