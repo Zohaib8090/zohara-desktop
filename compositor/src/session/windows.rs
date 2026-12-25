@@ -1779,11 +1779,18 @@ impl State {
                 mark.set(crate::animation::Arrival::Since(std::time::Instant::now()));
             }
         }
-        if appeared && layer.layer() == Layer::Overlay && layer.can_receive_keyboard_focus() {
+        let overlay = layer.layer() == Layer::Overlay;
+        if appeared && takes_keyboard_on_sight(overlay, layer.can_receive_keyboard_focus(), layer.namespace(), self.of_our_shell(&layer)) {
             self.close_menu_unless(Some(surface));
             let keyboard = self.seat.get_keyboard().unwrap();
             keyboard.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
         }
+    }
+
+    /// Whether a surface is one of the shell we started. Any program can give its surface any name.
+    fn of_our_shell(&self, layer: &smithay::desktop::LayerSurface) -> bool {
+        let client = layer.wl_surface().client().and_then(|c| c.get_credentials(&self.display_handle).ok());
+        client.and_then(|c| u32::try_from(c.pid).ok()).is_some_and(|pid| self.shell.pid() == Some(pid))
     }
 
     /// A shell surface that asks for the whole keyboard (a launcher, a menu), topmost first.
@@ -1836,8 +1843,23 @@ impl State {
     }
 }
 
+/// A menu or launcher gets the keyboard as it appears. Our shell's notification pop-ups do not, though they can have
+/// it: their reply box takes it only when the person clicks. Another program's surface of that name is like any other.
+fn takes_keyboard_on_sight(overlay: bool, can_take: bool, namespace: &str, ours: bool) -> bool {
+    overlay && can_take && !(ours && namespace == "zohara-notifications")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_notification_does_not_take_the_keyboard_by_appearing() {
+        assert!(super::takes_keyboard_on_sight(true, true, "zohara-menu", true));
+        assert!(!super::takes_keyboard_on_sight(true, true, "zohara-notifications", true));
+        assert!(super::takes_keyboard_on_sight(true, true, "zohara-notifications", false), "the name alone is nothing");
+        assert!(!super::takes_keyboard_on_sight(false, true, "zohara-menu", true));
+        assert!(!super::takes_keyboard_on_sight(true, false, "zohara-menu", false));
+    }
+
     #[test]
     fn a_stretch_keeps_its_width_and_takes_the_height_of_the_screen() {
         let inner: Rectangle<i32, Logical> = Rectangle::new((0, 32).into(), (1280, 768).into());
