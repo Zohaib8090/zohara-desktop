@@ -144,13 +144,15 @@ pub enum Shot {
 }
 
 impl Shot {
-    /// The way `grim` is told what to take.
-    fn args(&self) -> Vec<String> {
+    /// The way `grim` is told what to take, and whether the pointer is in it (`-c`).
+    fn args(&self, pointer: bool) -> Vec<String> {
+        let mut args: Vec<String> = if pointer { vec!["-c".into()] } else { Vec::new() };
         match self {
-            Shot::Screen => Vec::new(),
-            Shot::Part(r) => vec!["-g".into(), geometry(*r)],
-            Shot::Window(ident) => vec!["-T".into(), ident.clone()],
+            Shot::Screen => {}
+            Shot::Part(r) => args.extend(["-g".into(), geometry(*r)]),
+            Shot::Window(ident) => args.extend(["-T".into(), ident.clone()]),
         }
+        args
     }
 }
 
@@ -215,13 +217,14 @@ impl State {
     /// screen is not handed to anything else. It cannot be set in the settings file, which any program of this person
     /// could write.
     /// The second value: whether the command passes the connection on itself (the built-in script does).
-    pub fn screenshot_command(&self, shot: &Shot) -> (Command, bool) {
+    pub fn screenshot_command(&self, shot: &Shot, pointer: bool) -> (Command, bool) {
         let own = std::env::var("ZOHARA_SCREENSHOT").ok();
         let mut words = own.as_deref().unwrap_or_default().split_whitespace();
         if let Some(program) = words.next() {
             let mut c = Command::new(program);
             c.args(words);
             // a program of one's own finds what was chosen in these
+            c.env("ZOHARA_POINTER", if pointer { "1" } else { "0" });
             match shot {
                 Shot::Screen => {}
                 Shot::Part(r) => {
@@ -244,7 +247,7 @@ impl State {
         };
         let flag = |on: bool| if on { "1" } else { "0" };
         let mut c = Command::new("sh");
-        c.arg("-c").arg(SCRIPT).arg("sh").args(shot.args()).stdout(Stdio::piped());
+        c.arg("-c").arg(SCRIPT).arg("sh").args(shot.args(pointer)).stdout(Stdio::piped());
         c.env("ZOHARA_DISPLAY", &self.socket_name)
             .env("ZOHARA_DIR", chosen.as_ref().unwrap_or(&usual))
             .env("ZOHARA_FALLBACK", &usual)
@@ -262,7 +265,7 @@ impl State {
 
     /// Sends the running shell a line. Sent by this process itself: the shell takes a report of a picture from nobody
     /// else. Never waits for a shell that does not read.
-    fn tell_shell(&self, line: &[u8]) {
+    pub(crate) fn tell_shell(&self, line: &[u8]) {
         let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else { return };
         let Some(display) = Path::new(&self.socket_name).file_name() else { return };
         let mut name = std::ffi::OsString::from("zohara-shell-");
@@ -319,7 +322,7 @@ impl State {
     }
 
     /// Tells the shell that there is no picture, and why.
-    fn say_no_screenshot(&mut self, why: &str) {
+    pub(crate) fn say_no_screenshot(&mut self, why: &str) {
         eprintln!("zohara-session: no screenshot: {why}");
         self.tell_shell(&failed_line(why));
     }
@@ -351,10 +354,15 @@ impl State {
 
     /// Takes a picture now. Not behind the lock.
     pub fn take_screenshot(&mut self, shot: &Shot) {
+        self.take_screenshot_with(shot, false);
+    }
+
+    /// A picture of `shot`, with the pointer in it or not.
+    pub fn take_screenshot_with(&mut self, shot: &Shot, pointer: bool) {
         if self.lock.locked {
             return;
         }
-        let (command, names_socket) = self.screenshot_command(shot);
+        let (command, names_socket) = self.screenshot_command(shot, pointer);
         if let Some(said) = self.spawn_with_capture(command, names_socket) {
             self.await_report(said);
         }
@@ -431,10 +439,12 @@ mod tests {
 
     #[test]
     fn grim_is_told_what_to_take() {
-        assert!(Shot::Screen.args().is_empty());
+        assert!(Shot::Screen.args(false).is_empty());
+        assert_eq!(Shot::Screen.args(true), ["-c"]);
         let part = Rectangle::new((10, 20).into(), (30, 40).into());
-        assert_eq!(Shot::Part(part).args(), ["-g", "10,20 30x40"]);
-        assert_eq!(Shot::Window("abc".into()).args(), ["-T", "abc"]);
+        assert_eq!(Shot::Part(part).args(false), ["-g", "10,20 30x40"]);
+        assert_eq!(Shot::Part(part).args(true), ["-c", "-g", "10,20 30x40"]);
+        assert_eq!(Shot::Window("abc".into()).args(false), ["-T", "abc"]);
     }
 
     #[test]

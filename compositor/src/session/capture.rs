@@ -2,12 +2,15 @@
 //! may read the screen: they get a private connection. `ZOHARA_ALLOW_CAPTURE=1` opens it to every program, for testing
 //! or for a screen-sharing portal the person chose to run.
 
-use std::{os::fd::OwnedFd, os::unix::net::UnixStream, process::Stdio, sync::{Arc, atomic::Ordering}};
+use std::{os::fd::OwnedFd, os::unix::net::UnixStream, process::Stdio, sync::{Arc, atomic::Ordering}, time::{Duration, Instant}};
 
 use smithay::{
     desktop::Window,
     output::{Output, WeakOutput},
-    reexports::wayland_server::{Client, DisplayHandle, protocol::{wl_shm, wl_surface::WlSurface}},
+    reexports::{
+        calloop::timer::{TimeoutAction, Timer},
+        wayland_server::{Client, DisplayHandle, protocol::{wl_shm, wl_surface::WlSurface}},
+    },
     utils::{Buffer as BufferCoords, Physical, Scale, Size},
     wayland::{
         foreign_toplevel_list::ForeignToplevelHandle,
@@ -50,6 +53,8 @@ pub struct Capture {
     /// Kept while their programs want them: dropping one stops it.
     sessions: Vec<Session>,
     pub wanted: Vec<Wanted>,
+    /// The programs that read the screen lately, with when each was last seen (`held_readers`).
+    recent: Vec<(String, Instant)>,
 }
 
 fn may_capture(client: &Client) -> bool {
@@ -74,6 +79,7 @@ impl Capture {
             copy: ImageCopyCaptureState::new_with_filter::<State, _>(dh, may_capture_window),
             sessions: Vec::new(),
             wanted: Vec::new(),
+            recent: Vec::new(),
         }
     }
 
@@ -95,7 +101,102 @@ impl Capture {
     }
 }
 
+/// The most programs listed as reading the screen, and the longest name of one (the shell's privacy signs read the file).
+const MOST_READERS: usize = 16;
+const READER_NAME: usize = 40;
+
+/// How long a name stays listed after its last picture session: a screenshot's is over in a moment, and the shell reads
+/// the file only once a second.
+const READER_HOLD: Duration = Duration::from_secs(2);
+
+/// What a program that reads the screen is listed as; `None` for the shell's own connection. A connection of our own is
+/// a socket pair made here, so its process number is this program's and not the screenshot tool's: it is named by its job.
+fn reader_label(shell: bool, own_job: bool, comm: Option<String>) -> Option<String> {
+    if shell {
+        return None;
+    }
+    if own_job {
+        return Some("Screenshot".to_owned());
+    }
+    Some(comm.unwrap_or_else(|| "Program".to_owned()))
+}
+
+/// Notes who reads now and forgets those not seen for `READER_HOLD`; gives the names to list, the newest last.
+pub fn held_readers(recent: &mut Vec<(String, Instant)>, reading: &[String], now: Instant) -> Vec<String> {
+    for name in reading {
+        match recent.iter_mut().find(|(known, _)| known == name) {
+            Some(entry) => entry.1 = now,
+            None => recent.push((name.clone(), now)),
+        }
+    }
+    recent.retain(|(_, seen)| now.saturating_duration_since(*seen) < READER_HOLD);
+    // a program could come and go under ever new names
+    let extra = recent.len().saturating_sub(MOST_READERS);
+    recent.drain(..extra);
+    recent.iter().map(|(name, _)| name.clone()).collect()
+}
+
+/// The file the shell reads for the screen-reading sign: one program a line. Names are cleaned the same way the shell
+/// cleans them: a letter, a digit or one of a few signs stays, anything else is a space; repeats go. A name with nothing
+/// left is "Program": no name takes a program off the list.
+pub fn readers_text(names: &[String]) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    for name in names {
+        let clean: String = name
+            .chars()
+            .map(|c| if c.is_alphanumeric() || " -_.+()&:".contains(c) { c } else { ' ' })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(READER_NAME)
+            .collect();
+        let clean = if clean.is_empty() { "Program".to_owned() } else { clean };
+        if !kept.contains(&clean) {
+            kept.push(clean);
+        }
+        if kept.len() == MOST_READERS {
+            break;
+        }
+    }
+    kept.iter().map(|name| format!("{name}\n")).collect()
+}
+
 impl State {
+    /// The programs reading the screen now, one name for each program that holds a picture session. The shell's own
+    /// connection (its thumbnails) does not count.
+    pub fn screen_readers(&self) -> Vec<String> {
+        self.capture.sessions.iter().filter_map(|session| session.client()).filter_map(|client| self.reader_name(&client)).collect()
+    }
+
+    fn reader_name(&self, client: &Client) -> Option<String> {
+        let data = client.get_data::<ClientState>();
+        let pid = client.get_credentials(&self.display_handle).ok().map(|cred| cred.pid);
+        reader_label(
+            data.is_some_and(|d| d.shell.load(Ordering::Relaxed)),
+            data.is_some_and(|d| d.privileged),
+            pid.and_then(crate::unresponsive::comm_of),
+        )
+    }
+
+    /// The names to write for the shell: who reads now and who did a moment ago.
+    pub fn listed_readers(&mut self) -> Vec<String> {
+        let reading = self.screen_readers();
+        held_readers(&mut self.capture.recent, &reading, Instant::now())
+    }
+
+    /// A session began or ended: its program is noted at once, as both can happen between two rounds, and the loop is
+    /// woken when the hold is over so that the name goes.
+    fn note_reader(&mut self, client: Option<Client>) {
+        let Some(name) = client.and_then(|c| self.reader_name(&c)) else { return };
+        held_readers(&mut self.capture.recent, &[name], Instant::now());
+        let wake = Timer::from_duration(READER_HOLD + Duration::from_millis(100));
+        if let Err(e) = self.handle.insert_source(wake, |_, _, _| TimeoutAction::Drop) {
+            eprintln!("zohara-session: the screen-reader list may stay longer: {e}");
+        }
+    }
+
     /// The window with this surface and the size of its picture in pixels, also when it is minimised or on another
     /// desktop: its picture is drawn alone, so nothing that covers it is in it.
     pub fn window_to_picture(&self, surface: &WlSurface) -> Option<(Window, Scale<f64>, Size<i32, Physical>)> {
@@ -237,6 +338,7 @@ impl ImageCopyCaptureHandler for State {
     }
 
     fn new_session(&mut self, session: Session) {
+        self.note_reader(session.client());
         self.capture.sessions.push(session);
     }
 
@@ -256,6 +358,7 @@ impl ImageCopyCaptureHandler for State {
     }
 
     fn session_destroyed(&mut self, session: SessionRef) {
+        self.note_reader(session.client());
         self.capture.sessions.retain(|s| **s != session);
         self.capture.copy.cleanup();
     }
@@ -263,5 +366,49 @@ impl ImageCopyCaptureHandler for State {
     /// The program dropped a request before the picture was taken.
     fn frame_aborted(&mut self, frame: FrameRef) {
         self.capture.wanted.retain(|w| w.frame != frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{held_readers, reader_label, readers_text};
+
+    #[test]
+    fn our_own_screenshot_connection_is_not_named_after_the_session() {
+        let ours = Some("zohara-session".to_owned());
+        assert_eq!(reader_label(false, true, ours.clone()).as_deref(), Some("Screenshot"));
+        assert_eq!(reader_label(false, false, Some("obs".to_owned())).as_deref(), Some("obs"));
+        assert_eq!(reader_label(false, false, None).as_deref(), Some("Program"));
+        assert_eq!(reader_label(true, false, ours), None);
+    }
+
+    #[test]
+    fn a_short_reading_stays_listed_for_the_hold() {
+        let start = Instant::now();
+        let mut recent = Vec::new();
+        let grim = ["grim".to_owned()];
+        assert_eq!(held_readers(&mut recent, &grim, start), grim);
+        assert_eq!(held_readers(&mut recent, &[], start + Duration::from_millis(1900)), grim);
+        assert!(held_readers(&mut recent, &[], start + Duration::from_secs(2)).is_empty());
+        // ever new names do not grow the list
+        let many: Vec<String> = (0..40).map(|i| format!("P{i}")).collect();
+        assert_eq!(held_readers(&mut recent, &many, start).len(), 16);
+    }
+
+    #[test]
+    fn the_reader_file_is_one_clean_name_a_line() {
+        let names = ["Firefox".to_owned(), "a\"b;c".to_owned(), "Firefox".to_owned(), "\"\"".to_owned()];
+        assert_eq!(readers_text(&names), "Firefox\na b c\nProgram\n");
+        assert_eq!(readers_text(&[]), "");
+    }
+
+    #[test]
+    fn the_reader_file_is_bounded() {
+        let many: Vec<String> = (0..40).map(|i| format!("P{i}")).collect();
+        assert_eq!(readers_text(&many).lines().count(), 16);
+        let long = vec!["x".repeat(300)];
+        assert_eq!(readers_text(&long).trim_end().chars().count(), 40);
     }
 }
