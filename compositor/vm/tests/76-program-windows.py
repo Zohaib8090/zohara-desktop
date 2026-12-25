@@ -4,6 +4,7 @@
 # own (`win.py PROGA alone twin`); OTHER, ONE and TWO are another program. A quick Alt+` goes to PROGA's other window;
 # tapping grave twice with Alt held comes round to the window in use; Delete closes the chosen one.
 PANEL = (446, 384)   # inside the first row of a panel of two rows (see 64-switcher.py)
+# The rows are the list here too: `switcher = "list"`.
 def kdown(code, down):
     vm.qmp('input-send-event', {'events': [{'type': 'key', 'data': {'down': down, 'key': {'type': 'qcode', 'data': code}}}]}); nap(0.4)
 logs = lambda: sh('cat /tmp/wmtest/proga.log /tmp/wmtest/other.log 2>/dev/null').splitlines()
@@ -13,6 +14,7 @@ def active(window):
 in_use = lambda: (active('PROGA'), active('PROGA twin'))
 closed = lambda prefix: [l for l in logs() if l.startswith(prefix) and l.endswith('closed')]
 try:
+    sh('mkdir -p ~/.config/zohara && cat > ~/.config/zohara/compositor.toml', b'[windows]\nswitcher = "list"\n'); nap(3)
     nap(3)
     sh(ENV + " setsid python3 -u win.py OTHER > /tmp/wmtest/other.log 2>&1 < /dev/null &")
     nap(3)
@@ -35,6 +37,6 @@ try:
     check("and no window of another program", not closed('OTHER'), logs()[-6:])
 finally:
     kdown('alt', False)
-    sh('pkill -f "win[.]py PROGA"; pkill -f "win[.]py OTHER"')
+    sh('pkill -f "win[.]py PROGA"; pkill -f "win[.]py OTHER"; rm -f ~/.config/zohara/compositor.toml')
 errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3")
 check("the session still runs, with no panic", errs.strip() == '' and sh('pgrep -nx zohara-session').strip() != '', errs)

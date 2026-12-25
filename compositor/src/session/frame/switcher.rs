@@ -34,8 +34,9 @@ use smithay::{
 
 use super::menu::{EDGE, MenuMetrics, mark_at, mark_side, paint_marked};
 use super::overview::icon_element;
+use super::switcher_grid::{self, Grid, GridKept};
 use crate::{
-    config::Action,
+    config::{Action, SwitcherLook},
     render::{Drawn, Elements, Screen},
     state::State,
     toplevel_icon::icon_of,
@@ -44,6 +45,8 @@ use crate::{
 
 /// How long the held key must stay down before the panel comes up.
 pub const QUICK: Duration = Duration::from_millis(150);
+/// How long the choice must rest on a window before it is shown (thumbnails only).
+pub const PEEK_REST: Duration = Duration::from_millis(500);
 /// Rows shown at once; a longer list scrolls with the choice.
 const ROWS: usize = 10;
 
@@ -96,6 +99,9 @@ pub enum SwitcherKey {
     Confirm,
     /// Delete: closes the chosen window; the panel goes on with the others.
     Close,
+    /// Up and Down: a row of the thumbnails. The rows of the list and the other panels take them as Previous and Next.
+    Up,
+    Down,
 }
 
 impl SwitcherKey {
@@ -103,8 +109,10 @@ impl SwitcherKey {
     pub fn of(raw: u32, shift: bool) -> Option<Self> {
         Some(match raw {
             xkb::KEY_Tab if shift => Self::Previous,
-            xkb::KEY_Tab | xkb::KEY_Right | xkb::KEY_Down => Self::Next,
-            xkb::KEY_ISO_Left_Tab | xkb::KEY_Left | xkb::KEY_Up => Self::Previous,
+            xkb::KEY_Tab | xkb::KEY_Right => Self::Next,
+            xkb::KEY_ISO_Left_Tab | xkb::KEY_Left => Self::Previous,
+            xkb::KEY_Up => Self::Up,
+            xkb::KEY_Down => Self::Down,
             xkb::KEY_Escape => Self::Cancel,
             xkb::KEY_Return | xkb::KEY_KP_Enter => Self::Confirm,
             xkb::KEY_Delete | xkb::KEY_KP_Delete => Self::Close,
@@ -138,6 +146,24 @@ pub(super) struct PictureKey {
 /// The last picture of a panel, kept until its key changes.
 pub(super) type Kept = RefCell<Option<(PictureKey, MemoryRenderBuffer)>>;
 
+/// How long a choice has rested: each move of the choice starts a new rest, and only the one that is still current when
+/// its timer runs peeks at the window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Rest(u64);
+
+impl Rest {
+    /// A new rest, which takes the place of the one before.
+    pub fn start(&mut self) -> Rest {
+        self.0 = self.0.wrapping_add(1);
+        *self
+    }
+
+    /// Whether `armed` is the rest the choice is in now.
+    pub fn is_current(self, armed: Rest) -> bool {
+        self == armed
+    }
+}
+
 pub struct Switcher {
     id: u64,
     /// The key that holds it open; none for snap assist, which stays until it is closed.
@@ -147,13 +173,21 @@ pub struct Switcher {
     /// Snap assist: who had the keyboard when it opened. It goes when the keyboard goes elsewhere.
     focus: Option<WlSurface>,
     /// Most recently used first; the windows that closed have left it.
-    windows: Vec<Window>,
-    chosen: usize,
+    pub(super) windows: Vec<Window>,
+    pub(super) chosen: usize,
     /// Not until `QUICK` has passed: a quick press and release never shows the panel.
     shown: bool,
     /// The screen the panel is in the middle of, chosen when it opened.
     screen: Rectangle<i32, Logical>,
     picture: Kept,
+    /// The panel is the grid of thumbnails (`switcher_grid`), not the rows: the look is chosen by the settings, and snap
+    /// assist always has the rows.
+    thumbnails: bool,
+    /// Where the choice has rested since it last moved.
+    rest: Rest,
+    /// The window the choice rests on is shown: `self.peek` is set to it, and it is let go when the choice moves.
+    peeking: bool,
+    pub(super) grid_picture: GridKept,
 }
 
 /// Which window the panel shows as chosen after the chosen one (at `chosen`, of `len`) has been closed: the one before
@@ -240,6 +274,29 @@ impl Switcher {
         visible(self.windows.len(), self.chosen, ROWS)
     }
 
+    /// The grid of thumbnails, when the panel is one.
+    fn grid(&self) -> Option<Grid> {
+        self.thumbnails.then(|| switcher_grid::layout(self.screen, self.windows.len(), self.chosen))
+    }
+
+    /// The window the choice goes to on a key: a row up or down in the thumbnails, the rows' step otherwise.
+    fn moved(&self, key: SwitcherKey) -> usize {
+        let len = self.windows.len();
+        match self.grid() {
+            Some(grid) => switcher_grid::move_choice(len, grid.cols, self.chosen, key),
+            None => match key {
+                SwitcherKey::Up => step(len, self.chosen, SwitcherKey::Previous),
+                SwitcherKey::Down => step(len, self.chosen, SwitcherKey::Next),
+                _ => step(len, self.chosen, key),
+            },
+        }
+    }
+
+    /// The window the choice rests on, while the thumbnail shows it: it is drawn in front of the others.
+    pub fn peeked(&self) -> Option<&Window> {
+        if self.peeking { self.windows.get(self.chosen) } else { None }
+    }
+
     fn area(&self, metrics: MenuMetrics) -> Rectangle<i32, Logical> {
         panel(self.screen, metrics, self.windows.len().min(ROWS))
     }
@@ -304,7 +361,22 @@ impl State {
         let len = list.len();
         let chosen = step(len, 0, if backward { SwitcherKey::Previous } else { SwitcherKey::Next });
         let id = OPENED.fetch_add(1, Ordering::Relaxed);
-        self.switcher = Some(Switcher { id, held: Some(held), snap: None, focus: None, windows: list, chosen, shown: false, screen, picture: RefCell::default() });
+        let thumbnails = self.config.windows.switcher == SwitcherLook::Thumbnails;
+        self.switcher = Some(Switcher {
+            id,
+            held: Some(held),
+            snap: None,
+            focus: None,
+            windows: list,
+            chosen,
+            shown: false,
+            screen,
+            picture: RefCell::default(),
+            thumbnails,
+            rest: Rest::default(),
+            peeking: false,
+            grid_picture: GridKept::default(),
+        });
         let added = self.handle.insert_source(Timer::from_duration(QUICK), move |_, _, state| {
             if let Some(s) = state.switcher.as_mut().filter(|s| s.id == id) {
                 s.shown = true;
@@ -314,6 +386,7 @@ impl State {
         if let Err(e) = added {
             eprintln!("zohara-session: the window switcher will not show its panel: {e}");
         }
+        self.arm_peek();
         self.pointer_back();
     }
 
@@ -323,13 +396,43 @@ impl State {
             SwitcherKey::Cancel => {
                 self.close_switcher();
             }
-            SwitcherKey::Next | SwitcherKey::Previous => {
+            SwitcherKey::Next | SwitcherKey::Previous | SwitcherKey::Up | SwitcherKey::Down => {
                 if let Some(s) = self.switcher.as_mut() {
-                    s.chosen = step(s.windows.len(), s.chosen, key);
+                    s.chosen = s.moved(key);
                 }
+                self.arm_peek();
             }
             SwitcherKey::Confirm => self.finish_switcher(),
             SwitcherKey::Close => self.close_chosen(),
+        }
+    }
+
+    /// The choice moved, or the panel opened: the window that was peeked at is let go, and the one chosen is peeked at
+    /// when it has rested for `PEEK_REST`. Only the thumbnails peek, and only while the setting is on. A move starts a
+    /// new rest, so a timer from before does nothing.
+    fn arm_peek(&mut self) {
+        let on = self.config.windows.switcher_peek();
+        let Some(s) = self.switcher.as_mut() else { return };
+        if std::mem::take(&mut s.peeking) {
+            self.peek = None;
+        }
+        if !s.thumbnails || !on {
+            return;
+        }
+        let armed = s.rest.start();
+        let id = s.id;
+        let added = self.handle.insert_source(Timer::from_duration(PEEK_REST), move |_, _, state| {
+            if let Some(s) = state.switcher.as_mut().filter(|s| s.id == id && s.rest.is_current(armed)) {
+                let window = s.windows.get(s.chosen).filter(|w| w.alive() && !state.minimized.contains(*w)).cloned();
+                if let Some(surface) = window.and_then(|w| w.toplevel().map(|t| t.wl_surface().clone())) {
+                    state.peek = Some(surface);
+                    s.peeking = true;
+                }
+            }
+            TimeoutAction::Drop
+        });
+        if let Err(e) = added {
+            eprintln!("zohara-session: the window switcher will not peek: {e}");
         }
     }
 
@@ -347,6 +450,8 @@ impl State {
         windows::close(&window);
         if empty {
             self.close_switcher();
+        } else {
+            self.arm_peek();
         }
     }
 
@@ -354,6 +459,9 @@ impl State {
     /// both do this.
     pub fn finish_switcher(&mut self) {
         let Some(s) = self.switcher.take() else { return };
+        if s.peeking {
+            self.peek = None;
+        }
         if let Some(window) = s.windows.get(s.chosen).filter(|w| w.alive()).cloned() {
             match s.snap {
                 // in front and typed into, or it could land under another window and not be seen; then it takes
@@ -403,7 +511,22 @@ impl State {
         let screen = windows::zone_rect(usable, free, gap);
         let id = OPENED.fetch_add(1, Ordering::Relaxed);
         let snap = Some(Snap { zone: free, layout });
-        self.switcher = Some(Switcher { id, held: None, snap, focus: self.seat.get_keyboard().and_then(|k| k.current_focus()), windows: list, chosen: 0, shown: true, screen, picture: RefCell::default() });
+        let focus = self.seat.get_keyboard().and_then(|k| k.current_focus());
+        self.switcher = Some(Switcher {
+            id,
+            held: None,
+            snap,
+            focus,
+            windows: list,
+            chosen: 0,
+            shown: true,
+            screen,
+            picture: RefCell::default(),
+            thumbnails: false,
+            rest: Rest::default(),
+            peeking: false,
+            grid_picture: GridKept::default(),
+        });
         self.pointer_back();
     }
 
@@ -416,8 +539,9 @@ impl State {
 
     /// Closes the switcher and changes nothing. True when it was open.
     pub fn close_switcher(&mut self) -> bool {
-        if self.switcher.take().is_none() {
-            return false;
+        let Some(s) = self.switcher.take() else { return false };
+        if s.peeking {
+            self.peek = None;
         }
         self.pointer_back();
         true
@@ -441,12 +565,18 @@ impl State {
             return;
         }
         let (snap, space) = (s.snap.is_some(), &self.space);
+        let before = s.windows.len();
         s.windows.retain(|w| w.alive() && (!snap || space.element_location(w).is_some()));
+        let gone = s.windows.len() != before;
         if self.lock.locked || s.windows.is_empty() {
             self.close_switcher();
             return;
         }
         s.chosen = s.chosen.min(s.windows.len() - 1);
+        // the window peeked at may have gone: the choice is peeked at again
+        if gone {
+            self.arm_peek();
+        }
     }
 
     /// A pointer button while the switcher is open: a click on a row chooses it, one anywhere else gives up. True when
@@ -471,16 +601,25 @@ impl State {
         code_is_ours
     }
 
-    /// A finger put down while snap assist is open: a tap on a row chooses it. True when the finger is the panel's.
+    /// A finger put down while the switcher or snap assist is open: a tap on a row or a cell chooses it, as a click
+    /// does. True when the finger is the panel's. A finger before the panel came up counts as usual.
     pub fn switcher_touch(&mut self, at: Point<f64, Logical>) -> bool {
-        self.switcher.as_ref().is_some_and(|s| s.snap.is_some()) && self.switcher_press(at)
+        if self.switcher.as_ref().is_some_and(|s| !s.shown) {
+            self.close_switcher();
+            return false;
+        }
+        self.switcher_press(at)
     }
 
     /// A press on or beside the panel. True when no program is to get it.
     fn switcher_press(&mut self, at: Point<f64, Logical>) -> bool {
         let Some(s) = self.switcher.as_ref() else { return false };
         let snap = s.snap.is_some();
-        match press_at(s.area(self.frames.metrics.menu), self.frames.metrics.menu.row, s.range(), at) {
+        let press = match s.grid() {
+            Some(grid) => grid.press(at),
+            None => press_at(s.area(self.frames.metrics.menu), self.frames.metrics.menu.row, s.range(), at),
+        };
+        match press {
             Press::Row(i) => {
                 if let Some(s) = self.switcher.as_mut() {
                     s.chosen = i;
@@ -509,6 +648,10 @@ where
 {
     let Some(s) = &state.switcher else { return };
     if !s.shown {
+        return;
+    }
+    if let Some(grid) = s.grid() {
+        switcher_grid::draw(renderer, state, screen, out, s, &grid);
         return;
     }
     let area = s.area(state.frames.metrics.menu);
@@ -653,14 +796,24 @@ mod tests {
     }
 
     #[test]
+    fn only_the_last_rest_is_wanted() {
+        let mut rest = Rest::default();
+        let first = rest.start();
+        assert!(rest.is_current(first));
+        let second = rest.start();
+        assert!(!rest.is_current(first), "a move starts a new rest, and the old timer does nothing");
+        assert!(rest.is_current(second));
+    }
+
+    #[test]
     fn keys_and_held_keys_are_recognised() {
         assert_eq!(SwitcherKey::of(xkb::KEY_Tab, false), Some(SwitcherKey::Next));
         assert_eq!(SwitcherKey::of(xkb::KEY_Tab, true), Some(SwitcherKey::Previous));
         assert_eq!(SwitcherKey::of(xkb::KEY_ISO_Left_Tab, true), Some(SwitcherKey::Previous));
         assert_eq!(SwitcherKey::of(xkb::KEY_Left, false), Some(SwitcherKey::Previous));
-        assert_eq!(SwitcherKey::of(xkb::KEY_Up, false), Some(SwitcherKey::Previous));
+        assert_eq!(SwitcherKey::of(xkb::KEY_Up, false), Some(SwitcherKey::Up));
         assert_eq!(SwitcherKey::of(xkb::KEY_Right, false), Some(SwitcherKey::Next));
-        assert_eq!(SwitcherKey::of(xkb::KEY_Down, false), Some(SwitcherKey::Next));
+        assert_eq!(SwitcherKey::of(xkb::KEY_Down, false), Some(SwitcherKey::Down));
         assert_eq!(SwitcherKey::of(xkb::KEY_Escape, false), Some(SwitcherKey::Cancel));
         assert_eq!(SwitcherKey::of(xkb::KEY_Return, false), Some(SwitcherKey::Confirm));
         assert_eq!(SwitcherKey::of(xkb::KEY_KP_Enter, false), Some(SwitcherKey::Confirm));
