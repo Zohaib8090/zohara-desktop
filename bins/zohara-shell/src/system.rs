@@ -307,6 +307,10 @@ pub enum Toggle {
     Keyboard,
     /// The accessibility page of quick settings (Super+Ctrl+A).
     Accessibility,
+    /// The list of the shortcuts.
+    Shortcuts,
+    /// The USB drives.
+    Drives,
 }
 
 impl Toggle {
@@ -321,6 +325,8 @@ impl Toggle {
             "power-menu" => Self::PowerMenu,
             "keyboard" => Self::Keyboard,
             "accessibility" => Self::Accessibility,
+            "shortcuts" => Self::Shortcuts,
+            "drives" => Self::Drives,
             _ => return None,
         })
     }
@@ -336,6 +342,8 @@ impl Toggle {
             Self::PowerMenu => "power-menu",
             Self::Keyboard => "keyboard",
             Self::Accessibility => "accessibility",
+            Self::Shortcuts => "shortcuts",
+            Self::Drives => "drives",
         };
         format!("toggle {word}")
     }
@@ -724,6 +732,8 @@ mod tests {
             Toggle::PowerMenu,
             Toggle::Keyboard,
             Toggle::Accessibility,
+            Toggle::Shortcuts,
+            Toggle::Drives,
         ] {
             assert_eq!(Toggle::from_line(&toggle.to_line()), Some(toggle));
         }

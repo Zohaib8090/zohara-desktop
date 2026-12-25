@@ -38,6 +38,16 @@ impl Fit {
             _ => return None,
         })
     }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Fill => "fill",
+            Self::Fit => "fit",
+            Self::Stretch => "stretch",
+            Self::Center => "center",
+            Self::Tile => "tile",
+        }
+    }
 }
 
 /// `#rrggbb` as red, green, blue.
@@ -188,6 +198,15 @@ mod tests {
             }
         }
         assert!(arrange(&halves(3, 2), Fit::Fit, GROUND, (0, 5)).is_empty());
+    }
+
+    #[test]
+    fn the_words_are_the_settings_files_own() {
+        for fit in [Fit::Fill, Fit::Fit, Fit::Stretch, Fit::Center, Fit::Tile] {
+            assert_eq!(Fit::from_word(fit.word()), Some(fit));
+            assert_eq!(toml::Value::try_from(fit).unwrap().as_str(), Some(fit.word()));
+        }
+        assert_eq!(Fit::from_word("cover"), None);
     }
 
     #[test]

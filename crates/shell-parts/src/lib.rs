@@ -20,6 +20,7 @@ pub mod guard;
 pub mod nm_bus;
 pub mod polkit_bus;
 pub mod thumbs_bus;
+pub mod udisks_bus;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};

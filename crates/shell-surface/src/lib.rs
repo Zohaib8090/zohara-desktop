@@ -3,8 +3,10 @@
 pub mod admin;
 pub mod bar;
 mod blur_ffi;
+mod card;
 pub mod clipboard;
 mod clipboard_watch;
+pub mod drives;
 pub mod emoji;
 pub mod menu;
 pub mod notifications;
@@ -15,10 +17,13 @@ mod panel;
 pub mod power;
 pub mod quick;
 pub mod run;
+pub mod shortcuts;
 pub mod shot_card;
+pub mod wallpaper;
 
 pub use bar::{BarSurface, SurfaceEventCallback, SurfaceManager};
 pub use clipboard::ClipboardPanel;
+pub use drives::DrivesPanel;
 pub use emoji::EmojiPanel;
 pub use menu::StartMenuOverlay;
 pub use notifications::NotificationsUi;
@@ -26,6 +31,7 @@ pub use osd::Osd;
 pub use osk::Keyboard;
 pub use power::PowerMenu;
 pub use quick::QuickSettings;
+pub use shortcuts::ShortcutsPanel;
 pub use shot_card::ShotCard;
 
 use gdk4_wayland::prelude::*;

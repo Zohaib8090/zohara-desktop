@@ -13,9 +13,10 @@
 //!   --event-log <path>       Append shell events (one per line).
 //!   --taskbar <n>            Tells the running shell to start or show the nth program of the taskbar (1 to 9).
 //!   --toggle <what>          Tells the running shell to open or close start-menu, quick-settings, accessibility (the
-//!                            quick settings' accessibility page), notifications, clipboard, emoji, power-menu or
-//!                            keyboard (the compositor's keys use it), then leaves. close-pickers closes the pickers
+//!                            quick settings' accessibility page), notifications, clipboard, emoji, power-menu,
+//!                            shortcuts, drives or keyboard (the compositor's keys use it), then leaves. close-pickers closes the pickers
 //!                            when the screen locks.
+//!   --wallpaper              Opens the window that chooses the wallpaper, and leaves when it is closed.
 //!   --notice <caps|num> <on|off>
 //!                            Names Caps Lock or Num Lock on the screen (the compositor uses it), then leaves.
 //!   --ctl-fifo <path>        Named pipe accepting: apply <file>, undo, dump-geometry <file>, open, close, toggle,
@@ -24,6 +25,7 @@
 //!   --config-dir <path>      Override config directory (default: $XDG_CONFIG_HOME/zohara).
 
 mod admin_agent;
+mod settings_notice;
 mod sizes_entry;
 mod sound_player;
 mod system;
@@ -218,6 +220,15 @@ fn pinned_of(preset: &Preset) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Why the preset file is not used, in its reader's own words.
+fn preset_trouble(e: &preset::store::StoreError) -> String {
+    use preset::store::StoreError;
+    match e {
+        StoreError::Validation(why) | StoreError::Io(why) => why.clone(),
+        other => other.to_string(),
+    }
+}
+
 fn load_initial_preset(store: &PresetStore) -> Preset {
     match store.load_active() {
         Ok(Some(p)) => p,
@@ -267,6 +278,10 @@ fn main() {
     }
     if args.iter().any(|a| a == "--run") {
         shell_surface::run::run_dialog();
+        return;
+    }
+    if args.iter().any(|a| a == "--wallpaper") {
+        shell_surface::wallpaper::choose();
         return;
     }
     let config_dir = arg_val(&args, "--config-dir").unwrap_or_else(default_config_dir);
@@ -515,6 +530,30 @@ fn main() {
             power_cb,
         );
 
+        // Super+slash or Super+F1: the list of the shortcuts
+        let shortcuts = shell_surface::ShortcutsPanel::new(app, &initial_preset.look, cb.clone());
+        // the USB drives: from the desktop's menu, quick settings, or the notification when one is plugged in
+        let drives = shell_surface::DrivesPanel::new(
+            app,
+            &initial_preset.look,
+            first_edge(&initial_preset),
+            Rc::clone(&center),
+            cb.clone(),
+        );
+        {
+            let (any, show) = (Rc::clone(&drives), Rc::clone(&drives));
+            quick.set_drives(Rc::new(move || any.any()), Rc::new(move || show.open()));
+        }
+        // a settings file with a mistake in it: the compositor's, and the shell's own
+        if !test_mode {
+            settings_notice::watch(settings_notice::Teller::new(Rc::clone(&center), cb.clone()));
+        }
+        let own_settings = settings_notice::Teller::new(Rc::clone(&center), cb.clone());
+        own_settings.tell_own(
+            &store.borrow().active_path(),
+            store.borrow().load_active().as_ref().err().map(preset_trouble),
+        );
+
         // polkit's password dialog: only for the shell the compositor started, never under test
         if agent_here && !test_mode {
             admin_agent::start(app);
@@ -661,6 +700,8 @@ fn main() {
             let emoji_u = Rc::clone(&emoji);
             let power_u = Rc::clone(&power);
             let shots_u = Rc::clone(&shots);
+            let shortcuts_u = Rc::clone(&shortcuts);
+            let drives_u = Rc::clone(&drives);
             let sounds_u = Rc::clone(&sounds_on);
             let notice_settings = notice_settings.clone();
             move |p: &Preset| {
@@ -671,6 +712,8 @@ fn main() {
                 shots_u.apply(&p.look, first_edge(p));
                 clips_u.apply(&p.look, first_edge(p));
                 emoji_u.apply(&p.look);
+                shortcuts_u.apply(&p.look);
+                drives_u.apply(&p.look, first_edge(p));
                 apps_u.set_gpu_preferences(p.gpu.apps.clone());
                 sounds_u.set(p.sounds.notifications);
                 mgr_u.borrow_mut().update(p.bar.clone(), p.look.clone());
@@ -695,6 +738,7 @@ fn main() {
                 if cur_mtime != *last_mtime_w.borrow() {
                     *last_mtime_w.borrow_mut() = cur_mtime;
                     let loaded = store_watch.borrow().load_active();
+                    own_settings.tell_own(&active_path_w, loaded.as_ref().err().map(preset_trouble));
                     match loaded {
                         Ok(Some(p)) => {
                             let id = p.meta.id.clone();
@@ -728,6 +772,8 @@ fn main() {
             let keyboard_keys = Rc::clone(&keyboard);
             let notices_keys = Rc::clone(&notices);
             let shots_keys = Rc::clone(&shots);
+            let shortcuts_keys = Rc::clone(&shortcuts);
+            let drives_keys = Rc::clone(&drives);
             // whose word a screenshot's report is
             let compositor = shell_parts::guard::compositor_pid();
             let pick_adapter = Rc::clone(&adapter);
@@ -833,6 +879,12 @@ fn main() {
                         if toggle != system::Toggle::PowerMenu && !typing {
                             power_keys.close();
                         }
+                        if toggle != system::Toggle::Shortcuts && !typing {
+                            shortcuts_keys.close();
+                        }
+                        if toggle != system::Toggle::Drives && !typing {
+                            drives_keys.close();
+                        }
                         // the screenshot card gives way, to the lock too; its entry stays in the list
                         if !typing {
                             shots_keys.close();
@@ -851,6 +903,8 @@ fn main() {
                             system::Toggle::ClosePickers => keyboard_keys.hide(),
                             system::Toggle::PowerMenu => power_keys.toggle(),
                             system::Toggle::Keyboard => keyboard_keys.toggle(),
+                            system::Toggle::Shortcuts => shortcuts_keys.toggle(),
+                            system::Toggle::Drives => drives_keys.toggle(),
                         }
                         continue;
                     }

@@ -40,6 +40,14 @@ fn jobs(screens: Vec<(String, (usize, usize), Wanted)>) -> Vec<Job> {
     jobs
 }
 
+/// What each screen shows, for the shell's wallpaper window: its connector, how the picture lies and the picture, a line
+/// a screen with a tab between.
+fn state_text(jobs: &[Job]) -> String {
+    let plain = |t: &str| t.replace(char::is_control, " ");
+    let line = |name: &String, job: &Job| format!("{}\t{}\t{}\n", plain(name), job.wanted.fit.word(), plain(&job.wanted.picture));
+    jobs.iter().flat_map(|job| job.screens.iter().map(move |name| line(name, job))).collect()
+}
+
 /// The pixels for each job; jobs that take the same file one after the other share one reading of it.
 fn make(jobs: &[Job]) -> Vec<Result<Vec<u8>, String>> {
     let mut read: Option<(PathBuf, Result<Picture, String>)> = None;
@@ -81,6 +89,8 @@ pub struct Wallpaper {
     /// Chosen in the shell's wallpaper window, and the settings it was chosen over.
     hand: Option<Choices>,
     settings: Choices,
+    /// What the shell was last told (`state_text`).
+    said: Option<String>,
 }
 
 impl Wallpaper {
@@ -191,6 +201,11 @@ impl State {
             })
             .collect();
         let jobs = jobs(screens);
+        let said = state_text(&jobs);
+        if self.wallpaper.said.as_ref() != Some(&said) {
+            self.write_file("zohara-wallpaper", &said);
+            self.wallpaper.said = Some(said);
+        }
         if self.wallpaper.asked == jobs {
             return;
         }
@@ -236,6 +251,7 @@ mod tests {
         ]);
         let screens: Vec<Vec<String>> = got.iter().map(|j| j.screens.clone()).collect();
         assert_eq!(screens, [vec!["A", "B"], vec!["C"], vec!["D"]]);
+        assert_eq!(state_text(&got), "A\tfill\t/a.png\nB\tfill\t/a.png\nC\tfill\t/a.png\nD\ttile\t/a.png\n");
     }
 
     #[test]
