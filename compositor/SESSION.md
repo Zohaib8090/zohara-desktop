@@ -19,9 +19,11 @@ starting (or has no screen or terminal), the script starts Plasma instead, so no
 | Super+Down | Leave full screen or maximised; a half becomes the lower quarter; a normal window is minimised |
 | Super+M | Minimise |
 | Super+A | Opens or closes quick settings in the corner (`zohara-shell --toggle quick-settings`); a shortcut you can move with `quick-settings` |
+| Super+Ctrl+A | Opens the accessibility page of quick settings, or closes it when that page is up (`zohara-shell --toggle accessibility`); a shortcut you can move with `accessibility` (see "Accessibility page") |
 | Super+W | Opens or closes the overview: the windows of this desktop, on each screen, as a grid of live pictures under a strip of the desktops (`overview` in `[shortcuts]`); see "Overview" |
 | Super+plus, Super+minus, Super+0 | The magnifier: larger, smaller, off (see "Accessibility: magnifier"); `magnify-in`, `magnify-out`, `magnify-reset` in `[shortcuts]` |
 | Super+Alt+C | The next colour filter of the whole screen; `colour-filter` in `[shortcuts]` |
+| Super+Ctrl+O | Shows or hides the on-screen keyboard along the bottom of the screen (`zohara-shell --toggle keyboard`; a tile in quick settings does the same); `on-screen-keyboard` in `[shortcuts]`; see "On-screen keyboard" |
 | Super+Shift+Escape | Force close: the pointer becomes a cross; a click on a window ends it as Force quit does (asked to stop, killed if it stays); Escape or a right click gives up; `force-close` in `[shortcuts]`; see "Window feel" |
 | Super+X | Opens or closes the power menu by the bar (`zohara-shell --toggle power-menu`); a shortcut you can move with `power-menu` |
 | Caps Lock, Num Lock | When one changes, a short notice says "Caps Lock on" or "Num Lock off" (`zohara-shell --notice`). Not on the lock screen |
@@ -536,6 +538,7 @@ options = "grp:alt_shift_toggle"
 repeat_rate = 25
 repeat_delay = 200
 num_lock = true                # Num Lock when the session starts; left out: as it is
+on_screen = "auto"             # the on-screen keyboard by itself: auto (a touch screen and a finger), always, or never
 
 [touchpad]                     # [mouse] takes natural_scroll, speed, acceleration, left_handed, scroll_speed, hide_after and hide_while_typing too; the rest are touchpad only
 tap = true
@@ -647,6 +650,73 @@ Neither can be set in the settings file.
 * The input method's list of words is shown under the text cursor. It is not yet kept on the screen near an edge.
 * Not tested: `fcitx5`, `ibus` or an on-screen keyboard themselves (only our test input method). `ibus` and `fcitx5` may
   need settings of their own (`XMODIFIERS`, `GTK_IM_MODULE`), which the session does not set.
+
+## On-screen keyboard (step 1)
+
+The keyboard is five rows of keys along the bottom of the screen, above a bar that is there, in our shell
+(`crates/shell-surface/src/osk.rs`). It is shown and hidden by Super+Ctrl+O, by the Keyboard tile in quick settings (off
+the panel until it is shown on the Edit page), and by `zohara-shell --toggle keyboard`; showing it closes no panel. Two
+pages of typing keys: letters (with the keys right of them, where German and Urdu have letters, and comma and full stop),
+and numbers and signs. On both: Shift, Backspace, Esc, Tab, Ctrl, Alt, Super, the arrows, Space, Enter, a Layout key that
+takes the next keyboard layout, the Shape key and Hide. Backspace and the arrows repeat while held, after half a second.
+
+* **Keys reach only the program in use**, and never work the compositor's own shortcuts. They go through the virtual
+  keyboard protocol on a connection of its own. The compositor gives that protocol only to the shell's keys connection
+  (`ClientState.keys`, the shell's standard output, `--keys-on-stdout`) and to an input method it started; the keys are
+  dropped while the screen is locked.
+* **The compositor's own keymap.** The keyboard sends no keymap ("no keymap" in the protocol), so a key types what the same
+  key of the real keyboard types, with the settings' layouts, variants, options and Caps Lock as they are.
+* **Labels come from xkb.** The compositor writes the code and variant of the layout in use
+  (`$XDG_RUNTIME_DIR/zohara-layout-code-$WAYLAND_DISPLAY`, e.g. `pk` or `us dvorak`) and the shell labels each key with its
+  first or shifted symbol. With no code (the system's own default) it uses the system's default keymap.
+* **The keyboard never takes the keyboard focus.** Its layer surface has no keyboard interactivity.
+* **Sticky keys.** Shift holds for one key; a second tap locks it, a third lets it go. Ctrl, Alt and Super hold for one
+  key; a second tap lets go. A modifier is pressed only together with the key it changes, so a program never has one held
+  between two taps. Hiding the keyboard turns them off.
+* **Room for windows.** A wide or split keyboard takes an exclusive zone of its height, so a maximised window stops above
+  it. The window in use, when it is not maximised, snapped or full screen, moves up by the part under the keyboard and goes back
+  when the keyboard goes or another window is used; one that the person moves meanwhile stays where they put it
+  (`keyboard_room.rs`). Only a surface named `zohara-keyboard` from our shell counts.
+* **Menus.** A finger on the keyboard does not close an open menu, so a text field in one can be typed into. A mouse click
+  on the keyboard still closes the menu.
+* **Locked.** It is not shown while the screen is locked, and it is hidden when the lock starts.
+* Not there: AltGr (so the third symbols of a layout cannot be typed), a long press, more than one key repeating at a time
+  (a second one held stops the first), and a keyboard on the lock screen. A full-screen window is not moved or made
+  smaller: the keyboard lies over its bottom.
+* Not tested: nothing has been run in the VM yet. `tests/116-screen-keyboard.py` checks show, hide, focus kept, typing
+  with a finger, Shift, Backspace held, and the lock.
+
+## On-screen keyboard (step 2)
+
+The keyboard comes by itself when a text field has the focus and the last input was a finger, and goes when the field loses
+the focus or a key is typed on a real keyboard. `[keyboard] on_screen`: `auto` (the default: only when a touch screen is
+there), `always` (a finger is enough), `never` (only Super+Ctrl+O and quick settings show it). Super+Ctrl+O and the quick
+settings tile work with all three.
+
+* **What the compositor says.** It writes `$XDG_RUNTIME_DIR/zohara-text-input-<display>` (`text_field.rs`): the setting,
+  whether a touch screen is plugged in, the last input (`finger`, `key` or `pointer`), and the text field in focus as a
+  number and `normal` or `secret`. A field is what a program has enabled with `text-input-v3`; the compositor stands in as
+  the input method (`set_compositor_input_method`) so that programs say so without one. A field whose window lost the
+  keyboard is forgotten. A password or PIN purpose, or a hidden or sensitive content hint, is `secret`. Only the number goes out, never what is typed. The shell
+  reads the file every 300 ms (`shell-model/src/osk_auto.rs`).
+* **A key counts** when it reaches a program from a real keyboard: not a modifier alone, not a shortcut, not the on-screen
+  keyboard's own.
+* **Closed for a field.** A person who closes it (Hide, or Super+Ctrl+O while it shows) does not get it back while that
+  field stays enabled; another field, or leaving and coming back, starts again. A key that takes it away does not count as
+  closing it.
+* **Secret fields.** The keys show no press, so no screenshot or recording of the screen has one, and nothing about the
+  keys is logged (the debug line of where a finger lands is left out too). The keys themselves can be seen, as any
+  keyboard can. A program that changes a field to a password while it is in focus, without enabling it again, is not
+  noticed: Smithay does not pass that on.
+* **The lock screen** has no keyboard. The lock program is its own: it would need to show keys of its own (it has the
+  password field already), as the compositor passes no virtual keys and no text field while locked.
+* **Shapes.** The Shape key goes round wide (the whole width), floating (a small one at the bottom-right corner, two fifths
+  of the screen between 480 and 640 pixels, which lies over the windows and takes no room) and split (two halves with a gap
+  in the middle, for the thumbs). The choice is kept in `$XDG_STATE_HOME/zohara/keyboard-shape.txt`
+  (`shell-services/src/osk_shape.rs`). The floating keyboard cannot be dragged.
+* Not tested: nothing run in the VM. `tests/117-screen-keyboard-auto.py` checks the finger in the field, the press picture,
+  a real key taking it away, a tap bringing it back, the closed field, and a password field. Not checked by it: `never` and
+  `always`, and the shapes.
 
 ## X11 programs
 
@@ -1296,7 +1366,7 @@ desktop's shortcuts and on the lock screen. Filters in this order: bounce, slow,
 * **Sticky keys**: Shift, Ctrl, Alt or Super tapped stays down for the next key or click; tapped again it is locked; a
   third tap lets it go. No time limit between taps. Two modifier keys held together latch nothing, and nor does one held
   while another key or the mouse is used. A tapped Super opens no start menu until it is let go (the third tap). The
-  shell shows "Held: Shift, Ctrl (locked)" for a moment when this changes, never while locked. Locking the screen or
+  shell shows "Held: Shift, Ctrl (locked)" when this changes, never while locked; a locked key keeps that card up until it is let go (a key held but not locked: a moment). Locking the screen or
   going to another console lets everything go.
 * **Slow keys**: a key counts once it has been held for the delay; let go sooner it is nothing.
 * **Bounce keys**: the same key again within the delay after it was let go is ignored.
@@ -1308,8 +1378,7 @@ Control socket (`zohara-control-$WAYLAND_DISPLAY`, one request a datagram): `sti
 `slow-keys`, `bounce-keys`, `mouse-keys`, `locate-pointer`, `shake-pointer`; `magnifier in|out|off`;
 `colour-filter NAME|next`. A switch so chosen stays until the settings file says something new about it. The state is in
 `$XDG_RUNTIME_DIR/zohara-access-$WAYLAND_DISPLAY` (a line each: `sticky-keys off`, ..., `magnifier 0`,
-`colour-filter off`). Any program of the person can write the socket, as it can the settings file. There is no quick
-settings tile yet.
+`colour-filter off`, `animations on`). `animations on|off` is a socket word too. Any program of the person can write the socket, as it can the settings file.
 
 The decisions are in `session/access.rs` (unit tested: what the keyboard is told for each real key), the work in
 `session/keys_help.rs`; `input.rs` `physical_key` comes before `keyboard_key`. VM test 112 (written, not run).
@@ -1356,6 +1425,39 @@ lock screen is filtered too; screenshots are not. Used in `drm.rs` `draw` and `n
 are approximations (severity 1, applied without linearising). Not checked on any GPU: the shader and the offscreen
 picture's orientation are unverified. Untested too: two graphics cards (the offscreen picture is drawn on the rendering
 card alone, without the multi-card renderer's copies for a buffer of the other card).
+## Accessibility page (quick settings)
+
+* **Where**: Super+Ctrl+A (`accessibility` in `[shortcuts]`) opens quick settings on its Accessibility page, or closes it
+  when that page is up. The tile "Accessibility" (icon: accessibility) opens the same page. The tile is hidden in the
+  Edit page by default, and it shows by itself in the panel while one of the options that help is on: a switch of the
+  keys or the pointer, the magnifier, or a colour filter. Animations and the text size do not count for that.
+* **What it has**: Sticky keys, slow keys, bounce keys and mouse keys (each a switch, with its line of help); find the
+  pointer (Ctrl alone), larger pointer when shaken; the magnifier (larger, smaller, off, and its step); the colour filter
+  as a drop-down; animations; the size of all text (the same slider as the panel's). No on-screen keyboard: nothing asks
+  for one.
+* **How it talks**: the switches, the magnifier, the filter and animations go over the control socket
+  (`shell-services/src/control.rs`: `set_switch`, `set_magnifier`, `set_colour_filter`, `set_animations`, each only by a
+  name the compositor knows). The page reads `zohara-access-$WAYLAND_DISPLAY` and the text size file about once a
+  second and shows what changed, so a key or the settings file changing is followed.
+* **Kept for the next start**: `zohara/access.toml` in the state folder (`XDG_STATE_HOME`, else `~/.local/state`). It
+  holds each choice and the settings file's value of that setting at the time (`session/access_memory.rs`). A choice
+  holds while the settings file still says that value; once the settings file changes that setting, the settings win,
+  and the choice is dropped from the file, so it does not come back when the settings file is changed back.
+  A file that does not read, is too large, or has a step or a filter out of range is ignored. Shortcuts
+  (Super+equal and the others, Super+Alt+C) do not write the file: only what was chosen on the page or over the control
+  socket is kept.
+* **Limits**: nothing here has been tried on a screen.
+* Tests: unit tests in `access_memory.rs`, `access.rs`, `control.rs`, `shell-services/src/control.rs` and
+  `shell-model/src/quick_tiles.rs`. VM test 118 (`compositor/vm/tests/118-access-page.py`) is written and NOT RUN.
+
+## Drawing in place (quick settings)
+
+A page is a list of parts (`shell-surface/src/quick/sheet.rs`), each with a name and a key that says what its widgets are
+built from. A redraw (a program starting, a network action, a timer) keeps the widgets of a part whose key is the same
+and only sets their values, so a slider being dragged, an open drop-down, the keyboard's place and typed text stay. A
+part that must be built anew while its drop-down is open or its slider held waits until that is over. A slider is not set
+while it is held, nor from a reading that began before the person's last change was done.
+
 ## Sound page (quick settings, second round, step 1)
 
 * A chevron (`go-next-symbolic`) beside the volume slider opens the **sound page**: back, then **Programs**, **Output**,
@@ -1367,15 +1469,13 @@ card alone, without the multi-card renderer's copies for a buffer of the other c
 * **Output** and **Microphone**: a button for each device, the one in use marked; under each, set in, its ports
   (`set-sink-port`, `set-source-port`) when it has more than one. Ports come from the `Ports:` block of `pactl list`; a
   port's name may have spaces (`[Out] Speaker`).
-* **Live**: while the page is open, once a second the program and device names, numbers and ports are read again, and the
-  page is drawn again only when they change. A level is not part of that check, so a level changed by another program shows
-  when the page is next drawn.
+* **Live**: while the page is open, once a second the programs, devices, ports and levels are read again, and what
+  changed is shown (see "Drawing in place"), so a level changed by another program moves its slider.
 * **Names are hostile text**: names are cut and stripped of control characters (`shell_services::system::plain`), a device
   or port name that starts with `-` or has a space is not passed to `pactl`, and a stream number is only a number.
 * **Volume notice**: a volume key's OSD card names the output the volume is of, under the bar (from the default output's
   description, cut to 80 characters). The line the key sends is `osd volume PERCENT MUTED NAME`.
-* Not done: the taskbar's sound tooltip still says only `Volume N%`; the page's levels do not follow a change made elsewhere
-  until it is drawn again.
+* Not done: the taskbar's sound tooltip still says only `Volume N%`.
 
 Tests: unit tests in `shell-services` (`system.rs`: ports, programs, hostile names), `shell-surface` (`quick.rs`: the
 redraw key) and `zohara-shell` (`system.rs`: the notice's line). VM test 114 (`compositor/vm/tests/114-sound-page.py`,
@@ -1402,8 +1502,18 @@ so none of its checks is known to pass.
   asks first. Both find the saved connections by the network they join and act on them by UUID (a connection's name need
   not be the network's, and a VPN may have the same name). A row for another network joins it (the same password question as
   before). **Hidden network**: a name of up to 32 characters and an optional WPA password; the connection is saved over
-  D-Bus and brought up, and taken away again when that fails. **VPN**: VPN and WireGuard connections of NetworkManager, On or Off (`connection up uuid` or `down uuid`). **Hotspot**: one connection named `Zohara hotspot` (not started at boot); its name is the network name. It is WPA2 with AES only.
-  Its password is read only when the person presses Show password, and hidden again when the page is drawn anew.
+  D-Bus and brought up, and taken away again when that fails. **VPN**: VPN and WireGuard connections of NetworkManager, On or Off (`connection up uuid` or `down uuid`). **Hotspot**: one connection named `Zohara hotspot` (not started at boot), WPA2 with AES only.
+  Its password is read only when the person presses Show password; it leaves the widgets with Hide password, another
+  page or a closed panel.
+* **Which connection is the hotspot**: the one whose UUID is kept in `$XDG_STATE_HOME/zohara/hotspot-uuid`, else a saved
+  Wi-Fi connection in access point mode, whatever its name. A connection to a network that has the hotspot's name is not
+  it. The mode of each saved connection is asked once while the shell runs.
+* **Joining** a listed network uses the saved connections that join that network (the SSID), never one that only has its
+  name; a join that fails deletes only the connections it made.
+* **Changing the hotspot**: **Rename** and **New password** (made at random, can be typed over) save the same connection
+  with the new value over D-Bus (`GetSettings`, `GetSecrets`, `Update`), everything else kept, and start it again when it
+  was on. **Remove** asks first and deletes it.
+* **Time limit**: each `nmcli`, `pactl` and `wpctl` run of these pages is stopped after 30 seconds.
 * **Making a hotspot** asks for a name (default `Zohara`) and a password, which is made at random and hidden until the field's
   eye is pressed. The connection is saved over D-Bus (`AddConnection`, `shell-parts/src/nm_bus.rs`) and brought up with
   `nmcli connection up uuid`: no password is on a command line, and nothing of it is logged. A closed panel keeps no typed
@@ -1415,8 +1525,8 @@ so none of its checks is known to pass.
 * **Battery saver**: `powerprofilesctl set power-saver`, back to `balanced`. Only those two names are ever passed.
 * **Text size tile**: steps 100, 125, 150, 200 per cent, then 100 again, through the same control request as the slider.
 * Shortcuts: none new. Settings: none new in `compositor.toml`; the tile file is the only new file.
-* Not done or not checked: the Edit page's drag in a layer-shell panel has not been seen; a hotspot cannot be renamed or
-  removed from the panel; the icons `video-display-symbolic`,
+* Not done or not checked: the Edit page's drag in a layer-shell panel has not been seen; renaming, a new password and
+  removing the hotspot have not been tried against NetworkManager; the icons `video-display-symbolic`,
   `battery-low-symbolic` and `preferences-desktop-font-symbolic` are not checked on this theme; whether GTK's inhibitor
   hotspots need a Wi-Fi device that can make an access point; an enterprise or WEP hidden network cannot be joined here.
 
