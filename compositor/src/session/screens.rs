@@ -19,7 +19,7 @@ pub struct ModeInfo {
 }
 
 /// A screen that is plugged in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Head {
     /// Its connector, such as `HDMI-A-1`.
     pub name: String,
@@ -27,6 +27,51 @@ pub struct Head {
     pub preferred: usize,
     /// `Make Model Serial` from its EDID, when it has one.
     pub alias: Option<String>,
+    /// Pixels per inch of the screen, when its size is known (see [`dpi`]).
+    pub dpi: Option<f64>,
+    /// The scale its DPI suggests (see [`dpi_scale`]): used when neither the screen nor the settings choose one.
+    pub dpi_scale: f64,
+}
+
+/// The screen's pixels per inch: its diagonal in pixels over its diagonal in inches. None when the size cannot be
+/// trusted: none, a zero, under 100 mm wide, or one of the placeholder sizes some EDIDs carry (16x9 and 16x10 mm are
+/// under 100 mm wide already).
+pub fn dpi(size_mm: Option<(u32, u32)>, pixels: (i32, i32)) -> Option<f64> {
+    let (w, h) = size_mm?;
+    if w < 100 || h == 0 || [(160, 90), (160, 100)].contains(&(w, h)) {
+        return None;
+    }
+    let diagonal_px = (f64::from(pixels.0).powi(2) + f64::from(pixels.1).powi(2)).sqrt();
+    let diagonal_in = (f64::from(w).powi(2) + f64::from(h).powi(2)).sqrt() / 25.4;
+    Some(diagonal_px / diagonal_in)
+}
+
+/// The scale the DPI suggests, in quarters, from 1 to 2. A built-in panel is scaled up sooner than an outside screen.
+/// Then the scale steps down by a quarter until what is shown is at least 1280x720. 1 when the size is not known.
+pub fn dpi_scale(size_mm: Option<(u32, u32)>, pixels: (i32, i32), built_in: bool) -> f64 {
+    let Some(dpi) = dpi(size_mm, pixels) else { return 1.0 };
+    let mut quarters: i64 = match (built_in, dpi) {
+        (true, d) if d < 135.0 => 4,
+        (true, d) if d < 170.0 => 5,
+        (true, d) if d < 195.0 => 6,
+        (true, d) if d < 240.0 => 7,
+        (true, _) => 8,
+        (false, d) if d < 125.0 => 4,
+        (false, d) if d < 150.0 => 5,
+        (false, d) if d < 200.0 => 6,
+        (false, _) => 8,
+    };
+    // the long side and the short one: a panel built upright (many tablets) is held either way
+    let (w, h) = (i64::from(pixels.0.max(pixels.1)), i64::from(pixels.0.min(pixels.1)));
+    while quarters > 4 && (w * 4 < 1280 * quarters || h * 4 < 720 * quarters) {
+        quarters -= 1;
+    }
+    quarters as f64 / 4.0
+}
+
+/// The scale a screen is shown at: its own wish, else the size chosen for everything, else what its DPI suggests.
+pub fn scale_for(head: &Head, wish: Option<f64>, chosen: Option<f64>) -> f64 {
+    wish.or(chosen).unwrap_or(head.dpi_scale)
 }
 
 /// The wish for a plugged screen: under its connector name, or else under its `Make Model Serial`. When both have one,
@@ -132,16 +177,33 @@ fn find_mode(head: &Head, wanted: (i32, i32, Option<i32>)) -> Option<usize> {
     }
 }
 
+/// Gives the panel in `rules` the turn it is lit with (`lit`, the sensor's), so that arranging the screens does not turn
+/// it back. Not when `rules` give it another turn than `held` does (that was just asked for), and not when the panel
+/// mirrors or is mirrored: the other screen would take the turn too, and outside screens never turn.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub fn keep_turn(rules: &mut Rules, held: &Rules, heads: &[Head], test: Option<&str>, lit: Transform) {
+    for head in heads.iter().filter(|h| is_panel(&h.name, test)) {
+        let mut wish = wish_for(rules, head).cloned().unwrap_or_default();
+        let named = |m: &String| *m == head.name || head.alias.as_ref() == Some(m);
+        let mirrored = heads.iter().any(|h| wish_for(rules, h).and_then(|w| w.mirror.as_ref()).is_some_and(named));
+        if wish.mirror.is_some() || mirrored || wish.turn != wish_for(held, head).and_then(|w| w.turn) {
+            continue;
+        }
+        wish.turn = Some(lit);
+        rules.insert(head.name.clone(), wish);
+    }
+}
+
 /// Works out every screen, in the order they were plugged in. A screen given no place goes to the right of those that
 /// have one. The whole is shifted so that it starts at 0, 0. What cannot be done is an error. A mirror takes the mode,
 /// scale and turn of the screen it shows, and no place: it is wherever that screen is.
-pub fn plan(heads: &[Head], rules: &Rules, usual_scale: f64) -> Result<Vec<Place>, String> {
+pub fn plan(heads: &[Head], rules: &Rules, chosen: Option<f64>) -> Result<Vec<Place>, String> {
     let mut places = Vec::with_capacity(heads.len());
     for head in heads {
         let wish = wish_for(rules, head).cloned().unwrap_or_default();
         if wish.mirror.is_some() {
             // worked out below, once the screens it shows are known
-            let place = Place { name: head.name.clone(), enabled: wish.enabled.unwrap_or(true), mode: head.preferred, position: (0, 0), scale: usual_scale, turn: Transform::Normal, mirror: None };
+            let place = Place { name: head.name.clone(), enabled: wish.enabled.unwrap_or(true), mode: head.preferred, position: (0, 0), scale: scale_for(head, None, chosen), turn: Transform::Normal, mirror: None };
             places.push((place, false));
             continue;
         }
@@ -152,7 +214,7 @@ pub fn plan(heads: &[Head], rules: &Rules, usual_scale: f64) -> Result<Vec<Place
         if mode >= head.modes.len() {
             return Err(format!("{} has no mode to use", head.name));
         }
-        let scale = wish.scale.unwrap_or(usual_scale);
+        let scale = scale_for(head, wish.scale, chosen);
         if !usable_scale(scale) {
             return Err(format!("{}: the scale must be 1 to 3 in steps of 0.25", head.name));
         }
@@ -257,25 +319,25 @@ fn check(rects: &[(i32, i32, i32, i32)]) -> Result<(), String> {
 
 /// Like [`plan`], but there is always an answer, for when screens are plugged or unplugged: what no longer fits is
 /// given up, places first, then everything. The second value says what was given up.
-pub fn plan_anyway(heads: &[Head], rules: &Rules, usual_scale: f64) -> (Vec<Place>, Option<String>) {
-    let why = match plan(heads, rules, usual_scale) {
+pub fn plan_anyway(heads: &[Head], rules: &Rules, chosen: Option<f64>) -> (Vec<Place>, Option<String>) {
+    let why = match plan(heads, rules, chosen) {
         Ok(places) => return (places, None),
         Err(e) => e,
     };
     let mut fewer: Rules = rules.clone();
     fewer.values_mut().for_each(|w| w.position = None);
-    if let Ok(places) = plan(heads, &fewer, usual_scale) {
+    if let Ok(places) = plan(heads, &fewer, chosen) {
         return (places, Some(why));
     }
     // a mirror that cannot show its screen is given up, and so is every mirror but the ones that can
     fewer.values_mut().filter(|w| w.mirror.is_some()).for_each(|w| *w = Wish::default());
     // a screen left on whatever else is asked
     fewer.values_mut().for_each(|w| w.enabled = None);
-    if let Ok(places) = plan(heads, &fewer, usual_scale) {
+    if let Ok(places) = plan(heads, &fewer, chosen) {
         return (places, Some(why));
     }
-    let usual = if usable_scale(usual_scale) { usual_scale } else { 1.0 };
-    (plan(heads, &Rules::new(), usual).unwrap_or_default(), Some(why))
+    let chosen = chosen.filter(|s| usable_scale(*s));
+    (plan(heads, &Rules::new(), chosen).unwrap_or_default(), Some(why))
 }
 
 /// A window on a screen that went away. `offset` is where it was on that screen, from the screen's top left corner.
@@ -633,7 +695,7 @@ mod tests {
         let mut rules = Rules::new();
         rules.insert("DP-1".into(), Wish { enabled: Some(true), mirror: Some("eDP-1".into()), ..Default::default() });
         let (dark, changes) = lid_rules(&heads, &rules, &["eDP-1".to_string()]);
-        let places = plan(&heads, &dark, 1.0).unwrap();
+        let places = plan(&heads, &dark, Some(1.0)).unwrap();
         assert!(!places[0].enabled && places[1].enabled && places[1].mirror.is_none());
         let mut back = dark.clone();
         lid_restore(&mut back, &changes);
@@ -643,6 +705,28 @@ mod tests {
         chosen.insert("eDP-1".into(), Wish { enabled: Some(true), ..Default::default() });
         lid_restore(&mut chosen, &changes);
         assert_eq!(chosen["eDP-1"].enabled, Some(true));
+    }
+
+    #[test]
+    fn the_turned_panel_stays_turned_unless_asked_otherwise_or_mirrored() {
+        let heads = [head("eDP-1", 1920, 1080), head("DP-1", 1920, 1080)];
+        let turn_after = |rules: &Rules, held: &Rules| {
+            let mut rules = rules.clone();
+            keep_turn(&mut rules, held, &heads, None, Transform::_90);
+            let places = plan(&heads, &rules, Some(1.0)).unwrap();
+            (places[0].turn, places[1].turn)
+        };
+        let none = Rules::new();
+        assert_eq!(turn_after(&none, &none), (Transform::_90, Transform::Normal));
+        let mut asked = none.clone();
+        asked.insert("eDP-1".into(), Wish { turn: Some(Transform::_180), ..Default::default() });
+        assert_eq!(turn_after(&asked, &none), (Transform::_180, Transform::Normal), "a turn just asked for is taken");
+        assert_eq!(turn_after(&asked, &asked), (Transform::_90, Transform::Normal), "an older one is not");
+        for (from, to) in [("DP-1", "eDP-1"), ("eDP-1", "DP-1")] {
+            let mut mirror = none.clone();
+            mirror.insert(from.into(), Wish { mirror: Some(to.into()), ..Default::default() });
+            assert_eq!(turn_after(&mirror, &none), (Transform::Normal, Transform::Normal), "{from} mirrors {to}");
+        }
     }
 
     fn place(name: &str, enabled: bool) -> Place {
@@ -685,7 +769,7 @@ mod tests {
             ModeInfo { width, height, refresh: 75_000 },
             ModeInfo { width: 800, height: 600, refresh: 60_317 },
         ];
-        Head { name: name.into(), modes, preferred: 0, alias: None }
+        Head { name: name.into(), modes, preferred: 0, alias: None, dpi: None, dpi_scale: 1.0 }
     }
 
     fn two() -> Vec<Head> {
@@ -706,22 +790,22 @@ mod tests {
 
     #[test]
     fn without_rules_screens_stand_side_by_side_at_their_preferred_mode() {
-        let p = plan(&two(), &Rules::new(), 1.0).unwrap();
+        let p = plan(&two(), &Rules::new(), Some(1.0)).unwrap();
         assert_eq!(positions(&p), [(0, 0), (1280, 0)]);
         assert!(p.iter().all(|p| p.enabled && p.mode == 0 && p.scale == 1.0));
-        assert!(plan(&[], &Rules::new(), 1.0).unwrap().is_empty());
+        assert!(plan(&[], &Rules::new(), Some(1.0)).unwrap().is_empty());
     }
 
     #[test]
     fn each_screen_has_a_scale_and_a_place_of_its_own() {
         let scaled = Wish { scale: Some(2.0), ..Default::default() };
-        let p = plan(&two(), &rules(&[("A", scaled)]), 1.0).unwrap();
+        let p = plan(&two(), &rules(&[("A", scaled)]), Some(1.0)).unwrap();
         assert_eq!((p[0].scale, p[1].scale), (2.0, 1.0));
         assert_eq!(positions(&p), [(0, 0), (640, 0)]);
         // B left of A, and above: everything is shifted to start at 0, 0
-        let p = plan(&two(), &rules(&[("A", at(0, 0)), ("B", at(-1024, 0))]), 1.0).unwrap();
+        let p = plan(&two(), &rules(&[("A", at(0, 0)), ("B", at(-1024, 0))]), Some(1.0)).unwrap();
         assert_eq!(positions(&p), [(1024, 0), (0, 0)]);
-        let p = plan(&two(), &rules(&[("B", at(100, -768))]), 1.0);
+        let p = plan(&two(), &rules(&[("B", at(100, -768))]), Some(1.0));
         // A has no place of its own: it goes right of B, which it then touches
         assert_eq!(positions(&p.unwrap()), [(1024, 0), (0, 0)]);
     }
@@ -741,10 +825,10 @@ mod tests {
             rules(&[("A", Wish { scale: Some(1.1), ..Default::default() })]),
             rules(&[("A", Wish { scale: Some(0.0), ..Default::default() })]),
         ] {
-            assert!(plan(&two(), &bad, 1.0).is_err(), "accepted: {bad:?}");
+            assert!(plan(&two(), &bad, Some(1.0)).is_err(), "accepted: {bad:?}");
         }
         // one off is fine, and names of screens that are not there do not matter
-        let p = plan(&two(), &rules(&[("A", off.clone()), ("C", off)]), 1.0).unwrap();
+        let p = plan(&two(), &rules(&[("A", off.clone()), ("C", off)]), Some(1.0)).unwrap();
         assert_eq!((p[0].enabled, p[1].enabled, p[1].position), (false, true, (0, 0)));
     }
 
@@ -765,14 +849,14 @@ mod tests {
     fn after_unplugging_there_is_always_a_picture() {
         let off = Wish { enabled: Some(false), ..Default::default() };
         // the only screen left was switched off by the rules
-        let (p, why) = plan_anyway(&two()[..1], &rules(&[("A", off)]), 1.0);
+        let (p, why) = plan_anyway(&two()[..1], &rules(&[("A", off)]), Some(1.0));
         assert!(p[0].enabled && why.is_some());
         // the places no longer meet once the middle one is gone
         let heads = vec![head("A", 1000, 800), head("C", 1000, 800)];
-        let (p, why) = plan_anyway(&heads, &rules(&[("A", at(0, 0)), ("C", at(2000, 0))]), 1.0);
+        let (p, why) = plan_anyway(&heads, &rules(&[("A", at(0, 0)), ("C", at(2000, 0))]), Some(1.0));
         assert_eq!(positions(&p), [(0, 0), (1000, 0)]);
         assert!(why.is_some());
-        assert_eq!(plan_anyway(&heads, &Rules::new(), 1.0).1, None);
+        assert_eq!(plan_anyway(&heads, &Rules::new(), Some(1.0)).1, None);
     }
 
     #[test]
@@ -827,10 +911,10 @@ mod tests {
     fn a_wish_by_make_model_serial_follows_the_screen_to_another_connector() {
         let heads = vec![named("HDMI-A-2", "DEL U2719D CN0ABC", 1280, 800)];
         let by_alias = rules(&[("DEL U2719D CN0ABC", at(300, 0))]);
-        assert_eq!(positions(&plan(&heads, &by_alias, 1.0).unwrap()), [(0, 0)]);
+        assert_eq!(positions(&plan(&heads, &by_alias, Some(1.0)).unwrap()), [(0, 0)]);
         let also = rules(&[("DEL U2719D CN0ABC", at(0, 0)), ("B", at(1280, 0))]);
         let heads = vec![named("HDMI-A-2", "DEL U2719D CN0ABC", 1280, 800), head("B", 1024, 768)];
-        assert_eq!(positions(&plan(&heads, &also, 1.0).unwrap()), [(0, 0), (1280, 0)]);
+        assert_eq!(positions(&plan(&heads, &also, Some(1.0)).unwrap()), [(0, 0), (1280, 0)]);
         assert_eq!(wish_for(&by_alias, &heads[0]).and_then(|w| w.position), Some((300, 0)));
     }
 
@@ -839,7 +923,7 @@ mod tests {
         let one = named("HDMI-A-2", "DEL U2719D CN0ABC", 1280, 800);
         let both = rules(&[("DEL U2719D CN0ABC", at(900, 0)), ("HDMI-A-2", at(50, 0))]);
         assert_eq!(wish_for(&both, &one).and_then(|w| w.position), Some((50, 0)));
-        assert_eq!(positions(&plan(&[one], &both, 1.0).unwrap()), [(0, 0)]);
+        assert_eq!(positions(&plan(&[one], &both, Some(1.0)).unwrap()), [(0, 0)]);
         // a screen with no make model serial has only its connector
         assert_eq!(wish_for(&Rules::new(), &head("HDMI-A-2", 1, 1)), None);
     }
@@ -913,7 +997,7 @@ mod tests {
 
     #[test]
     fn the_same_screens_are_told_by_their_connectors() {
-        let places = plan(&two(), &Rules::new(), 1.0).unwrap();
+        let places = plan(&two(), &Rules::new(), Some(1.0)).unwrap();
         assert!(same_screens(&places, &two()));
         assert!(!same_screens(&places, &two()[..1]));
         assert!(!same_screens(&places, &[head("A", 1280, 800), head("C", 1024, 768)]));
@@ -930,7 +1014,7 @@ mod tests {
 
     #[test]
     fn a_mirror_refuses_what_it_cannot_have() {
-        let places = plan(&two(), &Rules::new(), 1.0).unwrap();
+        let places = plan(&two(), &Rules::new(), Some(1.0)).unwrap();
         let now = &places[1];
         let mode = two()[1].modes[0];
         let asks = |w: Wish| asks_of_mirror(&w, now, mode, Some((0, 0)));
@@ -989,7 +1073,7 @@ mod tests {
         for layout in Layout::ALL {
             for this in 0..2 {
                 let lit = layout.lit(2, this);
-                let places = plan(&two(), &lit_rules(&names, &lit), 1.0).unwrap_or_else(|e| panic!("{layout:?}: {e}"));
+                let places = plan(&two(), &lit_rules(&names, &lit), Some(1.0)).unwrap_or_else(|e| panic!("{layout:?}: {e}"));
                 assert_eq!(places.iter().map(|p| p.enabled).collect::<Vec<_>>(), lit, "{layout:?}");
             }
         }
@@ -998,7 +1082,7 @@ mod tests {
     #[test]
     fn mirroring_takes_a_size_every_screen_has() {
         // A is 1280x800, B is 1024x768, and both have 800x600
-        let places = |r: &Rules| plan(&two(), r, 1.0).unwrap();
+        let places = |r: &Rules| plan(&two(), r, Some(1.0)).unwrap();
         let r = mirror_rules(Layout::Mirror, &two(), 0, 0, &Rules::new(), &Rules::new()).unwrap();
         let p = places(&r);
         assert_eq!((p[0].mode, p[1].mode, p[1].mirror.as_deref()), (2, 2, Some("A")));
@@ -1020,18 +1104,18 @@ mod tests {
         let file = rules(&[("A", wish.clone())]);
         let mirror = mirror_rules(Layout::Mirror, &two(), 0, 0, &file, &file).unwrap();
         assert_eq!((mirror["A"].scale, mirror["A"].turn), (Some(2.0), Some(Transform::_90)));
-        assert!(plan(&two(), &mirror, 1.0).is_ok());
+        assert!(plan(&two(), &mirror, Some(1.0)).is_ok());
         for layout in [Layout::ThisScreen, Layout::Extend, Layout::SecondScreen] {
             let after = mirror_rules(layout, &two(), 0, 2, &mirror, &file).unwrap();
             assert!(after.values().all(|w| w.mirror.is_none()), "{layout:?}");
             assert_eq!((after["A"].mode, after["A"].scale), (None, Some(2.0)), "{layout:?}");
-            let lit: Vec<bool> = plan(&two(), &after, 1.0).unwrap().iter().map(|p| p.enabled).collect();
+            let lit: Vec<bool> = plan(&two(), &after, Some(1.0)).unwrap().iter().map(|p| p.enabled).collect();
             assert_eq!(lit, layout.lit(2, 0));
         }
         // a mirror that the file itself asks for is left out too
         let file = rules(&[("B", Wish { mirror: Some("A".into()), ..Default::default() })]);
         let after = mirror_rules(Layout::SecondScreen, &two(), 0, 0, &file, &file).unwrap();
-        assert_eq!(plan(&two(), &after, 1.0).unwrap().iter().map(|p| p.enabled).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(plan(&two(), &after, Some(1.0)).unwrap().iter().map(|p| p.enabled).collect::<Vec<_>>(), [false, true]);
     }
 
     #[test]
@@ -1047,7 +1131,7 @@ mod tests {
 
     #[test]
     fn a_turned_screen_is_as_wide_as_its_panel_is_tall() {
-        let mut p = plan(&two(), &Rules::new(), 1.0).unwrap().remove(0);
+        let mut p = plan(&two(), &Rules::new(), Some(1.0)).unwrap().remove(0);
         assert_eq!(p.size(ModeInfo { width: 1280, height: 800, refresh: 60_000 }), (1280, 800));
         p.turn = Transform::_90;
         assert_eq!(p.size(ModeInfo { width: 1280, height: 800, refresh: 60_000 }), (800, 1280));
@@ -1061,15 +1145,15 @@ mod tests {
     fn a_turned_screen_is_planned_with_its_turned_size() {
         // A is 1280x800 turned: 800 wide on the desktop, so B starts at 800
         let turned = rules(&[("A", Wish { turn: Some(Transform::_90), ..Default::default() })]);
-        let p = plan(&two(), &turned, 1.0).unwrap();
+        let p = plan(&two(), &turned, Some(1.0)).unwrap();
         assert_eq!((p[0].turn, p[1].turn), (Transform::_90, Transform::Normal));
         assert_eq!(positions(&p), [(0, 0), (800, 0)]);
         // B given a place touching the turned A on its right side: the two stay as asked
         let fixed = rules(&[("A", Wish { turn: Some(Transform::_90), position: Some((0, 0)), ..Default::default() }), ("B", at(800, 0))]);
-        assert_eq!(positions(&plan(&two(), &fixed, 1.0).unwrap()), [(0, 0), (800, 0)]);
+        assert_eq!(positions(&plan(&two(), &fixed, Some(1.0)).unwrap()), [(0, 0), (800, 0)]);
         // one pixel too far to the right, the two do not touch
         let apart = rules(&[("A", Wish { turn: Some(Transform::_90), position: Some((0, 0)), ..Default::default() }), ("B", at(801, 0))]);
-        assert!(plan(&two(), &apart, 1.0).is_err());
+        assert!(plan(&two(), &apart, Some(1.0)).is_err());
     }
 
     #[test]
@@ -1101,7 +1185,7 @@ mod tests {
         let mirror = |source: &str| Wish { mirror: Some(source.into()), ..Default::default() };
         let heads = vec![head("A", 1280, 800), head("B", 1280, 800), head("C", 1024, 768)];
         // B mirrors A: the same size and place as A; C goes right of A, the mirror takes none
-        let p = plan(&heads, &rules(&[("B", mirror("A"))]), 1.0).unwrap();
+        let p = plan(&heads, &rules(&[("B", mirror("A"))]), Some(1.0)).unwrap();
         assert_eq!(p[1].mirror.as_deref(), Some("A"));
         assert_eq!((p[1].position, p[1].mode, p[1].scale, p[1].turn), (p[0].position, 0, 1.0, Transform::Normal));
         assert_eq!(positions(&p), [(0, 0), (0, 0), (1280, 0)]);
@@ -1109,7 +1193,7 @@ mod tests {
         let named_a = Head { alias: Some("DEL U2719D CN0ABC".into()), ..head("A", 1280, 800) };
         let heads = vec![named_a, head("B", 1280, 800)];
         let turned = rules(&[("A", Wish { turn: Some(Transform::Flipped90), ..Default::default() }), ("B", mirror("DEL U2719D CN0ABC"))]);
-        let p = plan(&heads, &turned, 1.0).unwrap();
+        let p = plan(&heads, &turned, Some(1.0)).unwrap();
         assert_eq!((p[1].turn, p[1].mirror.as_deref()), (Transform::Flipped90, Some("A")));
     }
 
@@ -1127,17 +1211,17 @@ mod tests {
             rules(&[("B", Wish { mirror: Some("A".into()), scale: Some(2.0), ..Default::default() })]),
             rules(&[("B", Wish { mirror: Some("A".into()), turn: Some(Transform::_90), ..Default::default() })]),
         ] {
-            assert!(plan(&heads, &bad, 1.0).is_err(), "accepted: {bad:?}");
+            assert!(plan(&heads, &bad, Some(1.0)).is_err(), "accepted: {bad:?}");
         }
         // a mirror of a screen that is off may be off itself
         let three = vec![head("A", 1280, 800), head("B", 1280, 800), head("C", 1024, 768)];
         let off_mirror = rules(&[("A", off.clone()), ("B", Wish { mirror: Some("A".into()), enabled: Some(false), ..Default::default() })]);
-        assert!(plan(&three, &off_mirror, 1.0).is_ok());
+        assert!(plan(&three, &off_mirror, Some(1.0)).is_ok());
         // a mirror of a screen with no mode of the same size cannot be shown
         let small = vec![head("A", 1280, 800), Head { modes: vec![ModeInfo { width: 800, height: 600, refresh: 60_000 }], preferred: 0, ..head("B", 800, 600) }];
-        assert!(plan(&small, &rules(&[("B", mirror("A"))]), 1.0).is_err());
+        assert!(plan(&small, &rules(&[("B", mirror("A"))]), Some(1.0)).is_err());
         // when refused, the fallback gives the mirror up and the others stay
-        let (p, why) = plan_anyway(&two(), &rules(&[("B", mirror("NOPE"))]), 1.0);
+        let (p, why) = plan_anyway(&two(), &rules(&[("B", mirror("NOPE"))]), Some(1.0));
         assert!(why.is_some() && p.iter().all(|p| p.mirror.is_none() && p.enabled));
     }
 
@@ -1146,5 +1230,50 @@ mod tests {
         assert!(turns_off(&[true, true], &[true, false]));
         assert!(!turns_off(&[true, false], &[true, true]), "turning on turns nothing off");
         assert!(!turns_off(&[true, false], &[true, false]));
+    }
+
+    #[test]
+    fn the_dpi_gives_each_screen_its_scale() {
+        // (size in mm, pixels, built in, scale): a 14 in 1080p panel, a 13.5 in 2560x1600 one, a 14 in 2880x1800 one,
+        // a 24 in 1080p and a 27 in 4K outside screen, and the sizes that cannot be trusted
+        let cases = [
+            (Some((310, 174)), (1920, 1080), true, 1.25),
+            (Some((290, 181)), (2560, 1600), true, 1.75),
+            (Some((300, 187)), (2880, 1800), true, 2.0),
+            (Some((531, 299)), (1920, 1080), false, 1.0),
+            (Some((597, 336)), (3840, 2160), false, 1.5),
+            (Some((300, 170)), (1366, 768), true, 1.0),
+            (Some((0, 0)), (1920, 1080), true, 1.0),
+            (None, (1920, 1080), false, 1.0),
+            (Some((160, 90)), (1920, 1080), false, 1.0),
+            (Some((160, 100)), (1920, 1080), true, 1.0),
+            (Some((16, 9)), (1920, 1080), false, 1.0),
+            // a 10 in panel built upright steps down by its long and short sides, not by its width
+            (Some((135, 216)), (1200, 1920), true, 1.5),
+        ];
+        for (size, pixels, built_in, want) in cases {
+            assert_eq!(dpi_scale(size, pixels, built_in), want, "{size:?} {pixels:?} built in {built_in}");
+        }
+        let d = dpi(Some((310, 174)), (1920, 1080)).unwrap();
+        assert!((d - 157.4).abs() < 1.0, "{d}");
+    }
+
+    #[test]
+    fn the_scale_steps_down_until_720_lines_fit() {
+        // 200x125 mm at 1280x800 is about 163 DPI, which would be 1.5: at 1.25 only 1024 wide is left, so it is 1
+        assert_eq!(dpi_scale(Some((200, 125)), (1280, 800), false), 1.0);
+        // the same size at 2560x1600 is dense enough to keep 2
+        assert_eq!(dpi_scale(Some((200, 125)), (2560, 1600), false), 2.0);
+    }
+
+    #[test]
+    fn the_chosen_size_beats_the_dpi_and_a_screens_own_wish_beats_both() {
+        let dense = Head { dpi_scale: 2.0, ..head("A", 1920, 1080) };
+        let heads = [dense];
+        assert_eq!(plan(&heads, &Rules::new(), None).unwrap()[0].scale, 2.0);
+        assert_eq!(plan(&heads, &Rules::new(), Some(1.5)).unwrap()[0].scale, 1.5);
+        let own = rules(&[("A", Wish { scale: Some(1.25), ..Default::default() })]);
+        assert_eq!(plan(&heads, &own, Some(1.5)).unwrap()[0].scale, 1.25);
+        assert_eq!(plan(&heads, &own, None).unwrap()[0].scale, 1.25);
     }
 }

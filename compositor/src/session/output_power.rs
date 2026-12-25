@@ -141,9 +141,12 @@ impl State {
             if self.power.off.remove(name) {
                 self.screen_power(name, true);
             }
-        } else if self.power.off.insert(name.to_string()) && !self.screen_power(name, false) {
-            // it is still lit: it goes on being drawn, and is reported on
-            self.power.off.remove(name);
+        } else if self.power.off.insert(name.to_string()) {
+            self.hide_shown_password();
+            if !self.screen_power(name, false) {
+                // it is still lit: it goes on being drawn, and is reported on
+                self.power.off.remove(name);
+            }
         }
         self.announce_power();
     }

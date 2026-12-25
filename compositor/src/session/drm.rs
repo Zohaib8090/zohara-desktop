@@ -558,7 +558,7 @@ impl State {
     }
 
     fn add_device(&mut self, mut device: smithay::reexports::input::Device) {
-        set_up_device(&mut device, &self.config, self.touchpad_off);
+        set_up_device(&mut device, &self.config, self.touchpad_off, self.touch.off);
         if let Some(b) = self.drm.as_mut() {
             b.devices_in.push(device);
         }
@@ -577,13 +577,30 @@ impl State {
     pub fn configure_devices(&mut self) {
         let Some(b) = self.drm.as_mut() else { return };
         for device in &mut b.devices_in {
-            set_up_device(device, &self.config, self.touchpad_off);
+            set_up_device(device, &self.config, self.touchpad_off, self.touch.off);
         }
     }
 
     /// Whether there is a touchpad that can be switched off.
     pub fn has_touchpad(&self) -> bool {
         self.drm.as_ref().is_some_and(|b| b.devices_in.iter().any(|d| d.config_tap_finger_count() > 0))
+    }
+
+    /// Whether there is a touch screen (one that can be switched off).
+    pub fn has_touch_screen(&self) -> bool {
+        self.drm.as_ref().is_some_and(|b| b.devices_in.iter().any(|d| d.has_capability(DeviceCapability::Touch)))
+    }
+
+    /// Whether a keyboard, a mouse or a touchpad is there to use instead of a touch screen. A power button or a lid is a
+    /// "keyboard" to libinput too, so a keyboard must have letters.
+    pub fn touch_has_other_input(&self) -> bool {
+        const KEY_A: u32 = 30;
+        self.drm.as_ref().is_some_and(|b| {
+            b.devices_in.iter().any(|d| {
+                (d.has_capability(DeviceCapability::Keyboard) && d.keyboard_has_key(KEY_A).unwrap_or(false))
+                    || (d.has_capability(DeviceCapability::Pointer) && !d.has_capability(DeviceCapability::Touch))
+            })
+        })
     }
 }
 
@@ -597,7 +614,14 @@ fn led_lights(leds: smithay::input::keyboard::LedState) -> Led {
 }
 
 /// What a device cannot do is left alone.
-fn set_up_device(device: &mut smithay::reexports::input::Device, config: &Config, touchpad_off: bool) {
+fn set_up_device(device: &mut smithay::reexports::input::Device, config: &Config, touchpad_off: bool, touch_off: bool) {
+    // a touch screen is switched off at the device where the device offers it; the compositor drops its touches too
+    if device.has_capability(DeviceCapability::Touch) {
+        let modes = device.config_send_events_modes();
+        if modes.contains(SendEventsMode::DISABLED) {
+            let _ = device.config_send_events_set_mode(if touch_off { SendEventsMode::DISABLED } else { SendEventsMode::ENABLED });
+        }
+    }
     let touchpad = device.config_tap_finger_count() > 0;
     let wanted = if touchpad { &config.touchpad } else { &config.mouse };
     if touchpad {
@@ -708,13 +732,18 @@ fn screen_plugged(state: &mut State, node: DrmNode, connector: connector::Info, 
     }
     let preferred = connector.modes().iter().position(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED)).unwrap_or(0);
     let name = format!("{}-{}", connector.interface().as_str(), connector.interface_id());
+    let pixels = (modes[preferred].width, modes[preferred].height);
+    let built_in = matches!(connector.interface(), connector::Interface::EmbeddedDisplayPort | connector::Interface::LVDS | connector::Interface::DSI);
+    let size_mm = test_screen_mm().or_else(|| connector.size());
+    let dpi = screens::dpi(size_mm, pixels);
+    let dpi_scale = screens::dpi_scale(size_mm, pixels, built_in);
     let alias = identity(d.manager.device(), &connector).map(|i| i.text());
     if let Some(alias) = &alias {
         eprintln!("zohara-session: screen {name} is \"{alias}\"");
     }
     b.plugged_so_far += 1;
     let another = b.seen.insert(name.clone(), alias.clone()).is_some_and(|before| before != alias);
-    d.plugged.insert(crtc, Plugged { connector, head: Head { name: name.clone(), modes, preferred, alias }, since: b.plugged_so_far });
+    d.plugged.insert(crtc, Plugged { connector, head: Head { name: name.clone(), modes, preferred, alias, dpi, dpi_scale }, since: b.plugged_so_far });
     if another {
         screens::forget_wish(&mut state.screen_rules, &state.file_screens, &name);
     }
@@ -723,6 +752,13 @@ fn screen_plugged(state: &mut State, node: DrmNode, connector: connector::Info, 
 /// The panel named by `ZOHARA_TEST_PANEL`, for tests in a virtual machine. Empty and overlong names are not used.
 fn test_panel() -> Option<String> {
     std::env::var("ZOHARA_TEST_PANEL").ok().filter(|v| !v.is_empty() && v.len() <= 64 && !v.chars().any(char::is_control))
+}
+
+/// The size in millimetres named by `ZOHARA_TEST_SCREEN_MM=WxH`, for tests in a virtual machine.
+fn test_screen_mm() -> Option<(u32, u32)> {
+    let text = std::env::var("ZOHARA_TEST_SCREEN_MM").ok()?;
+    let (w, h) = text.split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?))
 }
 
 /// The make, model and serial number of a screen, from its EDID. None when the card does not give one.
@@ -752,7 +788,7 @@ impl State {
     /// Each screen as it is now; what [`screens::plan`] would be told to leave everything alone.
     fn screens_now(&self) -> Vec<Place> {
         let Some(b) = self.drm.as_ref() else { return Vec::new() };
-        let usual = self.scale();
+        let usual = self.chosen_scale();
         plugged(b)
             .into_iter()
             .map(|(node, crtc, p)| {
@@ -767,7 +803,7 @@ impl State {
                     enabled: lit.is_some(),
                     mode,
                     position: lit.map(|o| (o.current_location().x, o.current_location().y)).unwrap_or_default(),
-                    scale: lit.map(|o| o.current_scale().fractional_scale()).or_else(|| wish.and_then(|w| w.scale)).unwrap_or(usual),
+                    scale: lit.map(|o| o.current_scale().fractional_scale()).unwrap_or_else(|| screens::scale_for(&p.head, wish.and_then(|w| w.scale), usual)),
                     turn: lit.map(|o| o.current_transform()).or_else(|| wish.and_then(|w| w.turn)).unwrap_or(Transform::Normal),
                     mirror: b.mirrors.get(&p.head.name).cloned(),
                 }
@@ -775,14 +811,61 @@ impl State {
             .collect()
     }
 
+    /// The built-in screen's turn as it is lit now, and the turn the settings give it. None when it is not lit, shows
+    /// another screen's picture (it has that screen's turn), or another console is in front.
+    pub fn panel_turns_now(&self) -> Option<(Transform, Transform)> {
+        let b = self.drm.as_ref().filter(|b| !b.paused)?;
+        let test = self.test_panel_name();
+        let (node, crtc, p) = plugged(b).into_iter().find(|(_, _, p)| screens::is_panel(&p.head.name, test.as_deref()))?;
+        // nor while another screen shows the panel's picture: that one would turn with it, and outside screens never turn
+        if b.mirrors.contains_key(&p.head.name) || b.mirrors.values().any(|source| *source == p.head.name) {
+            return None;
+        }
+        let lit = b.devices.get(&node).and_then(|d| d.screens.get(&crtc)).map(|(o, _)| o.current_transform())?;
+        let settings = screens::wish_for(&self.screen_rules, &p.head).and_then(|w| w.turn).unwrap_or(Transform::Normal);
+        Some((lit, settings))
+    }
+
+    /// `rules`, but the panel the sensor turned stays as it is lit: arranging the screens anew (a settings change, a
+    /// screen plugged in, a screen program) must not turn it back for the sensor to turn it again. `sync_rotation` gives
+    /// the settings' turn back once the sensor is no longer followed. Only for planning: `rules` as given are what is kept.
+    fn rules_as_turned(&self, rules: &screens::Rules) -> screens::Rules {
+        let mut turned = rules.clone();
+        if let Some((lit, _)) = self.panel_turns_now().filter(|_| self.rotation.turned()) {
+            screens::keep_turn(&mut turned, &self.screen_rules, &self.heads(), self.test_panel_name().as_deref(), lit);
+        }
+        turned
+    }
+
+    /// Turns the built-in screen to `turn` (the sensor's, or the settings'). Nothing is saved: the settings file and the
+    /// remembered layout keep what they had, and nobody is asked to keep the screens.
+    pub fn turn_panel_now(&mut self, turn: Transform) -> Result<(), String> {
+        let test = self.test_panel_name();
+        let heads = self.heads();
+        let mut rules = self.screen_rules.clone();
+        for head in heads.iter().filter(|h| screens::is_panel(&h.name, test.as_deref())) {
+            let mut wish = screens::wish_for(&rules, head).cloned().unwrap_or_default();
+            wish.turn = Some(turn);
+            rules.insert(head.name.clone(), wish);
+        }
+        // planned anew, not only turned: a panel stood upright is narrower, and the screens beside it move with it
+        let (places, _) = screens::plan_anyway(&heads, &rules, self.chosen_scale());
+        eprintln!("zohara-session: built-in screen turn {turn:?}");
+        self.show_screens(&places)
+    }
+
     /// Screens were plugged or unplugged: there is always an arrangement, and what was asked is followed as far as it
     /// still can be.
     pub fn arrange_screens(&mut self) {
         let heads = self.heads();
         self.recall_layout(&heads);
-        let (places, gave_up) = screens::plan_anyway(&heads, &self.screen_rules, self.scale());
+        let (places, gave_up) = screens::plan_anyway(&heads, &self.rules_as_turned(&self.screen_rules), self.chosen_scale());
         if let Some(why) = gave_up {
             eprintln!("zohara-session: the screens are not arranged as asked: {why}");
+        }
+        for place in places.iter().filter(|p| p.enabled) {
+            let dpi = heads.iter().find(|h| h.name == place.name).and_then(|h| h.dpi);
+            eprintln!("zohara-session: screen {} DPI {}, scale {}", place.name, dpi.map_or("unknown".into(), |d| format!("{d:.0}")), place.scale);
         }
         if let Err(e) = self.show_screens(&places) {
             eprintln!("zohara-session: {e}");
@@ -798,7 +881,7 @@ impl State {
             return;
         }
         b.set_applied = key.clone();
-        let scale = self.scale();
+        let scale = self.chosen_scale();
         let Some(file) = screen_memory::path() else { return };
         let Some(rules) = screen_memory::remembered(heads, &self.file_screens, &file) else { return };
         // the settings file's wishes stay for the screens the memory says nothing about
@@ -826,7 +909,7 @@ impl State {
         if let Some(b) = self.drm.as_ref() {
             screens::lid_restore(&mut rules, &b.lid_off);
         }
-        let Ok(places) = screens::plan(&heads, &rules, self.scale()) else { return };
+        let Ok(places) = screens::plan(&heads, &rules, self.chosen_scale()) else { return };
         if !places.iter().any(|p| p.enabled) {
             return;
         }
@@ -848,7 +931,7 @@ impl State {
         }
         let heads = self.heads();
         let (rules, off) = screens::lid_rules(&heads, &self.screen_rules, &names);
-        let places = match screens::plan(&heads, &rules, self.scale()) {
+        let places = match screens::plan(&heads, &rules, self.chosen_scale()) {
             Ok(places) => places,
             Err(e) => {
                 eprintln!("zohara-session: the panel stays on: {e}");
@@ -926,7 +1009,7 @@ impl State {
                 b.lid_off.clear();
             }
         }
-        match screens::plan(&self.heads(), &self.screen_rules, self.scale()) {
+        match screens::plan(&self.heads(), &self.rules_as_turned(&self.screen_rules), self.chosen_scale()) {
             Ok(places) => {
                 if asked_anew {
                     self.count_asked();
@@ -951,7 +1034,7 @@ impl State {
         }
         let heads = self.heads();
         let now = self.screens_now();
-        let usual = self.scale();
+        let usual = self.chosen_scale();
         // what is left out stays as it is
         let mut rules = self.screen_rules.clone();
         let mut moved = false;
@@ -978,17 +1061,19 @@ impl State {
                     position: want.position.or_else(|| now.enabled.then_some(now.position)).or(kept.position),
                     // a size or a place nobody changed stays free to follow the settings
                     scale: want.scale.filter(|s| *s != now.scale).or(kept.scale),
-                    turn: want.turn.or(kept.turn),
+                    // a turn nobody changed is not kept: the one lit now may be the sensor's (see rotate.rs)
+                    turn: want.turn.filter(|t| *t != now.turn).or(kept.turn),
                     mirror: None,
                 },
             );
         }
-        let places = screens::plan(&heads, &rules, usual).or_else(|why| {
+        let planned = self.rules_as_turned(&rules);
+        let places = screens::plan(&heads, &planned, usual).or_else(|why| {
             // nobody asked to move anything, but a screen changed size or went off: close up the row
             if moved {
                 return Err(why);
             }
-            let mut loose = rules.clone();
+            let mut loose = planned.clone();
             loose.values_mut().for_each(|w| w.position = None);
             screens::plan(&heads, &loose, usual).map_err(|_| why)
         })?;
@@ -1037,10 +1122,10 @@ impl State {
         let now = self.screens_now();
         let mode = now.get(this).map_or(0, |p| p.mode);
         let mut rules = screens::mirror_rules(layout, &heads, this, mode, &self.screen_rules, &self.file_screens)?;
-        let places = screens::plan(&heads, &rules, self.scale()).or_else(|_| {
+        let places = screens::plan(&heads, &rules, self.chosen_scale()).or_else(|_| {
             // the places of the file may need a screen that is off now
             rules.values_mut().for_each(|w| w.position = None);
-            screens::plan(&heads, &rules, self.scale())
+            screens::plan(&heads, &rules, self.chosen_scale())
         })?;
         if apply { self.follow_rules(rules, &places, &now).map(drop) } else { Ok(()) }
     }
@@ -1437,15 +1522,15 @@ fn take_pictures(b: &mut DrmBackend, state: &mut State, node: DrmNode, crtc: crt
         let gles: &mut GlesRenderer = renderer.as_mut();
         // a window is drawn alone; a screen as it is shown
         let (own, transform);
+        // the lock may have come since the picture was asked for
         let made = match &want.window {
+            _ if state.lock.locked => {
+                want.frame.fail(CaptureFailureReason::Unknown);
+                continue;
+            }
             None => {
                 transform = output.current_transform();
                 drawn[usize::from(want.with_pointer)].get_or_insert_with(|| picture(gles, state, &output, &shown, want.with_pointer))
-            }
-            // the lock may have come since the picture was asked for
-            Some(_) if state.lock.locked => {
-                want.frame.fail(CaptureFailureReason::Unknown);
-                continue;
             }
             Some(surface) => {
                 transform = Transform::Normal;
