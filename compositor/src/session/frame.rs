@@ -61,6 +61,11 @@ const LONG_PRESS: Duration = Duration::from_millis(600);
 /// The width of title bar kept free of buttons, to take hold of the window by.
 const HOLD: i32 = 40;
 
+/// The least title bar, window button and room between buttons in tablet mode, in points.
+const TOUCH_TITLE: i32 = 44;
+const TOUCH_BUTTON: i32 = 32;
+const TOUCH_SPACING: i32 = 12;
+
 /// The sizes of a frame, in points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Metrics {
@@ -117,6 +122,12 @@ impl Metrics {
         }
         let text = (f64::from(self.text) * factor).round() as i32;
         Self { title: self.title.max(grown(text)), text, menu: self.menu.at_text(factor), ..self }
+    }
+
+    /// The sizes in tablet mode: a title bar and buttons a finger can hit.
+    pub fn for_touch(self) -> Self {
+        let title = self.title.max(TOUCH_TITLE);
+        Self { title, button: self.button.max(TOUCH_BUTTON).min(title - 4), spacing: self.spacing.max(TOUCH_SPACING), ..self }
     }
 }
 
@@ -293,6 +304,8 @@ pub struct Frames {
     pub metrics: Metrics,
     /// The preset's look, kept so that the metrics can be made again at another text size.
     look: Look,
+    /// Tablet mode: larger title bars.
+    tablet: bool,
     /// The text size in use, as a factor (`text_size`).
     pub text: f64,
     press: Option<Press>,
@@ -309,22 +322,31 @@ pub struct Frames {
 
 impl Frames {
     pub fn new() -> Self {
-        Self { metrics: Metrics::from(&Look::default()), look: Look::default(), text: 1.0, press: None, last_click: None, presses: 0, own_cursor: false, hover: None, hovers: 0, pictures: Pictures::new() }
+        Self { metrics: Metrics::from(&Look::default()), look: Look::default(), text: 1.0, tablet: false, press: None, last_click: None, presses: 0, own_cursor: false, hover: None, hovers: 0, pictures: Pictures::new() }
     }
 
     /// Takes the preset's look; true when the frames changed.
     pub fn set_look(&mut self, look: &Look) -> bool {
         self.look = look.clone();
-        let metrics = Metrics::from(look).at_text(self.text);
-        let changed = metrics != self.metrics;
-        self.metrics = metrics;
-        changed
+        self.remake()
     }
 
     /// Takes the size of all text; true when the frames changed.
     pub fn set_text_size(&mut self, factor: f64) -> bool {
         self.text = factor;
-        let metrics = Metrics::from(&self.look).at_text(factor);
+        self.remake()
+    }
+
+    /// Enters or leaves tablet mode's sizes; true when the frames changed.
+    pub fn set_tablet(&mut self, on: bool) -> bool {
+        self.tablet = on;
+        self.remake()
+    }
+
+    /// The sizes from the look, the text size and tablet mode.
+    fn remake(&mut self) -> bool {
+        let metrics = Metrics::from(&self.look).at_text(self.text);
+        let metrics = if self.tablet { metrics.for_touch() } else { metrics };
         let changed = metrics != self.metrics;
         self.metrics = metrics;
         changed
@@ -747,4 +769,18 @@ mod tests {
         assert!(small.text < m.text && small.title == m.title, "a smaller text keeps the bar");
     }
 
+
+    #[test]
+    fn tablet_mode_makes_the_title_bar_and_its_buttons_large_enough_for_a_finger() {
+        let usual = Metrics::from(&crate::sizes::Look::default());
+        let touch = usual.for_touch();
+        assert!(touch.title >= 44 && touch.button >= 32 && touch.button <= touch.title - 4 && touch.spacing >= 12);
+        let large = Metrics { title: 60, button: 40, spacing: 20, ..usual };
+        assert_eq!(large.for_touch(), large, "sizes that are larger already stay");
+        let mut frames = Frames::new();
+        assert!(frames.set_tablet(true));
+        assert!(!frames.set_text_size(1.0), "another change keeps the tablet sizes");
+        assert!(frames.set_tablet(false));
+        assert_eq!(frames.metrics, usual);
+    }
 }

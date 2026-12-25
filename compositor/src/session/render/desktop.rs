@@ -300,10 +300,15 @@ where
     R::TextureId: Clone + Send + 'static,
 {
     let scale = Scale::from(screen.scale);
+    // first: the map of layers is locked while it is held
+    let dialog = state.admin_dialog();
     let map = layer_map_for_output(screen.output);
     for &layer in wanted {
         for surface in map.layers_on(layer).rev() {
             let Some(at) = map.layer_geometry(surface) else { continue };
+            if state.barred_by_dialog(dialog.as_ref(), surface) {
+                continue;
+            }
             // the card of the last picture must not be in this one
             if screen.capture && state.kept_from_pictures(surface) {
                 continue;
