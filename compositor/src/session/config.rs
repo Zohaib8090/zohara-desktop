@@ -7,22 +7,52 @@
 //!
 //! [appearance]
 //! wallpaper = "/home/me/Pictures/sea.jpg"
+//! text_scale = 1.25              # 0.8 to 2.0 for all text (titles, menus, overview, the shell); 1 when absent
+//!
+//! [night_light]                  # warmer colours; Super+N switches it by hand
+//! on = false
+//! temperature = 4000             # kelvin; lower is warmer
+//! schedule = "off"               # "off", "sunset" (sunset to sunrise) or "custom" (from to to)
+//! from = "19:00"                 # custom: the time it comes on
+//! to = "07:00"                   # custom: the time it goes off
+//! latitude = 24.9                # sunset only, with longitude; without them: from 19:00 to 07:00
+//! longitude = 67.0
+//!
+//! [desktops]
+//! count = 4                      # 1 to 16 desktops
+//! names = ["Work", "Home"]       # the first ones; shown on the taskbar and in the notice on a change
+//! dynamic = false                # true: empty desktops go when left, and one empty one is kept at the end
+//!
+//! [corners]                      # pushed into an outer corner of the screens: "none", "show-desktop",
+//! top_left = "none"              # "start-menu", "quick-settings", "overview" or "lock"; once per visit to the corner
+//! top_right = "none"
+//! bottom_left = "none"
+//! bottom_right = "none"
 //!
 //! [keyboard]
-//! layout = "us,ur"               # xkb layouts
+//! layout = "us,pk"               # xkb layouts
 //! variant = ""
 //! options = "grp:alt_shift_toggle"
 //! repeat_rate = 25               # per second
 //! repeat_delay = 200             # milliseconds
+//! num_lock = true                # Num Lock when the session starts; left out: as it is
 //!
 //! [touchpad]
 //! tap = true
+//! disable_while_typing = true
+//! off_with_mouse = false         # the touchpad is off while a mouse is plugged in
+//! secondary_click = "corner"     # bottom-right, or "two_fingers"
+//! acceleration = "adaptive"      # or "flat"; left out: the device's own choice
+//! left_handed = false
+//! scroll_speed = 1.0             # 0.1 to 10; the scroll amount programs get
 //! natural_scroll = false
 //! speed = 0.0                    # -1 (slow) to 1 (fast)
 //!
 //! [mouse]
 //! natural_scroll = false
 //! speed = 0.0
+//! hide_after = 0                 # seconds still before the pointer is hidden; 0 never
+//! hide_while_typing = false      # hidden while keys are typed; back at the next movement, click or scroll
 //!
 //! [power]
 //! screen_off_after = 600         # seconds; 0 never
@@ -33,18 +63,41 @@
 //! [programs]
 //! terminal = "foot"
 //!
+//! [windows]
+//! shake = true                   # shaking a dragged title bar minimises the others; again brings them back
+//! focus = "click"                # or "follows-mouse": the window under the pointer takes the keyboard
+//! focus_delay = 150              # follows-mouse: milliseconds the pointer rests first
+//! raise_delay = 300              # follows-mouse: milliseconds of rest before the window is raised; left out: never
+//! show_size = true               # the size in points is shown while a window is resized
+//! show_size_moving = false       # and while it is moved
+//! placement = "cascade"          # where a new window opens; or "center" (also written as place)
+//! remember = false               # a program's window opens where it was last closed (per app id)
+//! snap_layouts = true            # resting on a maximise button, or Super+Z, offers the layouts; a drag to the top shows them
+//! edge_resistance = 0            # pixels of push at a shared screen edge before the pointer crosses; 0 off
+//!
+//! [screenshots]
+//! folder = "~/Pictures/Screenshots" # a whole path, or starting with ~ or $XDG_PICTURES_DIR; left out: that one
+//! copy = true                    # the picture also goes on the clipboard at once
+//! card = true                    # a card shows the picture, with Copy, Open, Show in folder and Delete
+//!
+//! [sounds]
+//! bell = "sound"                 # a program's system bell: "sound", "flash" (its title bar), or "off"
+//!
 //! [screens."HDMI-A-1"]           # one screen; each entry may be left out
 //! enabled = true
 //! mode = "1920x1080@60"
 //! position = [1920, 0]
 //! scale = 1.25
+//! rotate = 90                    # 0, 90, 180 or 270 degrees; flipped = true mirrors it left to right
+//! mirror = "DP-1"                # shows that screen's picture instead of a place of its own
 //!
-//! [window_rules]                 # how a program's new windows start, by its app_id
+//! [window_rules]                 # how a program's new windows start, by its app_id (* and ? are patterns)
 //! "org.kde.dolphin" = "maximised"    # or "left", "right"
+//! "foot" = { title = "scratch*", size = [800, 500], center = true }   # or a table: see window_rule.rs
 //!
 //! [shortcuts]                    # replaces the usual keys of that action
 //! terminal = "Super+T"
-//! close = ["Alt+F4", "Super+W"]
+//! close = ["Alt+F4", "Super+Q"]
 //! ```
 
 use std::{collections::BTreeMap, path::PathBuf, time::SystemTime};
@@ -53,9 +106,12 @@ use serde::Deserialize;
 use smithay::input::keyboard::{Keysym, ModifiersState, xkb};
 
 use crate::screens::{Rules, Wish, parse_mode};
+use crate::window_rule;
 
 /// More than any hand-written settings file needs.
 const MOST_BYTES: u64 = 64 * 1024;
+/// The longest delay a setting may ask for, in milliseconds (ten seconds).
+const MOST_DELAY_MS: u64 = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -66,13 +122,26 @@ pub enum Action {
     Minimise,
     Fullscreen,
     NextWindow,
+    /// Alt+` : the windows of the program in use, in the same panel as Alt+Tab.
+    NextProgramWindow,
     Screenshot,
     ScreenshotArea,
+    /// A picture of the window in use alone (Alt+Print).
+    ScreenshotWindow,
     SnapLeft,
     SnapRight,
     Lock,
+    NightLight,
+    /// The next keyboard layout of `[keyboard] layout`; with one layout nothing happens.
+    NextLayout,
     WindowMenu,
+    KeepAbove,
+    AllDesktops,
+    MoveWindow,
+    ResizeWindow,
     ShowDesktop,
+    Files,
+    Run,
     ScreenLeft,
     ScreenRight,
     DesktopLeft,
@@ -89,6 +158,33 @@ pub enum Action {
     MicMute,
     BrightnessUp,
     BrightnessDown,
+    /// Super pressed and let go alone. Not a setting: see key_hints.
+    StartMenu,
+    /// The quick settings of the shell's corner.
+    QuickSettings,
+    PowerMenu,
+    /// The list of notifications.
+    Notifications,
+    /// The clipboard history.
+    Clipboard,
+    /// The emoji picker.
+    Emoji,
+    /// The displays panel: which screens are lit (this screen only, extend, second screen only).
+    Displays,
+    /// The desktop that was shown before the one now (Super+BackSpace by default).
+    LastDesktop,
+    /// The program in that place of the taskbar (counted from 0): started when pinned and not running, else shown.
+    Taskbar(u8),
+    /// A normal window takes the height of the screen, or gives it back to its old size (Super+Alt+Up by default).
+    MaximiseVertical,
+    /// A normal window takes the width of the screen, or gives it back to its old size (Super+Alt+Right by default).
+    MaximiseHorizontal,
+    /// The snap layouts panel for the window in use (Super+Z by default).
+    SnapLayouts,
+    /// The overview: every window of this desktop as a grid of live pictures (Super+W by default).
+    Overview,
+    /// Pick a window with the cross pointer and force it to close (Super+Shift+Escape by default).
+    ForceClose,
 }
 
 impl Action {
@@ -119,13 +215,23 @@ impl Action {
             "minimise" => Self::Minimise,
             "fullscreen" => Self::Fullscreen,
             "next-window" => Self::NextWindow,
+            "next-program-window" => Self::NextProgramWindow,
             "screenshot" => Self::Screenshot,
             "screenshot-area" => Self::ScreenshotArea,
+            "screenshot-window" => Self::ScreenshotWindow,
             "snap-left" => Self::SnapLeft,
             "snap-right" => Self::SnapRight,
             "lock" => Self::Lock,
+            "night-light" => Self::NightLight,
+            "next-layout" => Self::NextLayout,
             "window-menu" => Self::WindowMenu,
+            "keep-above" => Self::KeepAbove,
+            "all-desktops" => Self::AllDesktops,
+            "move-window" => Self::MoveWindow,
+            "resize-window" => Self::ResizeWindow,
             "show-desktop" => Self::ShowDesktop,
+            "files" => Self::Files,
+            "run" => Self::Run,
             "screen-left" => Self::ScreenLeft,
             "screen-right" => Self::ScreenRight,
             "desktop-left" => Self::DesktopLeft,
@@ -146,9 +252,27 @@ impl Action {
             "mic-mute" => Self::MicMute,
             "brightness-up" => Self::BrightnessUp,
             "brightness-down" => Self::BrightnessDown,
-            _ => return None,
+            "quick-settings" => Self::QuickSettings,
+            "power-menu" => Self::PowerMenu,
+            "notifications" => Self::Notifications,
+            "clipboard" => Self::Clipboard,
+            "emoji" => Self::Emoji,
+            "displays" => Self::Displays,
+            "last-desktop" => Self::LastDesktop,
+            "maximise-vertical" => Self::MaximiseVertical,
+            "maximise-horizontal" => Self::MaximiseHorizontal,
+            "snap-layouts" => Self::SnapLayouts,
+            "overview" => Self::Overview,
+            "force-close" => Self::ForceClose,
+            _ => return taskbar_named(name),
         })
     }
+}
+
+/// `taskbar-1` to `taskbar-9`: the place on the taskbar, counted from 1 in the name.
+fn taskbar_named(name: &str) -> Option<Action> {
+    let n: u8 = name.strip_prefix("taskbar-")?.parse().ok()?;
+    (1..=9).contains(&n).then(|| Action::Taskbar(n - 1))
 }
 
 const USUAL: &[(Action, &str)] = &[
@@ -163,13 +287,20 @@ const USUAL: &[(Action, &str)] = &[
     (Action::NextWindow, "Super+Tab"),
     (Action::NextWindow, "Alt+Shift+Tab"),
     (Action::NextWindow, "Super+Shift+Tab"),
+    (Action::NextProgramWindow, "Alt+grave"),
+    (Action::NextProgramWindow, "Alt+Shift+grave"),
     (Action::Screenshot, "Print"),
     (Action::ScreenshotArea, "Super+Shift+S"),
+    (Action::ScreenshotWindow, "Alt+Print"),
     (Action::SnapLeft, "Super+Left"),
     (Action::SnapRight, "Super+Right"),
     (Action::Lock, "Super+L"),
+    (Action::NightLight, "Super+N"),
+    (Action::NextLayout, "Super+Space"),
     (Action::WindowMenu, "Alt+Space"),
     (Action::ShowDesktop, "Super+D"),
+    (Action::Files, "Super+E"),
+    (Action::Run, "Super+R"),
     (Action::ScreenLeft, "Super+Shift+Left"),
     (Action::ScreenRight, "Super+Shift+Right"),
     (Action::DesktopLeft, "Super+Ctrl+Left"),
@@ -190,6 +321,27 @@ const USUAL: &[(Action, &str)] = &[
     (Action::MicMute, "XF86AudioMicMute"),
     (Action::BrightnessUp, "XF86MonBrightnessUp"),
     (Action::BrightnessDown, "XF86MonBrightnessDown"),
+    (Action::QuickSettings, "Super+A"),
+    (Action::PowerMenu, "Super+X"),
+    (Action::Notifications, "Super+Shift+N"),
+    (Action::Clipboard, "Super+V"),
+    (Action::Emoji, "Super+period"),
+    (Action::Displays, "Super+P"),
+    (Action::LastDesktop, "Super+BackSpace"),
+    (Action::Taskbar(0), "Super+Alt+1"),
+    (Action::Taskbar(1), "Super+Alt+2"),
+    (Action::Taskbar(2), "Super+Alt+3"),
+    (Action::Taskbar(3), "Super+Alt+4"),
+    (Action::Taskbar(4), "Super+Alt+5"),
+    (Action::Taskbar(5), "Super+Alt+6"),
+    (Action::Taskbar(6), "Super+Alt+7"),
+    (Action::Taskbar(7), "Super+Alt+8"),
+    (Action::Taskbar(8), "Super+Alt+9"),
+    (Action::MaximiseVertical, "Super+Alt+Up"),
+    (Action::MaximiseHorizontal, "Super+Alt+Right"),
+    (Action::SnapLayouts, "Super+Z"),
+    (Action::Overview, "Super+W"),
+    (Action::ForceClose, "Super+Shift+Escape"),
 ];
 
 /// A key with the modifiers that go with it.
@@ -270,6 +422,45 @@ pub fn usable_scale(scale: f64) -> bool {
     (1.0..=3.0).contains(&scale) && (scale * 4.0).fract() == 0.0
 }
 
+/// When the night light comes on by itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Schedule {
+    #[default]
+    Off,
+    Sunset,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NightLight {
+    pub on: bool,
+    /// In kelvin: 6500 is daylight, lower is warmer.
+    pub temperature: u32,
+    pub schedule: Schedule,
+    /// "HH:MM", for `custom`.
+    pub from: String,
+    pub to: String,
+    /// For `sunset`: where the sun is. Both or neither.
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+}
+
+impl Default for NightLight {
+    fn default() -> Self {
+        Self {
+            on: false,
+            temperature: crate::night::USUAL,
+            schedule: Schedule::Off,
+            from: "19:00".into(),
+            to: "07:00".into(),
+            latitude: None,
+            longitude: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Appearance {
@@ -279,6 +470,18 @@ pub struct Appearance {
     pub animations: Option<bool>,
     /// How round the corners of framed windows are, in points; 0 is square. Not set: 8.
     pub corner_radius: Option<u8>,
+    /// After a window is snapped to a half, the other windows are offered for the free half. Not set: yes.
+    pub snap_assist: Option<bool>,
+    /// While a modal dialog is open over its parent, the parent is dimmed behind it. Off unless set.
+    pub dim_parent: bool,
+    /// The size of all text, as a factor of the usual one (`text_size`). Not set: 1.
+    pub text_scale: Option<f64>,
+}
+
+impl Appearance {
+    pub fn snap_assist(&self) -> bool {
+        self.snap_assist != Some(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -289,11 +492,13 @@ pub struct Keyboard {
     pub options: String,
     pub repeat_rate: i32,
     pub repeat_delay: i32,
+    /// Num Lock at the start of the session. None: as it is.
+    pub num_lock: Option<bool>,
 }
 
 impl Default for Keyboard {
     fn default() -> Self {
-        Self { layout: String::new(), variant: String::new(), options: String::new(), repeat_rate: 25, repeat_delay: 200 }
+        Self { layout: String::new(), variant: String::new(), options: String::new(), repeat_rate: 25, repeat_delay: 200, num_lock: None }
     }
 }
 
@@ -302,13 +507,29 @@ impl Default for Keyboard {
 pub struct Pointing {
     /// A tap counts as a click (touchpads).
     pub tap: bool,
+    /// The touchpad ignores touches while keys are typed (touchpads).
+    pub disable_while_typing: bool,
+    /// The touchpad is off while a mouse is plugged in (touchpads).
+    pub off_with_mouse: bool,
+    /// Two fingers, or a press in the bottom-right corner (touchpads).
+    pub secondary_click: SecondaryClick,
+    /// None: the device's own choice.
+    pub acceleration: Option<Acceleration>,
+    /// The left button is the main one (mouse and touchpad).
+    pub left_handed: bool,
+    /// Factor on the scroll amounts sent to programs, 0.1 to 10 (mouse and touchpad).
+    pub scroll_speed: f64,
     pub natural_scroll: bool,
     pub speed: f64,
+    /// Seconds without a movement before the pointer is hidden; 0: never. Mouse only.
+    pub hide_after: u64,
+    /// The pointer is hidden while keys are typed. Mouse only.
+    pub hide_while_typing: bool,
 }
 
 impl Default for Pointing {
     fn default() -> Self {
-        Self { tap: true, natural_scroll: false, speed: 0.0 }
+        Self { tap: true, disable_while_typing: true, off_with_mouse: false, secondary_click: SecondaryClick::Corner, acceleration: None, left_handed: false, scroll_speed: 1.0, natural_scroll: false, speed: 0.0, hide_after: 0, hide_while_typing: false }
     }
 }
 
@@ -344,6 +565,197 @@ struct ScreenEntry {
     mode: Option<String>,
     position: Option<[i32; 2]>,
     scale: Option<Number>,
+    rotate: Option<u32>,
+    flipped: Option<bool>,
+    mirror: Option<String>,
+}
+
+/// How pointer movement speeds up: adaptive (faster for quick moves) or flat (the same at any speed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Acceleration {
+    Adaptive,
+    Flat,
+}
+
+/// How the touchpad makes its secondary (right) click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondaryClick {
+    TwoFingers,
+    Corner,
+}
+
+/// How the window under the pointer gets the keyboard. `hover` is read as `follows-mouse`, as it was written before.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Focus {
+    #[default]
+    Click,
+    #[serde(alias = "hover")]
+    FollowsMouse,
+}
+
+/// Where a new window opens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Place {
+    /// As it always has: a little further down and across for each new window.
+    #[default]
+    Cascade,
+    Center,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Windows {
+    /// Shaking a dragged title bar minimises the others, and shaking again brings them back. Not set: yes.
+    pub shake: Option<bool>,
+    pub focus: Focus,
+    /// Milliseconds the pointer rests on a window before it takes the keyboard (`follows-mouse`). Not set: 150.
+    pub focus_delay: Option<u64>,
+    /// Milliseconds the pointer rests on a window before it is raised (`follows-mouse` only). Not set: never.
+    pub raise_delay: Option<u64>,
+    /// The size of a window is shown in points while it is resized. Not set: yes. Moving shows no label.
+    pub show_size: Option<bool>,
+    /// The size is shown while a window is moved too. Off unless set.
+    pub show_size_moving: bool,
+    /// Where a new window opens: `placement` is read as well, as it is in the config reference.
+    #[serde(alias = "placement")]
+    pub place: Place,
+    /// A program's window opens at the size and place it was last closed at. Off unless set.
+    pub remember: bool,
+    /// Resting on a maximise button, or Super+Z, offers the snap layouts; a drag to the top of the screen shows them too.
+    /// Not set: yes.
+    pub snap_layouts: Option<bool>,
+    /// Pixels of push at an edge shared with another screen before the pointer goes over. 0 (the default) is off.
+    pub edge_resistance: u32,
+}
+
+impl Windows {
+    pub fn shake(&self) -> bool {
+        self.shake != Some(false)
+    }
+
+    /// How long the pointer rests before the keyboard follows it.
+    pub fn focus_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.focus_delay.unwrap_or(150).min(MOST_DELAY_MS))
+    }
+
+    /// How long the pointer rests before the window is raised, or None when it is never raised by resting.
+    pub fn raise_delay(&self) -> Option<std::time::Duration> {
+        self.raise_delay.map(|ms| std::time::Duration::from_millis(ms.min(MOST_DELAY_MS)))
+    }
+
+    pub fn show_size(&self) -> bool {
+        self.show_size != Some(false)
+    }
+
+    pub fn snap_layouts(&self) -> bool {
+        self.snap_layouts != Some(false)
+    }
+}
+
+/// What a program's system bell does: `[sounds] bell`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Bell {
+    /// A short sound from the sound theme, at most a few a second.
+    #[default]
+    Sound,
+    /// The title bar of the window that rang flashes.
+    Flash,
+    Off,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Sounds {
+    pub bell: Bell,
+}
+
+/// How many desktops there are, their names in order (a name not given is "Desktop" and its number), and whether they
+/// come and go by themselves. Names have their control characters taken out and are kept short.
+/// What becomes of a screenshot (`shots`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Screenshots {
+    /// Empty: `Screenshots` in the pictures folder. One that cannot be used is said so when a picture is taken.
+    pub folder: String,
+    pub copy: bool,
+    pub card: bool,
+}
+
+impl Default for Screenshots {
+    fn default() -> Self {
+        Self { folder: String::new(), copy: true, card: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Desktops {
+    pub count: usize,
+    pub names: Vec<String>,
+    pub dynamic: bool,
+}
+
+impl Default for Desktops {
+    fn default() -> Self {
+        Self { count: crate::desktops::DEFAULT, names: Vec::new(), dynamic: false }
+    }
+}
+
+/// What an outer corner of the screens does when the pointer is pushed into it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub enum CornerAction {
+    #[default]
+    #[serde(rename = "none")]
+    Nothing,
+    #[serde(rename = "show-desktop")]
+    ShowDesktop,
+    #[serde(rename = "start-menu")]
+    StartMenu,
+    #[serde(rename = "quick-settings")]
+    QuickSettings,
+    #[serde(rename = "lock")]
+    Lock,
+    #[serde(rename = "overview")]
+    Overview,
+}
+
+impl CornerAction {
+    pub fn action(self) -> Option<Action> {
+        match self {
+            Self::Nothing => None,
+            Self::ShowDesktop => Some(Action::ShowDesktop),
+            Self::StartMenu => Some(Action::StartMenu),
+            Self::QuickSettings => Some(Action::QuickSettings),
+            Self::Lock => Some(Action::Lock),
+            Self::Overview => Some(Action::Overview),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Corners {
+    pub top_left: CornerAction,
+    pub top_right: CornerAction,
+    pub bottom_left: CornerAction,
+    pub bottom_right: CornerAction,
+}
+
+impl Corners {
+    pub fn get(&self, spot: crate::corners::Spot) -> CornerAction {
+        use crate::corners::Spot;
+        match spot {
+            Spot::TopLeft => self.top_left,
+            Spot::TopRight => self.top_right,
+            Spot::BottomLeft => self.bottom_left,
+            Spot::BottomRight => self.bottom_right,
+        }
+    }
 }
 
 /// How the new windows of a program start.
@@ -358,6 +770,8 @@ pub enum Start {
 /// More screens or rules than anyone has.
 const MOST_SCREENS: usize = 16;
 const MOST_RULES: usize = 64;
+/// The most push an edge can hold back, in pixels.
+const MOST_RESISTANCE: u32 = 200;
 
 fn plain_name(name: &str, longest: usize) -> bool {
     !name.is_empty() && name.len() <= longest && !name.chars().any(char::is_control)
@@ -383,7 +797,17 @@ fn screen_rules(entries: &BTreeMap<String, ScreenEntry>) -> Result<Rules, String
         if e.position.is_some_and(|p| p.iter().any(|v| v.unsigned_abs() > 32_767)) {
             return Err(format!("screens.{name}.position is too far away"));
         }
-        rules.insert(name.clone(), Wish { enabled: e.enabled, mode, position: e.position.map(|[x, y]| (x, y)), scale });
+        let turn = match (e.rotate, e.flipped) {
+            (None, None) => None,
+            (rotate, flipped) => {
+                let turn = crate::screens::turn_of(rotate.unwrap_or(0), flipped.unwrap_or(false));
+                Some(turn.ok_or_else(|| format!("screens.{name}.rotate must be 0, 90, 180 or 270"))?)
+            }
+        };
+        if e.mirror.as_deref().is_some_and(|m| !plain_name(m, 64)) {
+            return Err(format!("screens.{name}.mirror is empty, too long or odd"));
+        }
+        rules.insert(name.clone(), Wish { enabled: e.enabled, mode, position: e.position.map(|[x, y]| (x, y)), scale, turn, mirror: e.mirror.clone() });
     }
     Ok(rules)
 }
@@ -400,13 +824,19 @@ enum Keys {
 struct File {
     display: Display,
     appearance: Appearance,
+    night_light: NightLight,
     keyboard: Keyboard,
     touchpad: Pointing,
     mouse: Pointing,
     programs: Programs,
     power: Power,
+    windows: Windows,
+    sounds: Sounds,
+    screenshots: Screenshots,
+    desktops: Desktops,
+    corners: Corners,
     screens: BTreeMap<String, ScreenEntry>,
-    window_rules: BTreeMap<String, Start>,
+    window_rules: BTreeMap<String, toml::Value>,
     shortcuts: BTreeMap<String, Keys>,
 }
 
@@ -414,14 +844,20 @@ struct File {
 pub struct Config {
     pub display: Display,
     pub appearance: Appearance,
+    pub night_light: NightLight,
     pub keyboard: Keyboard,
     pub touchpad: Pointing,
     pub mouse: Pointing,
     pub programs: Programs,
     pub power: Power,
+    pub windows: Windows,
+    pub sounds: Sounds,
+    pub screenshots: Screenshots,
+    pub desktops: Desktops,
+    pub corners: Corners,
     pub screens: Rules,
-    /// Exact `app_id`s; nothing is matched by pattern and nothing is run.
-    pub window_rules: BTreeMap<String, Start>,
+    /// Exact app ids before patterns, then in the order of the file's keys; the first rule that matches a window is used.
+    pub window_rules: Vec<window_rule::Rule>,
     pub shortcuts: Vec<(Chord, Action)>,
 }
 
@@ -433,9 +869,19 @@ impl Default for Config {
 
 impl Config {
     pub fn from_text(text: &str) -> Result<Self, String> {
-        let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut file: File = toml::from_str(text).map_err(|e| e.to_string())?;
         if file.display.scale.is_some_and(|s| !usable_scale(s.value())) {
             return Err("display.scale must be 1 to 3 in steps of 0.25".into());
+        }
+        let night = &file.night_light;
+        if crate::night::clock(&night.from).is_none() || crate::night::clock(&night.to).is_none() {
+            return Err("night_light.from and night_light.to must be times as \"HH:MM\"".into());
+        }
+        if night.latitude.is_some() != night.longitude.is_some() {
+            return Err("night_light.latitude and night_light.longitude are set together".into());
+        }
+        if night.latitude.is_some_and(|l| !(-90.0..=90.0).contains(&l)) || night.longitude.is_some_and(|l| !(-180.0..=180.0).contains(&l)) {
+            return Err("night_light.latitude is -90 to 90 and longitude -180 to 180".into());
         }
         if !(0..=100).contains(&file.keyboard.repeat_rate) || !(100..=2000).contains(&file.keyboard.repeat_delay) {
             return Err("keyboard.repeat_rate must be 0 to 100 and repeat_delay 100 to 2000".into());
@@ -444,6 +890,23 @@ impl Config {
             if !(-1.0..=1.0).contains(&p.speed) {
                 return Err(format!("{name}.speed must be between -1 and 1"));
             }
+            if !(0.1..=10.0).contains(&p.scroll_speed) {
+                return Err(format!("{name}.scroll_speed must be between 0.1 and 10"));
+            }
+        }
+        // the pointer is one: it is hidden by the mouse's settings only
+        if file.touchpad.hide_after != 0 || file.touchpad.hide_while_typing {
+            return Err("touchpad.hide_after and touchpad.hide_while_typing are set under [mouse]".into());
+        }
+        let hide = file.mouse.hide_after;
+        if hide != 0 && !(1..=86_400).contains(&hide) {
+            return Err("mouse.hide_after must be 0 (never) or 1 to 86400 seconds".into());
+        }
+        if file.appearance.text_scale.is_some_and(|t| !crate::text_size::usable(t)) {
+            return Err(format!("appearance.text_scale must be {} to {}", crate::text_size::LEAST, crate::text_size::MOST));
+        }
+        if file.windows.edge_resistance > MOST_RESISTANCE {
+            return Err(format!("windows.edge_resistance must be 0 (off) to {MOST_RESISTANCE} pixels"));
         }
         let off = file.power.screen_off_after;
         if off != 0 && !(5..=86_400).contains(&off) {
@@ -454,10 +917,24 @@ impl Config {
                 return Err(format!("power.{name} must be 0 (never) or 10 to 86400 seconds"));
             }
         }
-        let screens = screen_rules(&file.screens)?;
-        if file.window_rules.len() > MOST_RULES || !file.window_rules.keys().all(|id| plain_name(id, 255)) {
-            return Err(format!("window_rules takes at most {MOST_RULES} app_ids of 1 to 255 characters"));
+        if !(1..=crate::desktops::MOST).contains(&file.desktops.count) {
+            return Err(format!("desktops.count must be 1 to {}", crate::desktops::MOST));
         }
+        file.desktops.names = crate::desktops::clean_names(&file.desktops.names);
+        let screens = screen_rules(&file.screens)?;
+        if file.window_rules.len() > MOST_RULES {
+            return Err(format!("window_rules takes at most {MOST_RULES} rules"));
+        }
+        // a bad rule is named and left out; it does not stop the file
+        let mut rules = Vec::new();
+        for (id, value) in &file.window_rules {
+            match window_rule::parse(id, value) {
+                Ok(rule) => rules.push(rule),
+                Err(why) => eprintln!("window_rules.\"{}\" left out: {why}", window_rule::short(id)),
+            }
+        }
+        // the more exact rule first; else in the order of the keys
+        rules.sort_by_key(window_rule::Rule::rank);
         let mut chosen = Vec::new();
         for (name, keys) in &file.shortcuts {
             let action = Action::named(name).ok_or_else(|| format!("there is no action called \"{name}\""))?;
@@ -481,13 +958,19 @@ impl Config {
         Ok(Self {
             display: file.display,
             appearance: file.appearance,
+            night_light: file.night_light,
             keyboard: file.keyboard,
             touchpad: file.touchpad,
             mouse: file.mouse,
             programs: file.programs,
             power: file.power,
+            windows: file.windows,
+            sounds: file.sounds,
+            screenshots: file.screenshots,
+            desktops: file.desktops,
+            corners: file.corners,
             screens,
-            window_rules: file.window_rules,
+            window_rules: rules,
             shortcuts,
         })
     }
@@ -555,6 +1038,158 @@ mod tests {
     }
 
     #[test]
+    fn super_alt_digits_are_the_taskbar_programs_and_do_not_take_the_desktops() {
+        let c = Config::default();
+        // Super+1 to 4 stay the desktops; Super+Alt+1 to 9 are the taskbar's programs
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::_1), Some(Action::Desktop(0)));
+        assert_eq!(c.action_for(&mods(false, true, false, true), Keysym::_1), Some(Action::Taskbar(0)));
+        assert_eq!(c.action_for(&mods(false, true, false, true), Keysym::_9), Some(Action::Taskbar(8)));
+        // the place can be moved like any action: its usual key is replaced
+        let moved = Config::from_text("[shortcuts]\ntaskbar-3 = \"Super+Alt+7\"\n").unwrap();
+        assert_eq!(moved.action_for(&mods(false, true, false, true), Keysym::_7), Some(Action::Taskbar(2)));
+        assert_eq!(super::taskbar_named("taskbar-0"), None);
+        assert_eq!(super::taskbar_named("taskbar-10"), None);
+        assert_eq!(super::taskbar_named("taskbar-9"), Some(Action::Taskbar(8)));
+    }
+
+    #[test]
+    fn power_menu_has_its_key_and_can_be_moved() {
+        let c = Config::default();
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::x), Some(Action::PowerMenu));
+        let moved = Config::from_text("[shortcuts]\npower-menu = \"Super+P\"\n").unwrap();
+        assert_eq!(moved.action_for(&mods(false, false, false, true), Keysym::p), Some(Action::PowerMenu));
+    }
+
+    #[test]
+    fn the_displays_panel_is_super_p_and_can_be_moved() {
+        let c = Config::default();
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::p), Some(Action::Displays));
+        let moved = Config::from_text("[shortcuts]\ndisplays = \"Super+Shift+D\"\n").unwrap();
+        assert_eq!(moved.action_for(&mods(false, false, true, true), Keysym::d), Some(Action::Displays));
+        assert_eq!(moved.action_for(&mods(false, false, false, true), Keysym::p), None, "its usual key is replaced");
+        assert!(Config::from_text("[shortcuts]\ndisplays = \"Super+Nothing\"\n").is_err());
+    }
+
+    #[test]
+    fn the_text_size_is_read_between_four_fifths_and_twice() {
+        assert_eq!(Config::default().appearance.text_scale, None, "absent: one");
+        let c = Config::from_text("[appearance]\ntext_scale = 1.25\n").unwrap();
+        assert_eq!(c.appearance.text_scale, Some(1.25));
+        assert!(Config::from_text("[appearance]\ntext_scale = 2.5\n").unwrap_err().contains("text_scale"));
+        assert!(Config::from_text("[appearance]\ntext_scale = 0.5\n").is_err());
+        assert!(Config::from_text("[appearance]\ntext_scale = nan\n").is_err());
+    }
+
+    #[test]
+    fn quick_settings_has_its_key_and_can_be_moved() {
+        let c = Config::default();
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::a), Some(Action::QuickSettings));
+        let moved = Config::from_text("[shortcuts]\nquick-settings = \"Super+S\"\n").unwrap();
+        assert_eq!(moved.action_for(&mods(false, false, false, true), Keysym::s), Some(Action::QuickSettings));
+        assert_eq!(moved.action_for(&mods(false, false, false, true), Keysym::a), None);
+        assert!(Config::from_text("[shortcuts]\nquick-settings = \"Super+Nothing\"\n").is_err());
+    }
+
+    #[test]
+    fn last_desktop_is_super_backspace_and_can_be_moved() {
+        let c = Config::default();
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::BackSpace), Some(Action::LastDesktop));
+        let moved = Config::from_text("[shortcuts]\nlast-desktop = \"Super+Z\"\n").unwrap();
+        assert_eq!(moved.action_for(&mods(false, false, false, true), Keysym::z), Some(Action::LastDesktop));
+        assert_eq!(moved.action_for(&mods(false, false, false, true), Keysym::BackSpace), None);
+    }
+
+    #[test]
+    fn desktop_names_are_read_and_checked() {
+        let c = Config::from_text("[desktops]\nnames = [\"Work\", \"Home\"]\n").unwrap();
+        assert_eq!(c.desktops.names, vec!["Work".to_owned(), "Home".to_owned()]);
+        assert_eq!(c.desktops.count, 4, "four when absent");
+        assert!(!c.desktops.dynamic);
+        assert!(Config::default().desktops.names.is_empty());
+        assert!(Config::from_text("[desktops]\nnames = [\"\"]\n").is_ok(), "an empty name is the number");
+        assert!(Config::from_text("[desktops]\nnames = [\"a\\nb\"]\n").is_ok(), "control characters are taken out");
+        assert_eq!(Config::from_text("[desktops]\nnames = [\"a\\u0007b\"]\n").unwrap().desktops.names, vec!["ab".to_owned()]);
+        assert_eq!(Config::from_text("[desktops]\nnames = [\" Work \"]\n").unwrap().desktops.names, vec!["Work".to_owned()]);
+        assert_eq!(Config::from_text("[desktops]\nnames = [\"123456789012345678901234567\"]\n").unwrap().desktops.names[0].chars().count(), 24);
+        assert!(Config::from_text("[desktops]\nnaems = [\"x\"]\n").is_err(), "unknown keys are refused");
+    }
+
+    #[test]
+    fn desktop_count_and_dynamic_are_read_and_checked() {
+        let c = Config::from_text("[desktops]\ncount = 9\ndynamic = true\n").unwrap();
+        assert_eq!((c.desktops.count, c.desktops.dynamic), (9, true));
+        assert!(Config::from_text("[desktops]\ncount = 0\n").is_err(), "one at least");
+        assert!(Config::from_text("[desktops]\ncount = 17\n").is_err(), "sixteen at most");
+        assert_eq!(Config::from_text("[desktops]\ncount = 16\n").unwrap().desktops.count, 16);
+    }
+
+    #[test]
+    fn corners_are_read_and_default_to_nothing() {
+        let c = Config::from_text("[corners]\ntop_left = \"show-desktop\"\nbottom_right = \"lock\"\n").unwrap();
+        assert_eq!(c.corners.top_left, CornerAction::ShowDesktop);
+        assert_eq!(c.corners.bottom_right.action(), Some(Action::Lock));
+        assert_eq!(c.corners.top_right, CornerAction::Nothing);
+        assert_eq!(Config::default().corners, Corners::default());
+        assert_eq!(CornerAction::StartMenu.action(), Some(Action::StartMenu));
+        assert_eq!(CornerAction::QuickSettings.action(), Some(Action::QuickSettings));
+        assert_eq!(CornerAction::Nothing.action(), None);
+        assert!(Config::from_text("[corners]\ntop_left = \"close\"\n").is_err());
+        assert!(Config::from_text("[corners]\ntop = \"lock\"\n").is_err());
+    }
+
+    #[test]
+    fn the_overview_is_on_super_w_and_a_corner() {
+        let c = Config::from_text("").unwrap();
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::w), Some(Action::Overview));
+        let corner = Config::from_text("[corners]\ntop_right = \"overview\"\n").unwrap();
+        assert_eq!(corner.corners.top_right.action(), Some(Action::Overview));
+        assert!(Config::from_text("[shortcuts]\noverview = \"Super+W\"\n").is_ok());
+    }
+
+    #[test]
+    fn clipboard_is_super_v_and_can_be_moved() {
+        let c = Config::default();
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::v), Some(Action::Clipboard));
+        let moved = Config::from_text("[shortcuts]\nclipboard = \"Super+Shift+V\"\n").unwrap();
+        assert_eq!(moved.action_for(&mods(false, false, true, true), Keysym::v), Some(Action::Clipboard));
+        assert_eq!(moved.action_for(&mods(false, false, false, true), Keysym::v), None);
+        assert!(Config::from_text("[shortcuts]\nclipboard = \"Super+Nothing\"\n").is_err());
+    }
+
+    #[test]
+    fn emoji_is_super_period_and_can_be_moved() {
+        let c = Config::default();
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::period), Some(Action::Emoji));
+        let moved = Config::from_text("[shortcuts]\nemoji = \"Super+Shift+E\"\n").unwrap();
+        assert_eq!(moved.action_for(&mods(false, false, true, true), Keysym::e), Some(Action::Emoji));
+        assert_eq!(moved.action_for(&mods(false, false, false, true), Keysym::period), None);
+        assert!(Config::from_text("[shortcuts]\nemoji = \"Super+Nothing\"\n").is_err());
+    }
+
+    #[test]
+    fn the_night_light_schedule_is_read_and_checked() {
+        let c = Config::from_text("[night_light]\nschedule = \"custom\"\nfrom = \"22:30\"\nto = \"6:45\"\n").unwrap();
+        assert_eq!(c.night_light.schedule, Schedule::Custom);
+        assert_eq!((c.night_light.from.as_str(), c.night_light.to.as_str()), ("22:30", "6:45"));
+        let s = Config::from_text("[night_light]\nschedule = \"sunset\"\nlatitude = 51.5\nlongitude = -0.1\n").unwrap();
+        assert_eq!((s.night_light.schedule, s.night_light.latitude), (Schedule::Sunset, Some(51.5)));
+        assert_eq!(Config::default().night_light.schedule, Schedule::Off);
+        assert!(Config::from_text("[night_light]\nschedule = \"always\"\n").is_err());
+        assert!(Config::from_text("[night_light]\nfrom = \"25:00\"\n").is_err());
+        assert!(Config::from_text("[night_light]\nlatitude = 51.5\n").is_err(), "a latitude needs a longitude");
+        assert!(Config::from_text("[night_light]\nschedule = \"sunset\"\nlatitude = 91\nlongitude = 0\n").is_err());
+    }
+
+    #[test]
+    fn notifications_is_shift_n_and_night_light_keeps_n() {
+        let c = Config::default();
+        assert_eq!(c.action_for(&mods(false, false, true, true), Keysym::n), Some(Action::Notifications));
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::n), Some(Action::NightLight));
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::a), Some(Action::QuickSettings));
+        assert!(Config::from_text("[shortcuts]\nnotifications = \"Super+Nothing\"\n").is_err());
+    }
+
+    #[test]
     fn a_chosen_key_replaces_the_usual_ones_of_that_action_only() {
         let c = Config::from_text("[shortcuts]\nterminal = \"Super+T\"\nclose = [\"Super+W\", \"Ctrl+Alt+K\"]\n").unwrap();
         assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::t), Some(Action::Terminal));
@@ -571,12 +1206,29 @@ mod tests {
     }
 
     #[test]
+    fn the_next_layout_key_is_super_space_unless_chosen() {
+        let c = Config::default();
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::space), Some(Action::NextLayout));
+        let chosen = Config::from_text("[shortcuts]\nnext-layout = \"Ctrl+Alt+L\"\n").unwrap();
+        assert_eq!(chosen.action_for(&mods(false, false, false, true), Keysym::space), None);
+        assert_eq!(chosen.action_for(&mods(true, true, false, false), Keysym::l), Some(Action::NextLayout));
+    }
+
+    #[test]
     fn sizes_in_quarters() {
         for good in ["1", "2", "1.25", "1.5", "1.75", "2.0", "3"] {
             let c = Config::from_text(&format!("[display]\nscale = {good}\n")).unwrap();
             assert_eq!(c.display.scale.unwrap().value(), good.parse::<f64>().unwrap());
         }
         assert_eq!(Config::default().display.scale, None);
+    }
+
+    #[test]
+    fn a_screen_may_be_named_by_make_model_serial() {
+        let c = Config::from_text("[screens.\"DEL U2719D CN0ABC\"]\nposition = [0, 0]\n[screens.\"DP-1\"]\nenabled = false\n").unwrap();
+        assert_eq!(c.screens["DEL U2719D CN0ABC"].position, Some((0, 0)));
+        assert_eq!(c.screens["DP-1"].enabled, Some(false));
+        assert!(Config::from_text(&format!("[screens.\"{}\"]\n", "x".repeat(65))).is_err());
     }
 
     #[test]
@@ -588,27 +1240,127 @@ mod tests {
         let hdmi = &c.screens["HDMI-A-1"];
         assert_eq!((hdmi.mode, hdmi.position, hdmi.scale), (Some((1920, 1080, Some(60_000))), Some((1280, 0)), Some(1.5)));
         assert_eq!(c.screens["eDP-1"].enabled, Some(false));
-        assert_eq!(c.window_rules["org.kde.dolphin"], Start::Maximised);
-        assert_eq!(c.window_rules["foot"], Start::Left);
+        assert!(c.window_rules.iter().any(|r| r.app_id == "org.kde.dolphin" && r.start == Some(Start::Maximised)));
+        let turned = Config::from_text("[screens.A]\nrotate = 90\nflipped = true\n[screens.B]\nmirror = \"A\"\n[screens.C]\nflipped = true\n").unwrap();
+        assert_eq!(turned.screens["A"].turn, Some(smithay::utils::Transform::Flipped90));
+        assert_eq!(turned.screens["B"].mirror.as_deref(), Some("A"));
+        assert_eq!(turned.screens["C"].turn, Some(smithay::utils::Transform::Flipped));
+        assert_eq!(turned.screens["B"].turn, None);
+        assert!(c.window_rules.iter().any(|r| r.app_id == "foot" && r.start == Some(Start::Left)));
         assert!(Config::default().screens.is_empty() && Config::default().window_rules.is_empty());
         for bad in [
             "[screens.A]\nmode = \"big\"\n",
             "[screens.A]\nscale = 1.1\n",
             "[screens.A]\nposition = [100000, 0]\n",
             "[screens.A]\nposition = [1]\n",
-            "[screens.A]\nrotate = 90\n",
-            "[window_rules]\nfoot = \"floating\"\n",
-            "[window_rules]\nfoot = { exec = \"rm\" }\n",
-            "[window_rules]\n\"\" = \"left\"\n",
+            "[screens.A]\nrotate = 45\n",
+            "[screens.A]\nrotate = -90\n",
+            "[screens.A]\nmirror = \"\"\n",
         ] {
             assert!(Config::from_text(bad).is_err(), "accepted: {bad}");
         }
+        // a bad rule is left out and the good ones stay
+        let some = Config::from_text("[window_rules]\nfoot = \"floating\"\nbar = \"left\"\n\"\" = \"left\"\nbaz = { exec = \"rm\" }\n").unwrap();
+        assert_eq!(some.window_rules.len(), 1);
+        assert_eq!(some.window_rules[0].app_id, "bar");
     }
 
     #[test]
     fn suspend_times_are_read() {
         let p = Config::from_text("[power]\nsuspend_after = 1800\nsuspend_after_on_battery = 0\nsuspend_on_lid_close = false\n").unwrap().power;
         assert_eq!((p.suspend_after, p.suspend_after_on_battery, p.suspend_on_lid_close, p.screen_off_after), (1800, 0, false, 600));
+    }
+
+    #[test]
+    fn touchpad_typing_pause_is_on_unless_turned_off() {
+        assert!(Config::default().touchpad.disable_while_typing);
+        assert!(!Config::from_text("[touchpad]\ndisable_while_typing = false\n").unwrap().touchpad.disable_while_typing);
+        assert!(Config::from_text("[touchpad]\ndisable_while_typing = \"no\"\n").is_err());
+    }
+
+    #[test]
+    fn touchpad_off_with_a_mouse_is_off_unless_turned_on() {
+        assert!(!Config::default().touchpad.off_with_mouse);
+        assert!(Config::from_text("[touchpad]\noff_with_mouse = true\n").unwrap().touchpad.off_with_mouse);
+        assert!(Config::from_text("[touchpad]\noff_with_mouse = 1\n").is_err());
+    }
+
+    #[test]
+    fn scroll_speed_is_one_unless_changed_within_a_tenth_to_ten() {
+        assert_eq!(Config::default().mouse.scroll_speed, 1.0);
+        assert_eq!(Config::from_text("[touchpad]\nscroll_speed = 2.5\n").unwrap().touchpad.scroll_speed, 2.5);
+        assert_eq!(Config::from_text("[mouse]\nscroll_speed = 10\n").unwrap().mouse.scroll_speed, 10.0);
+        for bad in ["[mouse]\nscroll_speed = 0\n", "[mouse]\nscroll_speed = 0.05\n", "[touchpad]\nscroll_speed = 10.5\n", "[touchpad]\nscroll_speed = nan\n"] {
+            assert!(Config::from_text(bad).is_err(), "accepted: {bad}");
+        }
+    }
+
+    #[test]
+    fn the_pointer_is_never_hidden_unless_chosen() {
+        let d = Config::default().mouse;
+        assert_eq!((d.hide_after, d.hide_while_typing), (0, false));
+        let m = Config::from_text("[mouse]\nhide_after = 30\nhide_while_typing = true\n").unwrap().mouse;
+        assert_eq!((m.hide_after, m.hide_while_typing), (30, true));
+        assert_eq!(Config::from_text("[mouse]\nhide_after = 0\n").unwrap().mouse.hide_after, 0);
+        for bad in ["[mouse]\nhide_after = 100000\n", "[mouse]\nhide_after = -1\n", "[mouse]\nhide_while_typing = \"yes\"\n"] {
+            assert!(Config::from_text(bad).is_err(), "accepted: {bad}");
+        }
+        for bad in ["[touchpad]\nhide_after = 30\n", "[touchpad]\nhide_while_typing = true\n"] {
+            let why = Config::from_text(bad).unwrap_err();
+            assert!(why.contains("[mouse]"), "{why}");
+        }
+    }
+
+    #[test]
+    fn left_handed_is_off_unless_turned_on() {
+        assert!(!Config::default().mouse.left_handed);
+        assert!(Config::from_text("[mouse]\nleft_handed = true\n").unwrap().mouse.left_handed);
+        assert!(Config::from_text("[touchpad]\nleft_handed = \"yes\"\n").is_err());
+    }
+
+    #[test]
+    fn acceleration_is_the_devices_own_unless_chosen() {
+        assert_eq!(Config::default().mouse.acceleration, None);
+        assert_eq!(Config::from_text("[mouse]\nacceleration = \"flat\"\n").unwrap().mouse.acceleration, Some(Acceleration::Flat));
+        assert_eq!(Config::from_text("[touchpad]\nacceleration = \"adaptive\"\n").unwrap().touchpad.acceleration, Some(Acceleration::Adaptive));
+        let why = Config::from_text("[mouse]\nacceleration = \"fast\"\n").unwrap_err();
+        assert!(why.contains("acceleration"), "{why}");
+    }
+
+    #[test]
+    fn num_lock_is_as_it_is_unless_chosen() {
+        assert_eq!(Config::default().keyboard.num_lock, None);
+        assert_eq!(Config::from_text("[keyboard]\nnum_lock = true\n").unwrap().keyboard.num_lock, Some(true));
+        assert_eq!(Config::from_text("[keyboard]\nnum_lock = false\n").unwrap().keyboard.num_lock, Some(false));
+        let why = Config::from_text("[keyboard]\nnum_lock = \"on\"\n").unwrap_err();
+        assert!(why.contains("num_lock"), "{why}");
+    }
+
+    #[test]
+    fn secondary_click_is_the_corner_unless_two_fingers_are_chosen() {
+        assert_eq!(Config::default().touchpad.secondary_click, SecondaryClick::Corner);
+        assert_eq!(Config::from_text("[touchpad]\nsecondary_click = \"two_fingers\"\n").unwrap().touchpad.secondary_click, SecondaryClick::TwoFingers);
+        let why = Config::from_text("[touchpad]\nsecondary_click = \"diagonal\"\n").unwrap_err();
+        assert!(why.contains("secondary_click"), "{why}");
+    }
+
+    #[test]
+    fn screenshot_settings_are_read_and_default_to_copy_and_card() {
+        let usual = Config::default().screenshots;
+        assert!(usual.folder.is_empty() && usual.copy && usual.card);
+        let set = Config::from_text("[screenshots]\nfolder = \"~/s\"\ncopy = false\ncard = false\n").unwrap().screenshots;
+        assert_eq!((set.folder.as_str(), set.copy, set.card), ("~/s", false, false));
+        // a folder that names nothing does not stop the file; the screenshot says so
+        assert!(Config::from_text("[screenshots]\nfolder = \"nowhere\"\n").is_ok());
+        assert!(Config::from_text("[screenshots]\ncpoy = true\n").is_err());
+    }
+
+    #[test]
+    fn alt_print_is_the_window_in_use_and_print_stays_the_screen() {
+        let c = Config::default();
+        assert_eq!(c.action_for(&mods(false, true, false, false), Keysym::Print), Some(Action::ScreenshotWindow));
+        assert_eq!(c.action_for(&mods(false, false, false, false), Keysym::Print), Some(Action::Screenshot));
+        assert!(!Action::ScreenshotWindow.works_locked());
     }
 
     #[test]
@@ -649,5 +1401,104 @@ mod tests {
             assert!(action.works_locked());
         }
         assert!(!Action::Terminal.works_locked() && !Action::Close.works_locked() && !Action::Screenshot.works_locked());
+    }
+}
+
+#[cfg(test)]
+mod window_settings_tests {
+    use super::*;
+
+    #[test]
+    fn follows_the_mouse_and_its_delays_are_read() {
+        let w = Config::from_text("[windows]\nfocus = \"follows-mouse\"\nfocus_delay = 300\nraise_delay = 500\nshow_size = false\n").unwrap().windows;
+        assert_eq!(w.focus, Focus::FollowsMouse);
+        assert_eq!(w.focus_delay(), std::time::Duration::from_millis(300));
+        assert_eq!(w.raise_delay(), Some(std::time::Duration::from_millis(500)));
+        assert!(!w.show_size());
+        assert!(!w.show_size_moving);
+        assert!(Config::from_text("[windows]\nshow_size_moving = true\n").unwrap().windows.show_size_moving);
+        // the old word still works, and the defaults are 150 ms, no raising and a size shown
+        assert_eq!(Config::from_text("[windows]\nfocus = \"hover\"\n").unwrap().windows.focus, Focus::FollowsMouse);
+        let d = Config::from_text("").unwrap().windows;
+        assert_eq!((d.focus_delay(), d.raise_delay(), d.show_size()), (std::time::Duration::from_millis(150), None, true));
+        assert!(Config::from_text("[windows]\nfocus_delay = -1\n").is_err());
+        assert!(Config::from_text("[windows]\nfocus = \"tap\"\n").is_err());
+        // a long delay is kept to ten seconds
+        assert_eq!(Config::from_text("[windows]\nfocus_delay = 99999\n").unwrap().windows.focus_delay(), std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn placement_is_read_under_either_name() {
+        assert_eq!(Config::from_text("[windows]\nplacement = \"center\"\n").unwrap().windows.place, Place::Center);
+        assert_eq!(Config::from_text("[windows]\nplace = \"center\"\n").unwrap().windows.place, Place::Center);
+    }
+
+    #[test]
+    fn force_close_has_a_key_that_can_be_moved() {
+        let c = Config::from_text("").unwrap();
+        assert!(c.shortcuts.iter().any(|(_, a)| *a == Action::ForceClose));
+        assert!(Config::from_text("[shortcuts]\nforce-close = \"Super+Shift+K\"\n").is_ok());
+    }
+
+    #[test]
+    fn dim_parent_is_off_unless_set() {
+        assert!(!Config::from_text("").unwrap().appearance.dim_parent);
+        assert!(Config::from_text("[appearance]\ndim_parent = true\n").unwrap().appearance.dim_parent);
+    }
+
+    #[test]
+    fn window_settings_have_the_usual_defaults() {
+        let w = Config::from_text("").unwrap().windows;
+        assert!(w.shake());
+        assert_eq!(w.focus, Focus::Click);
+        assert_eq!(w.place, Place::Cascade);
+        assert!(!w.remember);
+        assert!(w.snap_layouts());
+    }
+
+    #[test]
+    fn the_stretch_shortcuts_are_there_and_can_be_moved() {
+        let c = Config::from_text("").unwrap();
+        assert!(c.shortcuts.iter().any(|(_, a)| *a == Action::MaximiseVertical));
+        assert!(c.shortcuts.iter().any(|(_, a)| *a == Action::MaximiseHorizontal));
+        assert!(Config::from_text("[shortcuts]\nmaximise-vertical = \"Super+Z\"\n").is_ok());
+        assert!(Config::from_text("[shortcuts]\nmaximise-diagonal = \"Super+Z\"\n").is_err());
+    }
+
+    #[test]
+    fn window_settings_are_read_and_checked() {
+        let w = Config::from_text("[windows]\nshake = false\nfocus = \"hover\"\nplace = \"center\"\nremember = true\n").unwrap().windows;
+        assert!(!w.shake());
+        assert_eq!(w.focus, Focus::FollowsMouse);
+        assert_eq!(w.place, Place::Center);
+        assert!(w.remember);
+        assert!(Config::from_text("[windows]\nremember = \"yes\"\n").is_err());
+        assert!(Config::from_text("[windows]\nfocus = \"tap\"\n").is_err());
+        assert!(Config::from_text("[windows]\nplace = \"random\"\n").is_err());
+        assert!(Config::from_text("[windows]\nshake = \"yes\"\n").is_err());
+        assert!(!Config::from_text("[windows]\nsnap_layouts = false\n").unwrap().windows.snap_layouts());
+        assert!(Config::from_text("[windows]\nsnap_layouts = \"yes\"\n").is_err());
+        // off unless set; at most MOST_RESISTANCE pixels
+        assert_eq!(Config::default().windows.edge_resistance, 0);
+        assert_eq!(Config::from_text("[windows]\nedge_resistance = 24\n").unwrap().windows.edge_resistance, 24);
+        assert!(Config::from_text("[windows]\nedge_resistance = 201\n").is_err());
+        assert!(Config::from_text("[windows]\nedge_resistance = -1\n").is_err());
+        // the bell: sound unless set
+        assert_eq!(Config::default().sounds.bell, Bell::Sound);
+        assert_eq!(Config::from_text("[sounds]\nbell = \"flash\"\n").unwrap().sounds.bell, Bell::Flash);
+        assert_eq!(Config::from_text("[sounds]\nbell = \"off\"\n").unwrap().sounds.bell, Bell::Off);
+        assert!(Config::from_text("[sounds]\nbell = \"loud\"\n").is_err());
+        assert!(Config::from_text("[sounds]\nvolume = 3\n").is_err());
+    }
+
+    #[test]
+    fn alt_grave_cycles_the_windows_of_the_program_in_use() {
+        let c = Config::from_text("").unwrap();
+        let alt = ModifiersState { alt: true, ..Default::default() };
+        assert_eq!(c.action_for(&alt, Keysym::grave), Some(Action::NextProgramWindow));
+        let moved = Config::from_text("[shortcuts]\nnext-program-window = \"Super+grave\"\n").unwrap();
+        let logo = ModifiersState { logo: true, ..Default::default() };
+        assert_eq!(moved.action_for(&logo, Keysym::grave), Some(Action::NextProgramWindow));
+        assert_eq!(moved.action_for(&alt, Keysym::grave), None);
     }
 }

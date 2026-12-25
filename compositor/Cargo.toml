@@ -15,7 +15,7 @@ license = "AGPL-3.0-or-later"
 default = []
 test-ctl = []
 # The compositor with a real screen path (src/session): `nested` runs in a window on another desktop, `drm` on a real screen.
-session = ["smithay/desktop", "dep:bitflags", "dep:xcursor", "dep:zohara-shm-write", "dep:serde", "dep:toml", "dep:png", "dep:zune-jpeg", "dep:ui-sizes", "dep:ab_glyph", "dep:zbus"]
+session = ["smithay/desktop", "dep:bitflags", "dep:xcursor", "dep:zohara-shm-write", "dep:serde", "dep:toml", "dep:png", "dep:zune-jpeg", "dep:ui-sizes", "dep:ab_glyph", "dep:zbus", "dep:rustix"]
 nested = ["session", "smithay/backend_winit", "smithay/backend_drm", "smithay/renderer_gl"]
 drm = [
   "session", "smithay/backend_drm", "smithay/backend_gbm", "smithay/backend_libinput", "smithay/backend_udev",
@@ -29,6 +29,12 @@ required-features = ["session"]
 
 [dependencies]
 smithay = { git = "https://github.com/Smithay/smithay.git", rev = "840be4e6db402d2c3d92e624955e805a68604454", default-features = false, features = ["wayland_frontend"] }
+
+# ending a program that does not answer (Force quit): signals only; and who sent a control request. No unsafe
+[dependencies.rustix]
+version = "1"
+optional = true
+features = ["process", "thread", "net"]
 
 # logind: suspend and the lock before sleep
 [dependencies.zbus]

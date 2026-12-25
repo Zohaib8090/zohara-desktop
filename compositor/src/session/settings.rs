@@ -1,25 +1,13 @@
 //! Putting the settings to work, at the start and whenever the file changes.
 
-use std::{process::Command, time::Duration};
+use std::time::Duration;
 
-use smithay::utils::{Logical, Rectangle};
 use smithay::{
     output::Scale,
     reexports::calloop::timer::{TimeoutAction, Timer},
 };
 
 use crate::{config, state::State};
-
-/// What Print Screen runs. The connection that may read the screen arrives as standard input; the script moves it to
-/// descriptor 3 and gives it to `grim` alone. The picture then goes on the clipboard over an ordinary connection
-/// (`ZOHARA_DISPLAY`), with the privileged one closed first: `wl-copy` stays running.
-const SCREENSHOT: &str = "exec 3<&0 0</dev/null\n\
-d=\"$HOME/Pictures/Screenshots\"\n\
-mkdir -p \"$d\" 3<&- || exit 1\n\
-f=\"$d/Screenshot $(date '+%Y-%m-%d %H-%M-%S' 3<&-).png\"\n\
-WAYLAND_SOCKET=3 grim ${1:+-g \"$1\"} \"$f\" || exit 1\n\
-exec 3<&-\n\
-command -v wl-copy >/dev/null && WAYLAND_DISPLAY=\"$ZOHARA_DISPLAY\" exec wl-copy --type image/png < \"$f\"";
 
 /// How often the file is looked at.
 const LOOK: Duration = Duration::from_secs(1);
@@ -37,6 +25,10 @@ pub fn output_scale(scale: f64) -> Scale {
 impl State {
     pub fn watch_settings(&mut self) {
         self.read_settings();
+        self.recall_text_size();
+        #[cfg(feature = "drm")]
+        self.recall_screens();
+        self.start_num_lock();
         let added = self.handle.insert_source(Timer::from_duration(LOOK), |_, _, state| {
             state.read_settings();
             TimeoutAction::ToDuration(LOOK)
@@ -49,7 +41,20 @@ impl State {
     fn read_settings(&mut self) {
         match self.config_source.changed() {
             Ok(Some(config)) => {
+                // the file says what is wanted again once it says something new about it
+                if config.night_light != self.config.night_light {
+                    self.night_switched = None;
+                    // and the schedule is looked at anew, at once: not a change by the clock
+                    self.night_sched = None;
+                    self.night_checked = None;
+                }
+                // the desktops follow the settings, and what was chosen by hand for them when the settings say the same
+                if self.layout.source.as_ref() != Some(&config.desktops) {
+                    self.apply_desktops(&config.desktops);
+                }
                 self.config = config;
+                // open windows that a rule now hides are hidden at once
+                self.mark_hidden_from_capture();
                 self.apply_settings();
             }
             Ok(None) => {}
@@ -72,33 +77,10 @@ impl State {
         std::env::var("ZOHARA_TERMINAL").ok().or_else(|| self.config.programs.terminal.clone()).unwrap_or_else(|| "foot".into())
     }
 
-    /// The built-in script, or `ZOHARA_SCREENSHOT`: one program with its arguments, started without a shell so that the
-    /// screen is not handed to anything else. It cannot be set in the settings file, which any program of this person
-    /// could write.
-    /// The second value: whether the command passes the connection on itself (the built-in script does).
-    pub fn screenshot_command(&self, part: Option<Rectangle<i32, Logical>>) -> (Command, bool) {
-        // the way grim is told a part of the screen; a program of one's own finds it in `ZOHARA_REGION`
-        let part = part.map(|r| format!("{},{} {}x{}", r.loc.x, r.loc.y, r.size.w, r.size.h));
-        let own = std::env::var("ZOHARA_SCREENSHOT").ok();
-        let mut words = own.as_deref().unwrap_or_default().split_whitespace();
-        match words.next() {
-            Some(program) => {
-                let mut c = Command::new(program);
-                c.args(words);
-                if let Some(part) = &part {
-                    c.env("ZOHARA_REGION", part);
-                }
-                (c, false)
-            }
-            None => {
-                let mut c = Command::new("sh");
-                c.arg("-c").arg(SCREENSHOT).arg("sh").args(part).env("ZOHARA_DISPLAY", &self.socket_name);
-                (c, true)
-            }
-        }
-    }
-
     fn apply_settings(&mut self) {
+        // a changed setting shows the pointer again, so that a new hiding time starts from here
+        self.pointer_used();
+        self.apply_text_size();
         // the keyboard
         let k = self.config.keyboard.clone();
         let keyboard = self.seat.get_keyboard().unwrap();

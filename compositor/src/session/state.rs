@@ -38,7 +38,7 @@ use smithay::{
         shell::{
             wlr_layer::{Layer, LayerSurface as WlrLayerSurface, WlrLayerShellHandler, WlrLayerShellState},
             xdg::{
-                PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+                Configure, PopupSurface, PositionerState, ShellClient, ToplevelSurface, XdgShellHandler, XdgShellState,
                 XDG_POPUP_ROLE, XdgPopupSurfaceData, XdgToplevelSurfaceData,
                 decoration::XdgDecorationState,
             },
@@ -53,6 +53,7 @@ use crate::{
     config::{self, Config},
     cursor::Cursors,
     foreign::Foreign,
+    workspaces::Workspaces,
     lock::Lock,
     wallpaper::Wallpaper,
     idle::Idle,
@@ -78,6 +79,11 @@ pub struct ClientState {
     pub input_method: bool,
     /// Came through the X11 satellite's socket: it is offered less (`x11::may_use`).
     pub x11: bool,
+    /// The shell the compositor started itself (`shell_proc`): only its connection may ask for the pictures of windows
+    /// (thumbnails). Set when that connection is made, never by a program's file or name.
+    pub shell: std::sync::atomic::AtomicBool,
+    /// When the program that connected was started (see `unresponsive`).
+    pub born: std::sync::OnceLock<u64>,
 }
 
 impl ClientData for ClientState {
@@ -97,27 +103,100 @@ pub struct State {
     pub space: Space<Window>,
     /// Windows taken off the screen with "minimise", oldest first.
     pub minimized: Vec<Window>,
+    /// The windows a shaken title bar sent down; shaking again brings them back.
+    pub shaken: Vec<Window>,
+    /// Where a dragged title bar has been; see `shake.rs`.
+    pub shake: crate::shake::Shake,
     /// The virtual desktop on the screens, counted from 0.
     pub desktop: usize,
+    /// How many desktops there are, their names, and whether they come and go by themselves.
+    pub layout: crate::desktops::Layout,
+    /// The desktop shown before the one now: Super+BackSpace goes there.
+    pub last_desktop: Option<usize>,
+    /// The outer corner the pointer is in, for `[corners]`.
+    pub corner_watch: crate::corners::Watch,
+    /// Pointer buttons held down: a corner does nothing while one is.
+    pub buttons_down: u32,
     /// The windows of the other desktops that are not minimised, the lowest first.
     pub parked: Vec<Window>,
     /// The windows Super+D put away, to bring back.
     pub shown_desktop: Vec<Window>,
     /// Minimised windows still being drawn on their way out.
     pub leaving: Vec<crate::animation::Leaving>,
+    /// Closed windows that are still fading out.
+    pub closed: Vec<crate::animation::Closed>,
+    /// Windows coming back from their taskbar buttons (see `animation::Flight`).
+    pub flights: Vec<crate::animation::Flight>,
+    /// Windows of the desktop shown that are still sliding in from the side.
+    pub sliding: Vec<(Window, crate::animation::Sideways)>,
+    /// Night light switched by its shortcut, over what the settings file says.
+    pub night_switched: Option<bool>,
+    /// What the night light file last said (see `control`).
+    pub night_written: Option<bool>,
+    /// The keyboard layout file as last written, so that it is written only when it changes.
+    pub layout_written: Option<String>,
+    /// The size of all text chosen by the slider, with the settings' size it was chosen with (`text_size`).
+    pub text_hand: Option<(f64, Option<f64>)>,
+    pub text_written: Option<String>,
+    /// The attention list last written for the taskbar, so that the file is written only when it changes.
+    pub attention_written: Option<String>,
+    /// What the lock file last said.
+    pub locked_written: Option<bool>,
+    /// What the schedule said when it was last looked at: `None` with no schedule (see `night`).
+    pub night_sched: Option<bool>,
+    /// When the schedule was last looked at.
+    pub night_checked: Option<std::time::Instant>,
+    /// The same by the wall clock, which goes on while the computer sleeps.
+    pub night_checked_at: Option<i64>,
+    /// Whether the night light was wanted at the last round; a change starts a fade.
+    pub night_wanted: Option<bool>,
+    /// A change of colour in progress.
+    pub night_fade: Option<crate::night::Fade>,
+    /// The graphics context that drew last: a window's picture is found under it.
+    pub drawn_with: std::cell::RefCell<Option<crate::render::rounded::DrawnWith>>,
     pub snap_hint: crate::windows::SnapHint,
+    /// The snap layouts bar at the top of the screen, while a window is dragged there.
+    pub layout_bar: Option<crate::frame::Strip>,
+    /// The snap layouts panel, while it is open.
+    pub layouts: Option<crate::frame::Picker>,
     /// Set while a part of the screen is being chosen for a picture.
     pub pick: Option<crate::region::Pick>,
+    /// A screenshot asked for with a delay, waiting.
+    pub delayed_shot: Option<smithay::reexports::calloop::RegistrationToken>,
     pub popups: PopupManager,
     /// The open program menu that holds the input, if one does, and the window or bar it hangs from.
     pub popup_grab: Option<(WlSurface, PopupGrab<State>)>,
     /// Keys used as shortcuts, whose release programs must not see either.
     pub suppressed_keys: std::collections::HashSet<smithay::backend::input::Keycode>,
+    /// Super held: whether it is still pressed alone, so that its release opens the start menu.
+    pub super_alone: crate::key_hints::Alone,
+    /// The lock keys after the last key event, to name them when one of them changes.
+    pub key_seen: Option<crate::key_hints::Seen>,
     /// The fingers on the screen and where they are, so that they can all be taken back.
     pub fingers: Vec<(smithay::backend::input::TouchSlot, Point<f64, Logical>)>,
     pub wallpaper: Wallpaper,
     pub lock: Lock,
     pub idle: Idle,
+    /// The system bell of programs: rings let through and the title bar flashed.
+    pub bell: crate::bell::BellState,
+    /// Frame pacing barriers (wp-fifo and commit timing) and the sweep that lets them go.
+    pub barriers: crate::barriers::Barriers,
+    /// Screens a program turned off with the power protocol (`wlopm`), and the programs that hold them.
+    pub power: crate::output_power::Power,
+    /// The screens (card and controller) that wait to be drawn again (`drm.rs`).
+    #[cfg(feature = "drm")]
+    pub retrying: std::collections::HashSet<(u64, u32)>,
+    /// The push built up against a shared screen edge (`[windows] edge_resistance`), in pixels.
+    pub edge_push: f64,
+    /// The window the pointer rests on for `[windows] focus = "follows-mouse"`, and the wait for it.
+    pub hover: crate::hover::Hover,
+    /// The size of the window being resized with the pointer, drawn at its middle (`[windows] show_size`).
+    pub size_label: Option<crate::frame::size_label::SizeLabel>,
+    /// A window is being picked for force close (the pointer is a cross), and the buttons taken on their presses.
+    pub close_pick: bool,
+    pub close_held: Vec<u32>,
+    /// Shift as the last key left it, for the grabs: they must not ask the keyboard.
+    pub shift_held: bool,
     pub typing: Typing,
     pub x11: X11,
     pub sleep: Sleep,
@@ -128,6 +207,7 @@ pub struct State {
     pub capture: Capture,
     /// The window list for taskbars.
     pub foreign: Foreign,
+    pub workspaces: Workspaces,
     /// Shell surfaces that have a picture on the screen.
     pub shown_layers: std::collections::HashSet<WlSurface>,
     /// The screens and free areas last time, to notice changes.
@@ -157,8 +237,23 @@ pub struct State {
     pub children: Vec<std::process::Child>,
     /// Programs to start as soon as there is a screen to show them on.
     pub pending_run: Vec<String>,
+    /// The shell the compositor starts itself (`--shell`), and its child while it runs (see `shell_proc`).
+    pub shell: crate::shell_proc::ShellRun,
+    /// The window the taskbar's thumbnail is peeked at: the others are seen through (see `thumbs`).
+    pub peek: Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
     /// The menu of a window's title bar, when it is open.
     pub window_menu: Option<crate::frame::WindowMenu>,
+    /// Programs asked to stop by Force quit (see `unresponsive`).
+    pub ending: crate::unresponsive::Ending,
+    /// The window switcher (Alt+Tab, Super+Tab) while its key is held.
+    pub switcher: Option<crate::frame::Switcher>,
+    /// A pointer button the switcher took the press of: its release is the switcher's too.
+    pub swallowed_button: Option<u32>,
+    /// The overview (Super+W or a corner) while it is open.
+    pub overview: Option<crate::frame::Overview>,
+    /// The displays panel (Super+P) while it is open.
+    pub displays: Option<crate::frame::DisplayPanel>,
+    pub key_move: Option<crate::keymove::KeyMove>,
     /// What screen programs are told.
     #[cfg(feature = "drm")]
     pub management: crate::output_management::Management,
@@ -166,6 +261,8 @@ pub struct State {
     pub screen_rules: crate::screens::Rules,
     /// The `[screens]` of the settings last seen.
     pub file_screens: crate::screens::Rules,
+    /// Windows of screens that went away, with their place on them, for when those screens come back.
+    pub away: Vec<crate::screens::Away<Window>>,
     /// The real screen and input devices, when running on them.
     #[cfg(feature = "drm")]
     pub drm: Option<crate::drm::DrmBackend>,
@@ -181,7 +278,13 @@ impl State {
         let socket = ListeningSocketSource::new_auto()?;
         let socket_name = socket.socket_name().to_os_string();
         handle.insert_source(socket, |stream, _, state| {
-            let _ = state.display_handle.insert_client(stream, Arc::new(ClientState::default()));
+            let Ok(client) = state.display_handle.insert_client(stream, Arc::new(ClientState::default())) else { return };
+            // for Force quit: the pid the socket names could be another program's by then
+            let credentials = client.get_credentials(&state.display_handle).ok();
+            let born = credentials.and_then(|c| crate::unresponsive::start_time_of(c.pid));
+            if let (Some(data), Some(born)) = (client.get_data::<ClientState>(), born) {
+                let _ = data.born.set(born);
+            }
         })?;
 
         // requests from clients are handled when the display's file descriptor is readable (without unsafe code)
@@ -216,19 +319,57 @@ impl State {
             failed: false,
             space: Space::default(),
             minimized: Vec::new(),
+            shaken: Vec::new(),
+            shake: Default::default(),
             desktop: 0,
+            layout: crate::desktops::Layout::unset(),
+            last_desktop: None,
+            corner_watch: crate::corners::Watch::default(),
+            buttons_down: 0,
             parked: Vec::new(),
             shown_desktop: Vec::new(),
             leaving: Vec::new(),
+            closed: Vec::new(),
+            flights: Vec::new(),
+            sliding: Vec::new(),
+            night_switched: None,
+            night_written: None,
+            layout_written: None,
+            text_hand: None,
+            text_written: None,
+            attention_written: None,
+            locked_written: None,
+            night_sched: None,
+            night_checked: None,
+            night_checked_at: None,
+            night_wanted: None,
+            night_fade: None,
+            drawn_with: Default::default(),
             snap_hint: Default::default(),
+            layout_bar: None,
+            layouts: None,
             pick: None,
+            delayed_shot: None,
             popups: PopupManager::default(),
             popup_grab: None,
             suppressed_keys: Default::default(),
+            super_alone: Default::default(),
+            key_seen: None,
             fingers: Vec::new(),
             wallpaper: Wallpaper::default(),
             lock: Lock::new(&dh),
             idle: Idle::new(&dh, handle),
+            bell: Default::default(),
+            barriers: Default::default(),
+            power: crate::output_power::Power::new(&dh),
+            #[cfg(feature = "drm")]
+            retrying: Default::default(),
+            edge_push: 0.0,
+            hover: Default::default(),
+            size_label: None,
+            close_pick: false,
+            close_held: Vec::new(),
+            shift_held: false,
             typing: Typing::new(&dh),
             x11: X11::default(),
             sleep: Sleep::default(),
@@ -236,6 +377,7 @@ impl State {
             config_source: config::Source::new(),
             capture: Capture::new(&dh),
             foreign: Foreign::new(&dh),
+            workspaces: Workspaces::new(&dh),
             shown_layers: Default::default(),
             last_layout: Vec::new(),
             compositor_state: CompositorState::new::<State>(&dh),
@@ -256,11 +398,20 @@ impl State {
             change_vt: None,
             children: Vec::new(),
             pending_run: Vec::new(),
+            shell: Default::default(),
+            peek: None,
             window_menu: None,
+            ending: Default::default(),
+            switcher: None,
+            overview: None,
+            swallowed_button: None,
+            displays: None,
+            key_move: None,
             #[cfg(feature = "drm")]
             management: crate::output_management::Management::new(&dh),
             screen_rules: Default::default(),
             file_screens: Default::default(),
+            away: Vec::new(),
             #[cfg(feature = "drm")]
             drm: None,
         })
@@ -268,8 +419,8 @@ impl State {
 
     /// The surface under a point and where that surface starts, for pointer and touch focus.
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
-        // while a window menu is open no program has the pointer
-        if self.window_menu.is_some() {
+        // while a window menu or the window switcher is open no program has the pointer
+        if self.window_menu.is_some() || self.switcher.is_some() || self.overview.is_some() || self.displays.is_some() || self.layouts.is_some() {
             return None;
         }
         if self.lock.locked {
@@ -299,6 +450,7 @@ impl State {
         if self.typing.to_start && self.space.outputs().next().is_some() {
             self.start_input_method();
         }
+        self.tend_shell(std::time::Instant::now());
         self.space.refresh();
         self.popups.cleanup();
         self.forget_dead_pictures();
@@ -306,6 +458,8 @@ impl State {
         self.end_stale_pointer_hold();
         self.minimized.retain(|w| w.alive());
         self.parked.retain(|w| w.alive());
+        // dynamic desktops: a window that opened on the empty one, or closed, is seen at once
+        self.settle_desktops();
         self.shown_layers.retain(|s| s.is_alive());
         if self.popup_grab.as_ref().is_some_and(|(_, g)| g.has_ended()) {
             self.release_menu();
@@ -316,6 +470,9 @@ impl State {
         let layout = self.layout();
         if layout != self.last_layout {
             self.last_layout = layout;
+            // the half it stands in may not be there any more, and an unseen panel must not take keys
+            self.close_snap_assist();
+            self.close_layouts();
             self.refit();
         }
         if self.lock.locked {
@@ -325,8 +482,24 @@ impl State {
             self.sync_keyboard();
         }
         self.check_window_menu();
+        self.check_pings();
+        self.ending.round(std::time::Instant::now());
+        self.sync_night(std::time::Instant::now());
+        self.sync_night_file();
+        self.sync_lock_file();
+        self.sync_layout_file();
+        self.sync_text_file();
+        self.sync_attention_file();
+        // `focus_changed` is not told when the keyboard goes to nobody
+        self.refresh_shortcut_inhibitors_now();
+        self.check_switcher();
+        self.check_overview();
+        self.check_displays();
+        self.check_layouts();
+        self.check_key_move();
         self.sync_scales();
         self.sync_window_list();
+        self.sync_workspaces();
         self.sync_idle();
         self.sync_wallpaper();
         let _ = self.display_handle.flush_clients();
@@ -463,8 +636,28 @@ impl CompositorHandler for State {
         &client.get_data::<ClientState>().unwrap().compositor_state
     }
 
+    fn new_surface(&mut self, surface: &WlSurface) {
+        smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(surface, |state, _, surface| state.note_barrier_request(surface));
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        self.barrier_surface_destroyed(surface);
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
+        // many programs take their picture away just before they close: it is kept while it is still there
+        let taking_away = with_states(surface, |s| {
+            matches!(s.cached_state.get::<smithay::wayland::compositor::SurfaceAttributes>().current().buffer, Some(smithay::wayland::compositor::BufferAssignment::Removed))
+        });
+        if taking_away {
+            if let Some(window) = self.window_of(surface) {
+                // without its picture a window has no size
+                self.remember_window(&window);
+                self.close_away(&window, surface);
+            }
+        }
         smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
+        self.note_barrier_commit(surface);
         if !is_sync_subsurface(surface) {
             let mut root = surface.clone();
             while let Some(parent) = get_parent(&root) {
@@ -472,6 +665,7 @@ impl CompositorHandler for State {
             }
             if let Some(window) = self.window_of(&root) {
                 window.on_commit();
+                self.repeat_ignored_size(&window);
                 self.settle(&window);
                 self.arrive_if_ready(&window);
             }
@@ -482,8 +676,12 @@ impl CompositorHandler for State {
             let sent = with_states(surface, |s| s.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap().initial_configure_sent);
             if !sent {
                 crate::frame::restate(&window);
-                self.apply_window_rule(&window);
-                self.ask_new_size(&window);
+                windows::note_program(&window);
+                self.mark_hidden_from_capture();
+                // a window rule wins over a remembered size, and that over the preset's size
+                if !self.apply_window_rule(&window) && !self.apply_remembered(&window) {
+                    self.ask_new_size(&window);
+                }
                 window.toplevel().unwrap().send_configure();
             }
         }
@@ -529,6 +727,7 @@ impl ShmHandler for State {
 impl OutputHandler for State {
     fn output_bound(&mut self, output: Output, bound: wl_output::WlOutput) {
         self.window_list_output_bound(&output, &bound);
+        self.workspaces_output_bound(&bound);
     }
 }
 
@@ -542,28 +741,85 @@ impl SeatHandler for State {
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
-        self.cursor_status = image;
+        // the cross of force close stays, whatever the program under it asks for
+        if !self.close_pick {
+            self.cursor_status = image;
+        }
+    }
+
+    fn led_state_changed(&mut self, _seat: &Seat<Self>, leds: smithay::input::keyboard::LedState) {
+        #[cfg(feature = "drm")]
+        self.show_leds(leds);
+        #[cfg(not(feature = "drm"))]
+        let _ = leds;
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         protocols::selection_follows_focus(&self.display_handle, seat, focused);
+        // the keyboard is locked here: it must not be asked where it is
+        self.refresh_shortcut_inhibitors(focused);
     }
 }
 
 impl XdgShellHandler for State {
+    fn ack_configure(&mut self, surface: WlSurface, configure: Configure) {
+        let Configure::Toplevel(told) = configure else { return };
+        if !told.state.states.contains(xdg_toplevel::State::Maximized) {
+            if let Some(window) = self.window_of(&surface) {
+                crate::windows::accepted_smaller(&window);
+            }
+        }
+    }
+
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg_shell_state
     }
 
+    fn client_pong(&mut self, client: ShellClient) {
+        // minimised windows and those of other desktops too: one left waiting would count as not responding when it
+        // comes back, and would never be pinged again
+        let all = self.space.elements().chain(self.minimized.iter()).chain(self.parked.iter());
+        all.filter(|w| w.toplevel().is_some_and(|t| t.client() == client)).for_each(windows::pong);
+    }
+
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        // a new window takes snap assist away
+        self.close_snap_assist();
         self.place_new(Window::new_wayland_window(surface));
+    }
+
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self.window_of(surface.wl_surface()) {
+            windows::note_program(&window);
+            self.mark_hidden_from_capture();
+        }
+    }
+
+    fn title_changed(&mut self, _surface: ToplevelSurface) {
+        // some programs change their title all the time: nothing to do unless a rule hides windows
+        if self.config.window_rules.iter().any(|r| r.hide_from_capture) {
+            self.mark_hidden_from_capture();
+        }
+    }
+
+    fn parent_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self.window_of(surface.wl_surface()) {
+            windows::note_program(&window);
+            // a dialog of a window on every desktop is on every desktop too
+            if self.parent_window(&window).is_some_and(|p| windows::is_sticky(&p)) {
+                windows::set_sticky(&window, true);
+            }
+            self.mark_hidden_from_capture();
+        }
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let Some(window) = self.window_of(surface.wl_surface()) else { return };
         let had_keyboard = self.focused_window().as_ref() == Some(&window);
+        self.remember_window(&window);
         self.minimized.retain(|w| w != &window);
         self.parked.retain(|w| w != &window);
+        self.close_away(&window, surface.wl_surface());
         self.space.unmap_elem(&window);
         if had_keyboard {
             self.focus_top();
@@ -676,7 +932,8 @@ impl XdgShellHandler for State {
         }
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
             let pointer = seat.get_pointer().unwrap();
-            let grab = ResizeSurfaceGrab { start_data, resize: Resize::begin(window, edges, rect) };
+            let centred = self.resize_from_middle();
+            let grab = ResizeSurfaceGrab { start_data, resize: Resize::begin(window, edges, rect).centred(centred) };
             pointer.set_grab(self, grab, serial, Focus::Clear);
         }
     }

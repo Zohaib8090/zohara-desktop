@@ -2659,6 +2659,7 @@ dependencies = [
  "ab_glyph",
  "bitflags",
  "png",
+ "rustix 1.1.6",
  "serde",
  "smithay",
  "smithay-drm-extras",
