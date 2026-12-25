@@ -104,8 +104,9 @@ if [ "$own" -eq 0 ]; then
             break
         fi
     done
+    # the compositor starts the shell itself, on the connection that may ask for window pictures (`--shell`)
     if command -v zohara-shell >/dev/null 2>&1; then
-        set -- "$@" --run zohara-shell
+        set -- "$@" --shell
     fi
     if [ -n "$terminal" ]; then
         export ZOHARA_TERMINAL="$terminal"

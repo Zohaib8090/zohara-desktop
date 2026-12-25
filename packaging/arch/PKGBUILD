@@ -20,7 +20,8 @@ depends=('glibc' 'libgcc' 'libglvnd' 'libinput' 'libxkbcommon' 'mesa' 'pam' 'sea
     'wl-clipboard')
 makedepends=('cargo')
 optdepends=(
-    'grim: Print Screen saves a picture'
+    'grim: Print Screen saves a picture (1.5 or later for Alt+Print, one window)'
+    'xdg-utils: Open on the screenshot card'
     'xwayland-satellite: X11 programs'
     'xdg-desktop-portal-kde: file dialogs and the dark colour setting for programs'
 )
