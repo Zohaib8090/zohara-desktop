@@ -446,12 +446,82 @@ pub fn set_program_muted(index: u32, muted: bool) -> bool {
     )
 }
 
-/// Moves one program to another output, by the outputs' numbers.
+/// Moves one program to another output, by the outputs' numbers. PipeWire's server sometimes answers "done" and leaves
+/// the program where it was, so where it plays is read afterwards and the move is asked again.
 pub fn move_program(index: u32, sink: u32) -> bool {
-    done(
-        "pactl",
-        &["move-sink-input", &index.to_string(), &sink.to_string()],
+    move_until(
+        sink,
+        || {
+            done(
+                "pactl",
+                &["move-sink-input", &index.to_string(), &sink.to_string()],
+            )
+        },
+        || {
+            std::thread::sleep(Duration::from_millis(60));
+            programs()
+                .into_iter()
+                .find(|program| program.index == index)
+                .map(|program| program.sink)
+        },
     )
+}
+
+/// Asks for a move up to three times and looks up to five times after each. `place` gives where the program plays:
+/// `None` when it is gone, which leaves nothing to move.
+fn move_until(
+    sink: u32,
+    mut ask: impl FnMut() -> bool,
+    mut place: impl FnMut() -> Option<Option<u32>>,
+) -> bool {
+    for _ in 0..3 {
+        if !ask() {
+            return false;
+        }
+        for _ in 0..5 {
+            match place() {
+                None => return true,
+                Some(now) if now == Some(sink) => return true,
+                Some(_) => {}
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::move_until;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_move_that_the_server_ignored_is_asked_again() {
+        let asked = Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        assert!(move_until(7, ask, || Some(Some(if asked.get() < 2 { 4 } else { 7 }))));
+        assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn a_move_that_works_is_asked_once() {
+        let asked = Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        assert!(move_until(7, ask, || Some(Some(7))));
+        assert_eq!(asked.get(), 1);
+    }
+
+    #[test]
+    fn a_move_that_never_happens_is_said_to_have_failed() {
+        assert!(!move_until(7, || true, || Some(Some(4))));
+        assert!(!move_until(7, || false, || Some(Some(7))), "the server refused");
+        assert!(move_until(7, || true, || None), "the program is gone");
+    }
 }
 
 /// One line for each program that is recording (`pactl list short source-outputs`).

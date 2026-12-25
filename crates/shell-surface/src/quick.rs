@@ -101,6 +101,8 @@ struct Now {
     secret: Option<String>,
     /// The accessibility choices as the compositor says them: None when there is no compositor to say so.
     access: Option<shell_services::control::Access>,
+    /// Tablet mode and the touchscreen, as the compositor says them.
+    tablet: Option<shell_services::control::Tablet>,
 }
 
 fn read(page: Page, reveal: bool) -> Now {
@@ -155,6 +157,7 @@ fn read(page: Page, reveal: bool) -> Now {
             None
         },
         access: shell_services::control::access(),
+        tablet: shell_services::control::tablet(),
     }
 }
 
@@ -830,6 +833,7 @@ impl QuickSettings {
                 now.awake,
                 now.text.map(|t| t.factor),
                 now.access.as_ref().map(|a| a.any_on()),
+                now.tablet,
                 system::airplane_began(),
             )
         );

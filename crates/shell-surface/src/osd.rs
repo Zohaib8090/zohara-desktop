@@ -102,6 +102,8 @@ impl Osd {
     pub fn show_with_output(self: &Rc<Self>, icon: &str, percent: u8, output: Option<&str>) {
         self.icon.set_icon_name(Some(icon));
         self.bar.set_fraction(f64::from(percent.min(100)) / 100.0);
+        self.number.set_ellipsize(gtk4::pango::EllipsizeMode::None);
+        self.number.set_max_width_chars(-1);
         self.number.set_text(&format!("{percent}%"));
         self.number.set_width_chars(4);
         self.bar.set_visible(true);
@@ -120,6 +122,9 @@ impl Osd {
 
     /// Puts the words on the card.
     fn words(&self, icon: &str, text: &str) {
+        // a long title is cut with dots, never a card as wide as the screen
+        self.number.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        self.number.set_max_width_chars(48);
         self.icon.set_icon_name(Some(icon));
         self.number.set_text(text);
         self.number.set_width_chars(-1);
