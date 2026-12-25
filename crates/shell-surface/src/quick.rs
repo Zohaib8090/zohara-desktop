@@ -22,7 +22,7 @@ use shell_services::system::{self, Battery, Device, Network, Program, SINK, SOUR
 use shell_model::quick_tiles::{self, Entry, Tile};
 use shell_services::network as nm;
 
-use crate::SurfaceEventCallback;
+use crate::{SurfaceEventCallback, panel};
 use sheet::{HELD, Part, Sheet};
 
 mod access_page;
@@ -103,6 +103,8 @@ struct Now {
     access: Option<shell_services::control::Access>,
     /// Tablet mode and the touchscreen, as the compositor says them.
     tablet: Option<shell_services::control::Tablet>,
+    /// The programs using the microphone, the camera or the screen now: named when one does.
+    privacy: shell_model::privacy::Users,
 }
 
 fn read(page: Page, reveal: bool) -> Now {
@@ -158,6 +160,7 @@ fn read(page: Page, reveal: bool) -> Now {
         },
         access: shell_services::control::access(),
         tablet: shell_services::control::tablet(),
+        privacy: shell_services::privacy::users(),
     }
 }
 
@@ -677,7 +680,7 @@ impl QuickSettings {
                 return;
             }
             let mut found = Vec::new();
-            places(this.body.upcast_ref(), this.win.upcast_ref(), &mut found);
+            panel::places(this.body.upcast_ref(), this.win.upcast_ref(), "qs-", &mut found);
             this.event(&format!("quick:at {}", found.join(" ")));
         });
     }
@@ -880,6 +883,16 @@ impl QuickSettings {
             sheet.still("looking", "", || Label::new(Some("Looking for networks…")));
         }
         self.note_part(sheet);
+        // who uses the microphone, the camera or the screen now, by name, while one does
+        let lines = now.privacy.lines().join("\n");
+        if !lines.is_empty() {
+            sheet.still("privacy", &lines, || {
+                let label = Label::new(Some(&lines));
+                label.set_wrap(true);
+                label.set_xalign(0.0);
+                label
+            });
+        }
 
         if now.volume.is_some() {
             sheet.live("volume", "", || self.volume_row());
@@ -1916,21 +1929,6 @@ impl QuickSettings {
 const PICK_CHARS: usize = 32;
 
 /// The widgets under `from` named `qs-...` that are shown, as `name=x,y,width,height` in the window.
-fn places(from: &gtk4::Widget, window: &gtk4::Widget, found: &mut Vec<String>) {
-    let mut child = from.first_child();
-    while let Some(widget) = child {
-        let name = widget.widget_name();
-        if name.starts_with("qs-")
-            && widget.is_mapped()
-            && let Some(b) = widget.compute_bounds(window)
-        {
-            found.push(format!("{name}={:.0},{:.0},{:.0},{:.0}", b.x(), b.y(), b.width(), b.height()));
-        }
-        places(&widget, window, found);
-        child = widget.next_sibling();
-    }
-}
-
 /// A small heading over a part of a page.
 fn heading(text: &str) -> Label {
     let label = Label::new(Some(text));

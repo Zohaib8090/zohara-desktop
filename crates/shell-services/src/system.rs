@@ -943,7 +943,7 @@ fn dnd() -> std::sync::MutexGuard<'static, shell_model::quiet::Dnd> {
 }
 
 /// The person's own "on": the file.
-fn quiet_by_hand() -> bool {
+pub fn quiet_by_hand() -> bool {
     quiet_file().is_some_and(|f| f.exists())
 }
 
@@ -962,6 +962,19 @@ pub fn quiet_by_itself() -> bool {
 /// What the schedule and the windows say now. The person's "on" (the file) is never touched from here.
 pub fn set_quiet_automatic(automatic: bool) {
     dnd().update(automatic);
+}
+
+/// The person's own "on" only, for the focus timer: the file is written or removed and the automatic state (schedule,
+/// full screen) is left as it is, so the state after the timer is the state before it.
+pub fn set_quiet_hand(on: bool) -> bool {
+    let Some(file) = quiet_file() else {
+        return false;
+    };
+    if on {
+        file.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&file, "").is_ok()
+    } else {
+        std::fs::remove_file(&file).is_ok() || !file.exists()
+    }
 }
 
 pub fn set_quiet(on: bool) -> bool {
