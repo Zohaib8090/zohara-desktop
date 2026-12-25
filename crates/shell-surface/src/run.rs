@@ -79,10 +79,13 @@ fn build(app: &Application) {
     entry.grab_focus();
 }
 
+/// Runs what it is given and stays until it ends: `pkexec` refuses to work for a program whose parent is gone.
+const KEEP_PARENT: &str = "sh -c \"$1\"; exit $?";
+
 /// Through the shell, so that arguments and `~` work as in a terminal; in a session of its own, so it lives on.
 fn start(typed: &str) {
     let spawned = Command::new("setsid")
-        .args(["--fork", "sh", "-c", typed])
+        .args(["--fork", "sh", "-c", KEEP_PARENT, "sh", typed])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
