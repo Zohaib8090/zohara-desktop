@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# test only: win.py NAME [maximized|fullscreen] [alone] [twin] [modal]
+# test only: win.py NAME [maximized|fullscreen] [alone] [twin] [modal] [secret]
 import sys, gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk, GLib, Gdk
@@ -25,6 +25,8 @@ def activate(app):
     box = Gtk.Box(orientation=1, spacing=8, margin_top=20, margin_start=20, margin_end=20)
     lab = Gtk.Label(label="Window " + name); lab.add_css_class("title-1"); box.append(lab)
     en = Gtk.Entry(); en.connect("changed", lambda e: log("text", e.get_text())); box.append(en); w.set_child(box)
+    # "secret": the field takes a password (test text only)
+    if "secret" in sys.argv[2:]: en.set_input_purpose(Gtk.InputPurpose.PASSWORD); en.set_visibility(False)
     k = Gtk.EventControllerKey()
     def key(c, val, *_):
         if val == Gdk.KEY_F11: w.unfullscreen() if w.is_fullscreen() else w.fullscreen(); return True
