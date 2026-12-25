@@ -17,7 +17,7 @@ use smithay::{
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
         },
         drm::{
-            DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType,
+            DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType,
             compositor::{FrameFlags, PrimaryPlaneElement},
             exporter::gbm::GbmFramebufferExporter,
             output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements},
@@ -32,6 +32,7 @@ use smithay::{
             gles::GlesRenderbuffer,
             gles::GlesRenderer,
             multigpu::{GpuManager, MultiRenderer, gbm::GbmGlesBackend},
+            utils::Buffer as Picture,
         },
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev::{UdevBackend, UdevEvent, all_gpus, primary_gpu},
@@ -48,7 +49,7 @@ use smithay::{
         wayland_server::{DisplayHandle, backend::GlobalId},
     },
     utils::{Buffer as BufferCoords, DeviceFd, IsAlive, Logical, Physical, Point, Rectangle, Size, Transform},
-    wayland::{dmabuf::DmabufFeedbackBuilder, image_copy_capture::CaptureFailureReason},
+    wayland::{dmabuf::DmabufFeedbackBuilder, image_copy_capture::CaptureFailureReason, presentation::Refresh},
 };
 use smithay::reexports::input::{AccelProfile, ClickMethod, DeviceCapability, Led, SendEventsMode};
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
@@ -59,6 +60,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::{
     config::{Acceleration, Config, SecondaryClick},
+    frame_timing::{Shown, Timing, refresh_of},
     output_management::HeadInfo,
     screen_memory,
     screens::{self, Head, ModeInfo, Place},
@@ -69,9 +71,17 @@ use crate::{
 type Api = GbmGlesBackend<GlesRenderer, DrmDeviceFd>;
 type Allocator = GbmAllocator<DrmDeviceFd>;
 type Exporter = GbmFramebufferExporter<DrmDeviceFd>;
-type Manager = DrmOutputManager<Allocator, Exporter, (), DrmDeviceFd>;
-type Screen = DrmOutput<Allocator, Exporter, (), DrmDeviceFd>;
+type Manager = DrmOutputManager<Allocator, Exporter, Sent, DrmDeviceFd>;
+type Screen = DrmOutput<Allocator, Exporter, Sent, DrmDeviceFd>;
 type Rend<'a> = MultiRenderer<'a, 'a, Api, Api>;
+
+/// What goes with a picture on its way to a screen, until the screen shows it.
+struct Sent {
+    /// The programs that want to know when.
+    timing: Timing,
+    /// The programs' own pictures it is drawn from: they are not given back while the card may still read them.
+    _read: Vec<Picture>,
+}
 
 struct Device {
     manager: Manager,
@@ -84,6 +94,8 @@ struct Device {
     announced: HashMap<crtc::Handle, GlobalId>,
     /// Screens whose picture on its way was made while locked.
     sent_locked: HashSet<crtc::Handle>,
+    /// The count of refreshes each screen last gave.
+    counted: HashMap<crtc::Handle, u64>,
     /// The colour temperature each screen was last given.
     coloured: HashMap<crtc::Handle, Option<u32>>,
     /// Screens that could not be coloured: whether the night light was on its way on or off when it was said.
@@ -364,10 +376,10 @@ fn device_added(state: &mut State, node: DrmNode, path: &Path) -> Result<(), Box
     let fd = b.session.open(path, OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK).map_err(|e| format!("{e:?}"))?;
     let fd = DrmDeviceFd::new(DeviceFd::from(fd));
     let (drm, notifier) = DrmDevice::new(fd.clone(), true)?;
-    let gbm = GbmDevice::new(fd)?;
+    let gbm = GbmDevice::new(fd.clone())?;
 
-    state.handle.insert_source(notifier, move |event, _meta, state| match event {
-        DrmEvent::VBlank(crtc) => frame_shown(state, node, crtc),
+    state.handle.insert_source(notifier, move |event, meta, state| match event {
+        DrmEvent::VBlank(crtc) => frame_shown(state, node, crtc, meta.as_ref()),
         DrmEvent::Error(e) => eprintln!("zohara-session: graphics card error: {e}"),
     })?;
 
@@ -391,7 +403,11 @@ fn device_added(state: &mut State, node: DrmNode, path: &Path) -> Result<(), Box
     let allocator = GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
     let exporter = GbmFramebufferExporter::new(gbm.clone(), render_node.into());
     let manager = DrmOutputManager::new(drm, allocator, exporter, Some(gbm), COLOR_FORMATS.iter().copied(), render_formats);
-    b.devices.insert(node, Device { manager, scanner: DrmScanner::new(), render_node, screens: HashMap::new(), plugged: HashMap::new(), announced: HashMap::new(), sent_locked: HashSet::new(), coloured: HashMap::new(), complained: HashMap::new() });
+    b.devices.insert(node, Device { manager, scanner: DrmScanner::new(), render_node, screens: HashMap::new(), plugged: HashMap::new(), announced: HashMap::new(), sent_locked: HashSet::new(), counted: HashMap::new(), coloured: HashMap::new(), complained: HashMap::new() });
+    // and say when they are done drawing them; the main card is the first one here
+    if state.protocols.offers_gpu_buffers() {
+        state.offer_explicit_sync(fd);
+    }
     device_changed(state, node);
     Ok(())
 }
@@ -1342,6 +1358,7 @@ fn light(state: &mut State, place: &Place) -> Result<(), String> {
 fn screen_removed(state: &mut State, node: DrmNode, crtc: crtc::Handle, was: &Before) {
     let Some(d) = state.drm.as_mut().and_then(|b| b.devices.get_mut(&node)) else { return };
     d.sent_locked.remove(&crtc);
+    d.counted.remove(&crtc);
     d.coloured.remove(&crtc);
     d.complained.remove(&crtc);
     if let Some(global) = d.announced.remove(&crtc) {
@@ -1537,7 +1554,13 @@ fn draw(b: &mut DrmBackend, state: &State, node: DrmNode, crtc: crtc::Handle) ->
         Err(e) => return Some(Err(format!("drawing failed: {e}"))),
     };
     drop(renderer);
+    let whole = elements.iter().any(|e| matches!(e, Elements::Filtered(_)));
+    // a mirror shows what another screen shows: that one answers the programs
+    let timing = if shown == *output { state.take_timing(output, &result.states, whole) } else { Timing::default() };
     if result.is_empty {
+        // what the programs asked about is on the screen already, and no screen event will come
+        let count = d.counted.get(&crtc).copied().unwrap_or(0);
+        timing.answer(output, Shown::now(state.now(), count, screen_refresh(output)));
         // nothing changed since the last picture: if that one was already made while locked, the screen shows it
         return Some(Ok(false));
     }
@@ -1548,7 +1571,7 @@ fn draw(b: &mut DrmBackend, state: &State, node: DrmNode, crtc: crtc::Handle) ->
         // a signal can cut the wait short; a few tries only, for a card that has failed never answers
         let _ = (0..8).any(|_| drawn.sync.wait().is_ok());
     }
-    let queued = screen.queue_frame(()).map(|()| true).map_err(|e| format!("could not show the picture: {e}"));
+    let queued = screen.queue_frame(Sent { timing, _read: state.being_read(&shown) }).map(|()| true).map_err(|e| format!("could not show the picture: {e}"));
     if queued.is_ok() && state.lock.locked {
         d.sent_locked.insert(crtc);
     }
@@ -1576,14 +1599,32 @@ fn retry_later(state: &mut State, node: DrmNode, crtc: crtc::Handle) {
     });
 }
 
+fn screen_refresh(output: &Output) -> Refresh {
+    refresh_of(output.current_mode().map_or(0, |m| m.refresh))
+}
+
 /// The screen has shown the last picture: programs may draw the next one, and so may we.
-fn frame_shown(state: &mut State, node: DrmNode, crtc: crtc::Handle) {
+fn frame_shown(state: &mut State, node: DrmNode, crtc: crtc::Handle, event: Option<&DrmEventMetadata>) {
+    let event = event.map(|e| {
+        let time = match e.time {
+            DrmEventTime::Monotonic(time) => Some(time),
+            DrmEventTime::Realtime(_) => None,
+        };
+        (time, e.sequence)
+    });
+    let now = state.now();
     let (output, locked_picture) = {
         let Some(d) = state.drm.as_mut().and_then(|b| b.devices.get_mut(&node)) else { return };
         let Some((output, screen)) = d.screens.get_mut(&crtc) else { return };
         // must be called once for every picture sent, or the screen runs out of buffers
-        if let Err(e) = screen.frame_submitted() {
-            eprintln!("zohara-session: screen error: {e}");
+        match screen.frame_submitted() {
+            Ok(Some(sent)) => {
+                let shown = Shown::at_flip(event, now, screen_refresh(output));
+                d.counted.insert(crtc, shown.count);
+                sent.timing.answer(output, shown);
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("zohara-session: screen error: {e}"),
         }
         (output.clone(), d.sent_locked.remove(&crtc))
     };

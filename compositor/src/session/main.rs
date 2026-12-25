@@ -25,8 +25,11 @@ mod control;
 mod cursor;
 mod desktop_memory;
 mod desktops;
+#[cfg(feature = "drm")]
+mod explicit_sync;
 mod foreign;
 mod frame;
+mod frame_timing;
 mod grabs;
 mod hover;
 mod idle;

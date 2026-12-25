@@ -215,6 +215,9 @@ pub struct State {
     pub access_written: Option<String>,
     /// Frame pacing barriers (wp-fifo and commit timing) and the sweep that lets them go.
     pub barriers: crate::barriers::Barriers,
+    /// Programs that say when their pictures are drawn (NVIDIA), and the commits that wait for it.
+    #[cfg(feature = "drm")]
+    pub explicit_sync: crate::explicit_sync::ExplicitSync,
     /// Screens a program turned off with the power protocol (`wlopm`), and the programs that hold them.
     pub power: crate::output_power::Power,
     /// The screens (card and controller) that wait to be drawn again (`drm.rs`).
@@ -420,6 +423,8 @@ impl State {
             held_said: Default::default(),
             access_written: None,
             barriers: Default::default(),
+            #[cfg(feature = "drm")]
+            explicit_sync: Default::default(),
             power: crate::output_power::Power::new(&dh),
             #[cfg(feature = "drm")]
             retrying: Default::default(),
@@ -705,11 +710,17 @@ impl CompositorHandler for State {
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
-        smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(surface, |state, _, surface| state.note_barrier_request(surface));
+        smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(surface, |state, _, surface| {
+            state.note_barrier_request(surface);
+            #[cfg(feature = "drm")]
+            state.hold_until_drawn(surface);
+        });
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.barrier_surface_destroyed(surface);
+        #[cfg(feature = "drm")]
+        self.drawing_surface_destroyed(surface);
     }
 
     fn commit(&mut self, surface: &WlSurface) {

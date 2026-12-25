@@ -24,7 +24,8 @@ for t in intel_only nvidia_only hybrid_nvidia_to_intel_zero_copy hybrid_intel_to
     smithay_damage100_nvidia_to_intel smithay_damage25_nvidia_to_intel smithay_damage5_nvidia_to_intel \
     smithay_damage1_nvidia_to_intel smithay_damage25_intel_to_nvidia smithay_damage5_intel_to_nvidia nvidia_draws_into_an_intel_buffer \
     nvidia_to_a_mapped_intel_buffer nvidia_copies_into_an_intel_buffer paced_noload_depth1 paced_noload_depth2 paced_noload_depth3 \
-    paced_load3_depth1 paced_load3_depth2 paced_load3_depth3 paced_load5_depth1 paced_load5_depth2 paced_load5_depth3; do
+    paced_load3_depth1 paced_load3_depth2 paced_load3_depth3 paced_load5_depth1 paced_load5_depth2 paced_load5_depth3 \
+    explicit_sync_nvidia_to_intel explicit_sync_intel_to_nvidia; do
     [ -n "$ONLY" ] && [[ $t != *$ONLY* ]] && continue
     if timeout 150 ./gpu-tests "gpu_tests::$t" --exact --ignored --test-threads=1 --nocapture >"$t.log" 2>&1 &&
         grep -q '1 passed' "$t.log"; then
