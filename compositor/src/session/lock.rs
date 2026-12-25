@@ -73,12 +73,23 @@ impl SessionLockHandler for State {
         }
         self.let_go_of_everything();
         self.lock.locked = true;
+        // a screen a program turned off shows the lock: its picture holds no content
+        self.wake_program_offs();
+        self.peek = None;
         self.end_pick();
+        self.forget_delayed_screenshot();
+        // the shell's pickers close: nothing of them stays open over the lock
+        self.spawn("exec zohara-shell --toggle close-pickers");
         self.lock.owner = Some(confirmation.ext_session_lock().clone());
         self.lock.surfaces.clear();
         self.lock.waiting = Some(confirmation);
         // screens that are off or not drawn now show nothing already
-        self.lock.screens_left = self.space.outputs().filter(|o| self.draws(o)).cloned().collect();
+        // mirrors are not in the space, and they too must show a locked picture
+        #[cfg_attr(not(feature = "drm"), allow(unused_mut))]
+        let mut lit: Vec<Output> = self.space.outputs().cloned().collect();
+        #[cfg(feature = "drm")]
+        lit.extend(self.mirror_outputs());
+        self.lock.screens_left = lit.into_iter().filter(|o| self.draws(o)).collect();
         self.confirm_lock_if_shown();
     }
 
@@ -136,6 +147,9 @@ impl State {
         }
         self.let_go_of_everything();
         self.lock.locked = true;
+        // a screen a program turned off shows the lock: its picture holds no content
+        self.wake_program_offs();
+        self.peek = None;
         self.end_pick();
         self.lock.owner = None;
         self.lock.waiting = None;
@@ -176,6 +190,10 @@ impl State {
     /// Menus close and drags end: nothing begun before the lock may carry on behind or over it.
     fn let_go_of_everything(&mut self) {
         self.close_window_menu();
+        self.close_switcher();
+        self.close_overview();
+        self.close_layouts();
+        self.end_close_pick();
         self.dismiss_popups();
         let keyboard = self.seat.get_keyboard().unwrap();
         if keyboard.is_grabbed() {
@@ -207,7 +225,7 @@ impl State {
         pointer.frame(self);
     }
 
-    /// A screen has shown a picture made while locked.
+    /// A screen has shown a picture made while locked, or went dark.
     pub fn lock_shown_on(&mut self, output: &Output) {
         if self.lock.waiting.is_some() {
             self.lock.screens_left.retain(|o| o != output);

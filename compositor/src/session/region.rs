@@ -6,7 +6,7 @@ use smithay::{
     utils::{Logical, Point, Rectangle},
 };
 
-use crate::state::State;
+use crate::{shots::Shot, state::State};
 
 /// Smaller than this was a click, not a choice.
 const LEAST: i32 = 4;
@@ -86,8 +86,7 @@ impl State {
         // gone before the picture is taken, so that it is not in it
         self.end_pick();
         if rect.size.w >= LEAST && rect.size.h >= LEAST {
-            let (command, names_socket) = self.screenshot_command(Some(rect));
-            self.spawn_with_capture(command, names_socket);
+            self.take_screenshot(&Shot::Part(rect));
         }
     }
 }
