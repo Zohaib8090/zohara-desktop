@@ -1,11 +1,14 @@
 //! The shell's quick settings talk to the compositor through a socket in the person's runtime directory, named after
 //! this compositor's Wayland socket (a second one, nested or on another console, keeps its own): one line a
-//! datagram, `night-light on`, `night-light off` or `night-light toggle`, `show-desktop toggle`, `screenshot-area`,
+//! datagram, `night-light on`, `night-light off` or `night-light toggle`, `show-desktop toggle`, `overview toggle` (the taskbar's
+//! Task View button, as Super+W), `screenshot-area`,
 //! `pick-colour`,
 //! `screenshot 0`, `3` or `10` (our own shell alone, known by its process),
+//! `screen-dim up`, `down` or 20 to 100 (the light in software, see dim.rs),
 //! `layout next`, `stay-awake on` or `off` (our own shell alone when we started one; held while the asker runs),
 //! `text-scale 1.25` (the text size of quick settings), or an accessibility switch (`sticky-keys on`, `magnifier in`,
-//! `colour-filter next`, see `access::Change`), `tablet on`, `off`, `auto` or `toggle`. Those change what the keys and
+//! `colour-filter next`, see `access::Change`), `tablet on`, `off`, `auto` or `toggle`, `rotation-lock on`, `off` or
+//! `toggle`, `touchscreen on`, `off` or `toggle` (the touch screen, see touch_switch.rs). Those change what the keys and
 //! the settings change, nothing else. The
 //! compositor writes the night light state and whether
 //! the screen is locked back to files there (`on` or `off`), and the keyboard layout in use (`layout_text`), which the
@@ -76,6 +79,14 @@ pub enum Request {
     Animations(bool),
     /// Tablet mode on, off, the other way, or as the settings and the lid switch say.
     Tablet(tablet::Ask),
+    /// The window overview opens or closes, as Super+W does (the taskbar's Task View button).
+    Overview,
+    /// The light in software where there is no backlight: `up`, `down` or 20 to 100 percent (the shell's brightness).
+    ScreenDim(crate::dim::Ask),
+    /// The screen keeps its turn while the laptop is turned, or follows it again (`None`: the other way round).
+    RotationLock(Option<bool>),
+    /// The touch screen on or off for this session (`None`: the other way round).
+    Touchscreen(Option<bool>),
 }
 
 /// A request line, or None when it is not one.
@@ -105,6 +116,10 @@ pub fn parse(line: &str) -> Option<Request> {
         let factor: f64 = words.next()?.parse().ok()?;
         return (words.next().is_none() && text_size::usable(factor)).then_some(Request::TextScale(factor));
     }
+    if first == "screen-dim" {
+        let ask = crate::dim::Ask::parse(words.next()?)?;
+        return words.next().is_none().then_some(Request::ScreenDim(ask));
+    }
     if first == "tablet" {
         let ask = tablet::Ask::parse(words.next()?)?;
         return words.next().is_none().then_some(Request::Tablet(ask));
@@ -114,10 +129,17 @@ pub fn parse(line: &str) -> Option<Request> {
         ("night-light", "off") => Request::NightLight(Some(false)),
         ("night-light", "toggle") => Request::NightLight(None),
         ("show-desktop", "toggle") => Request::ShowDesktop,
+        ("overview", "toggle") => Request::Overview,
         ("stay-awake", "on") => Request::StayAwake(true),
         ("stay-awake", "off") => Request::StayAwake(false),
         ("animations", "on") => Request::Animations(true),
         ("animations", "off") => Request::Animations(false),
+        ("rotation-lock", "on") => Request::RotationLock(Some(true)),
+        ("rotation-lock", "off") => Request::RotationLock(Some(false)),
+        ("rotation-lock", "toggle") => Request::RotationLock(None),
+        ("touchscreen", "on") => Request::Touchscreen(Some(true)),
+        ("touchscreen", "off") => Request::Touchscreen(Some(false)),
+        ("touchscreen", "toggle") => Request::Touchscreen(None),
         _ => return None,
     };
     words.next().is_none().then_some(request)
@@ -202,6 +224,12 @@ impl State {
                     self.show_desktop();
                 }
             }
+            // the overview does nothing behind the lock, as Super+W does nothing there
+            Request::Overview => {
+                if !self.lock.locked {
+                    self.toggle_overview();
+                }
+            }
             // start_pick does nothing behind the lock
             Request::ScreenshotArea => self.start_pick(),
             // nor does the colour picker open there
@@ -225,6 +253,9 @@ impl State {
                 self.remember_access(crate::access_memory::Pick::Animations);
             }
             Request::Tablet(ask) => self.tablet.ask(ask),
+            Request::ScreenDim(ask) => self.set_software_dim(ask),
+            Request::RotationLock(on) => self.set_rotation_lock(on),
+            Request::Touchscreen(on) => self.set_touchscreen(on),
             // taken where the sender is known (`listen_control`)
             Request::StayAwake(_) => {}
         }
@@ -236,6 +267,15 @@ impl State {
         if self.text_written.as_deref() != Some(text.as_str()) {
             self.write_file("zohara-text-size", &text);
             self.text_written = Some(text);
+        }
+    }
+
+    /// Called every round: the light chosen in software, for the shell's brightness to show (`zohara-screen-dim`).
+    pub fn sync_dim_file(&mut self) {
+        let now = self.idle.software_percent;
+        if self.idle.dim_written != Some(now) {
+            self.idle.dim_written = Some(now);
+            self.write_file("zohara-screen-dim", &format!("{now}\n"));
         }
     }
 
@@ -326,6 +366,7 @@ impl State {
             notifications: lock.notifications.clone(),
             message: lock.message.clone(),
             wallpaper: self.chosen_wallpaper().map(|w| w.trim().to_owned()).unwrap_or_default(),
+            reveal: lock.reveal,
         }
         .render();
         if self.lock_settings_written.as_deref() != Some(text.as_str()) {
@@ -370,6 +411,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_screen_dim_requests_are_read() {
+        use crate::dim::Ask;
+        assert_eq!(parse("screen-dim up"), Some(Request::ScreenDim(Ask::Up)));
+        assert_eq!(parse("screen-dim down\n"), Some(Request::ScreenDim(Ask::Down)));
+        assert_eq!(parse("screen-dim 55"), Some(Request::ScreenDim(Ask::Set(55))));
+        assert_eq!(parse("screen-dim 10"), None, "below the floor");
+        assert_eq!(parse("screen-dim 101"), None, "above full light");
+        assert_eq!(parse("screen-dim 55 extra"), None);
+        assert_eq!(parse("screen-dim"), None);
+    }
+
+    #[test]
     fn the_night_light_requests_are_read() {
         assert_eq!(parse("night-light on"), Some(Request::NightLight(Some(true))));
         assert_eq!(parse("night-light off\n"), Some(Request::NightLight(Some(false))));
@@ -393,6 +446,34 @@ mod tests {
         assert_eq!(parse("animations on"), Some(Request::Animations(true)));
         assert_eq!(parse("animations maybe"), None);
         assert_eq!(parse("slow-keys maybe"), None);
+    }
+
+    #[test]
+    fn the_overview_request_is_read() {
+        assert_eq!(parse("overview toggle\n"), Some(Request::Overview));
+        assert_eq!(parse("overview"), None, "the word alone is not a request");
+        assert_eq!(parse("overview on"), None, "only the toggle is asked for");
+        assert_eq!(parse("overview toggle now"), None, "extra words refused");
+    }
+
+    #[test]
+    fn the_rotation_lock_requests_are_read() {
+        assert_eq!(parse("rotation-lock on"), Some(Request::RotationLock(Some(true))));
+        assert_eq!(parse("rotation-lock off\n"), Some(Request::RotationLock(Some(false))));
+        assert_eq!(parse("rotation-lock toggle"), Some(Request::RotationLock(None)));
+        assert_eq!(parse("rotation-lock"), None);
+        assert_eq!(parse("rotation-lock maybe"), None);
+        assert_eq!(parse("rotation-lock on now"), None, "one word too many");
+    }
+
+    #[test]
+    fn the_touchscreen_requests_are_read() {
+        assert_eq!(parse("touchscreen on"), Some(Request::Touchscreen(Some(true))));
+        assert_eq!(parse("touchscreen off\n"), Some(Request::Touchscreen(Some(false))));
+        assert_eq!(parse("touchscreen toggle"), Some(Request::Touchscreen(None)));
+        assert_eq!(parse("touchscreen"), None);
+        assert_eq!(parse("touchscreen maybe"), None);
+        assert_eq!(parse("touchscreen off now"), None, "one word too many");
     }
 
     #[test]
