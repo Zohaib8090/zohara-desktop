@@ -3,12 +3,43 @@
 //! system's login service (PAM, service `zohara-lock`) whether it is right. It has no other way out: if it dies, the
 //! compositor keeps the screens locked and starts it again.
 
+// The desktop's picture reader and what the compositor tells us, shared as files with the compositor.
+#[path = "../../src/session/picture.rs"]
+#[allow(dead_code)]
+mod picture;
+#[path = "../../src/session/lock_settings.rs"]
+#[allow(dead_code)]
+mod lock_settings;
+
+// The shell's key grid and notes format, shared as files: the shell-model crate is not in this workspace (its manifest
+// inherits the shell's workspace). Only the parts this program uses are called.
+#[path = "../../../crates/shell-model/src/osk.rs"]
+#[allow(dead_code)]
+mod osk;
+#[path = "../../../crates/shell-model/src/lock_notes.rs"]
+#[allow(dead_code)]
+mod lock_notes;
+
+mod background;
 mod draw;
 mod entry;
 mod keyboard;
+mod keys;
+mod layout;
+mod media;
+mod notes;
+mod pointing;
+mod power;
+mod session;
+mod status;
 mod user;
 
-use std::{process::ExitCode, time::Duration};
+use std::{
+    path::PathBuf,
+    process::ExitCode,
+    sync::mpsc::SyncSender,
+    time::{Duration, Instant},
+};
 
 use ab_glyph::FontVec;
 use smithay_client_toolkit::{
@@ -24,7 +55,7 @@ use smithay_client_toolkit::{
         client::{
             Connection, QueueHandle,
             globals::registry_queue_init,
-            protocol::{wl_keyboard, wl_output, wl_seat, wl_shm, wl_surface},
+            protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch},
         },
     },
     registry::{ProvidesRegistryState, RegistryState},
@@ -36,8 +67,20 @@ use smithay_client_toolkit::{
 
 use xkbcommon::xkb::Keysym;
 
+use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
+
 use entry::{Entry, Key};
 use keyboard::{Keyboard, Keys, Pressed};
+use keys::{Act, Board};
+use layout::{Extras, Layout, Target};
+use lock_settings::{LockSettings, Media};
+use media::{Control, Playing};
+use picture::Picture;
+use status::Device;
+use pointing::{Pointer, Pointers, Touches};
+use power::{Menu, Outcome, Power};
+use lock_notes::Shown;
+use osk::Page;
 
 /// The PAM service whose file says how a password is checked.
 const SERVICE: &str = "zohara-lock";
@@ -65,8 +108,31 @@ struct App {
     lock: Option<SessionLock>,
     screens: Vec<Screen>,
     keyboards: Vec<(wl_seat::WlSeat, wl_keyboard::WlKeyboard)>,
+    touches: Vec<(wl_seat::WlSeat, wl_touch::WlTouch)>,
+    pointers: Vec<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
+    /// Where the pointer is, when it is on a screen.
+    pointer: Option<Pointer>,
     keyboard: Keyboard,
+    /// The on-screen keyboard: shown or not, and its page and Shift.
+    keys_shown: bool,
+    board: Board,
+    power: Power,
     entry: Entry,
+    /// The notes the shell writes, as last read, and where they are.
+    notes: Shown,
+    notes_path: Option<PathBuf>,
+    /// What the compositor said of the lock screen, as we started.
+    settings: LockSettings,
+    /// The softened wallpaper once it is read, and it stretched for each size of screen.
+    wallpaper: Option<Picture>,
+    stretched: Vec<((i32, i32), Vec<u8>)>,
+    /// Battery and network, as last read.
+    device: Device,
+    /// The player the buttons work, and where presses go.
+    playing: Option<Playing>,
+    player: Option<SyncSender<Control>>,
+    /// Since when the field shakes.
+    shaking: Option<Instant>,
     login: String,
     name: String,
     font: Option<FontVec>,
@@ -97,6 +163,27 @@ impl App {
         let scale = screen.scale.clamp(1, 8);
         let (Ok(w), Ok(h)) = (i32::try_from(w), i32::try_from(h)) else { return };
         let (Some(width), Some(height)) = (w.checked_mul(scale), h.checked_mul(scale)) else { return };
+        let layout = self.layout(width as f32, height as f32, scale as f32);
+        self.stretch_wallpaper(width, height);
+        let keyboard_layout = self.keyboard.layout();
+        let several = keyboard_layout.as_ref().is_some_and(|(count, _)| *count > 1);
+        let layout_name = keyboard_layout.map(|(_, name)| name).unwrap_or_default();
+        let corner = status::line(&self.device, (!several && !layout_name.is_empty()).then_some(layout_name.as_str()));
+        let background = self.stretched.iter().find(|(size, _)| *size == (width, height)).map(|(_, pixels)| pixels.as_slice());
+        let shake = self.shaking.map_or(0.0, |since| draw::shake(since.elapsed().as_secs_f32())) * layout.s;
+        // the labels are read before the picture is borrowed from the pool
+        let level = self.board.level();
+        let labels: Vec<(Act, String)> = layout.keys.iter().map(|(act, _)| (*act, self.key_label(*act, level))).collect();
+        let label = |act: Act| labels.iter().find(|(a, _)| *a == act).map(|(_, text)| text.clone()).unwrap_or_default();
+        let notes = notes::line(&self.notes);
+        let question = match self.power.menu {
+            Menu::Asks(choice) => Some(choice.question()),
+            _ => None,
+        };
+        let confirm = match self.power.menu {
+            Menu::Asks(choice) => choice.label(),
+            _ => "",
+        };
         let (buffer, pixels) = match self.pool.create_buffer(width, height, width.saturating_mul(4), wl_shm::Format::Argb8888) {
             Ok(made) => made,
             Err(e) => {
@@ -111,8 +198,22 @@ impl App {
             characters: self.entry.characters(),
             status: &self.entry.status,
             caps_lock: self.keyboard.caps_lock,
+            layout: &layout,
+            label: &label,
+            shift: self.board.shift,
+            altgr: self.board.altgr,
+            notes: notes.as_deref(),
+            question,
+            confirm,
+            background,
+            shake,
+            corner: &corner,
+            layout_name: &layout_name,
+            message: &self.settings.message,
+            playing: self.playing.as_ref(),
         };
-        draw::screen(pixels, width, height, scale as f32, self.font.as_ref(), &show);
+        draw::screen(pixels, width, height, self.font.as_ref(), &show);
+        let Some(screen) = self.screens.get(which) else { return };
         let surface = screen.surface.wl_surface();
         surface.set_buffer_scale(scale);
         if let Err(e) = buffer.attach_to(surface) {
@@ -122,6 +223,69 @@ impl App {
         surface.damage_buffer(0, 0, width, height);
         surface.commit();
         self.drawn_minute = time.map(|t| t.minute);
+    }
+
+    fn layout(&self, width: f32, height: f32, scale: f32) -> Layout {
+        let extras = Extras {
+            altgr: self.keyboard.keymap().is_some_and(|map| keys::third_level(&map, self.keyboard.typing().layout)),
+            layouts: self.keyboard.layout().is_some_and(|(count, _)| count > 1),
+            message: !self.settings.message.is_empty(),
+            media: self.playing.is_some(),
+            title: self.playing.as_ref().is_some_and(|p| !p.title.is_empty()),
+        };
+        Layout::new(width, height, scale, self.keys_shown.then_some(self.board.page), &self.power, extras)
+    }
+
+    /// The wallpaper in this size is made once and kept: every key typed draws the screen again.
+    fn stretch_wallpaper(&mut self, width: i32, height: i32) {
+        let Some(small) = self.wallpaper.as_ref() else { return };
+        if self.stretched.iter().any(|(size, _)| *size == (width, height)) {
+            return;
+        }
+        // sizes of screens that are gone are not kept for ever
+        if self.stretched.len() >= self.screens.len().max(1) {
+            self.stretched.clear();
+        }
+        let (Ok(w), Ok(h)) = (usize::try_from(width), usize::try_from(height)) else { return };
+        self.stretched.push(((width, height), background::stretch(small, w, h)));
+    }
+
+    /// The field shakes: drawn again and again until it is back.
+    fn shake(&mut self) {
+        if !self.settings.animations || self.shaking.replace(Instant::now()).is_some() {
+            return;
+        }
+        let added = self.handle.insert_source(Timer::immediate(), |_, (), app| {
+            app.draw_all();
+            if app.shaking.is_some_and(|since| since.elapsed().as_secs_f32() < draw::SHAKE) {
+                TimeoutAction::ToDuration(Duration::from_millis(16))
+            } else {
+                app.shaking = None;
+                TimeoutAction::Drop
+            }
+        });
+        if added.is_err() {
+            self.shaking = None;
+        }
+    }
+
+    /// What a key says on its face: the layout's letter, or a word.
+    fn key_label(&self, act: Act, level: keys::Level) -> String {
+        let word = match act {
+            Act::Char(code) => {
+                let text = self.keyboard.keymap().map(|map| keys::text(&map, code, level, self.keyboard.typing())).unwrap_or_default();
+                return if text.is_empty() { "?".into() } else { text };
+            }
+            Act::Backspace => "Back",
+            Act::Enter => "Enter",
+            Act::Space => "Space",
+            Act::Shift => "Shift",
+            Act::AltGr => "AltGr",
+            Act::Page(Page::Letters) => "ABC",
+            Act::Page(Page::Symbols) => "123",
+            Act::Hide => "Hide",
+        };
+        word.to_owned()
     }
 
     /// Every screen is drawn again at the end of this round, once however many things changed.
@@ -148,6 +312,11 @@ impl App {
             _ if ctrl || pressed.logo || pressed.text.is_empty() => return,
             _ => Key::Text(&pressed.text),
         };
+        self.send(key);
+    }
+
+    /// A key of the password entry. Enter sends the password to be checked.
+    fn send(&mut self, key: Key<'_>) {
         if let Some(password) = self.entry.key(key) {
             let (answers, login) = (self.answers.clone(), self.login.clone());
             // the check can take seconds, so the screen must stay alive meanwhile
@@ -165,10 +334,110 @@ impl App {
         self.draw_all();
     }
 
+    /// A key of the on-screen keyboard. Its letters go into the entry; nothing about them is kept.
+    fn key(&mut self, act: Act) {
+        if act == Act::Hide {
+            self.keys_shown = false;
+            self.board = Board::default();
+            return;
+        }
+        let Some((act, level)) = self.board.press(act) else { return };
+        match act {
+            Act::Char(code) => {
+                let text = self.keyboard.keymap().map(|map| keys::text(&map, code, level, self.keyboard.typing())).unwrap_or_default();
+                self.send(Key::Text(&text));
+                keys::wipe(text);
+            }
+            Act::Space => self.send(Key::Text(" ")),
+            Act::Backspace => self.send(Key::Backspace),
+            Act::Enter => self.send(Key::Enter),
+            Act::Shift | Act::AltGr | Act::Page(_) | Act::Hide => {}
+        }
+    }
+
+    /// Something was pressed on screen `surface` at `x`, `y` (points). What is there acts. A finger on the password field
+    /// brings the keyboard; the mouse does not.
+    fn tap(&mut self, surface: &WlSurface, x: f64, y: f64, finger: bool) {
+        let Some(i) = self.screens.iter().position(|s| s.surface.wl_surface() == surface) else { return };
+        let Some((w, h)) = self.screens[i].size else { return };
+        let scale = self.screens[i].scale.clamp(1, 8) as f32;
+        let layout = self.layout(w as f32 * scale, h as f32 * scale, scale);
+        let Some(target) = layout.target_at(x as f32 * scale, y as f32 * scale) else { return };
+        self.act(target, finger);
+    }
+
+    fn act(&mut self, target: Target, finger: bool) {
+        match target {
+            Target::Key(act) => self.key(act),
+            Target::Field => self.keys_shown |= finger,
+            Target::KeyboardButton => {
+                self.keys_shown = !self.keys_shown;
+                if !self.keys_shown {
+                    self.board = Board::default();
+                }
+            }
+            Target::PowerButton => self.power.toggle(),
+            // the compositor changes it, and tells us as it tells any program
+            Target::NextLayout => session::next_layout(),
+            // never waits: a player that hangs has its presses dropped
+            Target::Media(control) => {
+                if let Some(player) = &self.player {
+                    let _ = player.try_send(control);
+                }
+            }
+            Target::Choice(choice) => {
+                if let Outcome::Run(choice) = self.power.pick(choice) {
+                    power::run(choice);
+                }
+            }
+            Target::Cancel => {
+                self.power.answer(false);
+            }
+            Target::Confirm => {
+                if let Outcome::Run(choice) = self.power.answer(true) {
+                    power::run(choice);
+                }
+            }
+        }
+        self.draw_all();
+    }
+
+    fn pointer_moved(&mut self, surface: Option<WlSurface>, x: f64, y: f64) {
+        if let Some(surface) = surface {
+            self.pointer = Some(Pointer { surface, x, y });
+        } else if let Some(pointer) = self.pointer.as_mut() {
+            pointer.x = x;
+            pointer.y = y;
+        }
+    }
+
+    fn pointer_left(&mut self) {
+        self.pointer = None;
+    }
+
+    fn pointer_pressed(&mut self) {
+        if let Some(pointer) = self.pointer.clone() {
+            self.tap(&pointer.surface, pointer.x, pointer.y, false);
+        }
+    }
+
+    /// Once a second: the notes the shell wrote, if they have changed.
+    fn look_at_notes(&mut self) {
+        let Some(path) = self.notes_path.as_ref() else { return };
+        let mode = lock_notes::Mode::parse(&self.settings.notifications).unwrap_or(lock_notes::Mode::Count);
+        let now = notes::now(path, mode);
+        if now != self.notes {
+            self.notes = now;
+            self.draw_all();
+        }
+    }
+
     fn answered(&mut self, result: Result<(), String>) {
         if self.entry.answer(result) {
             self.accepted = true;
             self.unlock_when_possible();
+        } else if matches!(self.entry.status, entry::Status::Refused(_)) {
+            self.shake();
         }
         self.draw_all();
     }
@@ -218,21 +487,34 @@ impl SeatHandler for App {
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
-        if capability != Capability::Keyboard || self.keyboards.iter().any(|(s, _)| *s == seat) {
-            return;
+        match capability {
+            Capability::Keyboard if !self.keyboards.iter().any(|(s, _)| *s == seat) => {
+                let keyboard = seat.get_keyboard(qh, Keys);
+                self.keyboards.push((seat, keyboard));
+            }
+            Capability::Touch => {
+                let touch = seat.get_touch(qh, Touches);
+                self.touches.push((seat, touch));
+            }
+            Capability::Pointer => {
+                let pointer = seat.get_pointer(qh, Pointers);
+                self.pointers.push((seat, pointer));
+            }
+            _ => {}
         }
-        let keyboard = seat.get_keyboard(qh, Keys);
-        self.keyboards.push((seat, keyboard));
     }
 
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
-        if capability == Capability::Keyboard {
-            self.keyboards.retain(|(s, keyboard)| {
+        match capability {
+            Capability::Keyboard => self.keyboards.retain(|(s, keyboard)| {
                 if *s == seat {
                     keyboard.release();
                 }
                 *s != seat
-            });
+            }),
+            Capability::Touch => self.touches.retain(|(s, _)| *s != seat),
+            Capability::Pointer => self.pointers.retain(|(s, _)| *s != seat),
+            _ => {}
         }
     }
 
@@ -301,6 +583,7 @@ fn run() -> Result<u8, String> {
     let qh = queue.handle();
     let mut event_loop: EventLoop<'static, App> = EventLoop::try_new().map_err(|e| e.to_string())?;
     let (answers, heard) = channel();
+    let settings = session::settings();
     let shm = Shm::bind(&globals, &qh).map_err(|e| e.to_string())?;
     let pool = SlotPool::new(1280 * 800 * 4, &shm).map_err(|e| e.to_string())?;
     let mut app = App {
@@ -316,8 +599,23 @@ fn run() -> Result<u8, String> {
         lock: None,
         screens: Vec::new(),
         keyboards: Vec::new(),
+        touches: Vec::new(),
+        pointers: Vec::new(),
+        pointer: None,
         keyboard: Keyboard::new(),
+        keys_shown: false,
+        board: Board::default(),
+        power: Power::new(settings.power),
         entry: Entry::new(),
+        notes: Shown::Nothing,
+        notes_path: notes::path(),
+        settings,
+        wallpaper: None,
+        stretched: Vec::new(),
+        device: Device::default(),
+        playing: None,
+        player: None,
+        shaking: None,
         login: user.login,
         name: user.shown,
         font: draw::load_font(),
@@ -333,6 +631,8 @@ fn run() -> Result<u8, String> {
     for output in present {
         app.add_screen(output, &qh);
     }
+    // the screen is asked to lock first; what is only nice to have comes after, from threads of its own
+    start_extras(&mut app);
 
     event_loop
         .handle()
@@ -349,6 +649,7 @@ fn run() -> Result<u8, String> {
             if zohara_lock_sys::local_time().map(|t| t.minute) != app.drawn_minute {
                 app.draw_all();
             }
+            app.look_at_notes();
             TimeoutAction::ToDuration(Duration::from_secs(1))
         })
         .map_err(|e| e.to_string())?;
@@ -359,6 +660,52 @@ fn run() -> Result<u8, String> {
         app.draw_stale();
         if let Some(code) = app.end {
             return Ok(code);
+        }
+    }
+}
+
+/// The wallpaper, the battery and network, and the player's buttons: each read in a thread that the lock never waits
+/// for. One that cannot be started is left out: it must never end the lock program.
+fn start_extras(app: &mut App) {
+    let handle = app.handle.clone();
+    let without = |what: &str, e: &dyn std::fmt::Display| eprintln!("zohara-lock: no {what}: {e}");
+
+    let (picture, read) = channel();
+    let heard = handle.insert_source(read, |event, (), app: &mut App| {
+        if let Event::Msg(picture) = event {
+            app.wallpaper = Some(picture);
+            app.stretched.clear();
+            app.draw_all();
+        }
+    });
+    match heard {
+        Ok(_) => background::watch(&app.settings.wallpaper, picture),
+        Err(e) => without("wallpaper", &e),
+    }
+
+    let (changes, told) = channel();
+    let heard = handle.insert_source(told, |event, (), app: &mut App| {
+        if let Event::Msg(device) = event {
+            app.device = device;
+            app.draw_all();
+        }
+    });
+    match heard {
+        Ok(_) => status::watch(changes),
+        Err(e) => without("battery or network", &e),
+    }
+
+    if app.settings.media != Media::Off {
+        let (changes, told) = channel();
+        let heard = handle.insert_source(told, |event, (), app: &mut App| {
+            if let Event::Msg(playing) = event {
+                app.playing = playing;
+                app.draw_all();
+            }
+        });
+        match heard {
+            Ok(_) => app.player = Some(media::watch(app.settings.media == Media::Full, changes)),
+            Err(e) => without("media buttons", &e),
         }
     }
 }

@@ -20,7 +20,7 @@ use smithay_client_toolkit::{
 };
 use xkbcommon::xkb;
 
-use crate::App;
+use crate::{App, keys::Typing, lock_settings::one_line};
 
 /// No key map is anywhere near this big.
 const MOST_KEYMAP_BYTES: u64 = 4 * 1024 * 1024;
@@ -55,6 +55,27 @@ pub struct Keyboard {
 }
 
 impl Keyboard {
+    /// The layout in use, as the compositor sent it. None before the first one.
+    pub fn keymap(&self) -> Option<xkb::Keymap> {
+        self.state.as_ref().map(xkb::State::get_keymap)
+    }
+
+    /// The number of the layout in use.
+    fn group(&self) -> u32 {
+        self.state.as_ref().map_or(0, |s| s.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE))
+    }
+
+    /// What the on-screen keyboard's keys type by.
+    pub fn typing(&self) -> Typing {
+        Typing { layout: self.group(), caps_lock: self.caps_lock }
+    }
+
+    /// How many layouts there are and the name of the one in use. None before the keymap came.
+    pub fn layout(&self) -> Option<(u32, String)> {
+        let map = self.state.as_ref()?.get_keymap();
+        Some((map.num_layouts(), one_line(map.layout_get_name(self.group()), 32)))
+    }
+
     pub fn new() -> Self {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
         let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
@@ -147,7 +168,10 @@ pub struct Keys;
 impl Dispatch2<WlKeyboard, App> for Keys {
     fn event(&self, app: &mut App, _: &WlKeyboard, event: wl_keyboard::Event, _: &Connection, _: &QueueHandle<App>) {
         match event {
-            wl_keyboard::Event::Keymap { format: WEnum::Value(KeymapFormat::XkbV1), fd, size } => app.keyboard.load(fd, size),
+            wl_keyboard::Event::Keymap { format: WEnum::Value(KeymapFormat::XkbV1), fd, size } => {
+                app.keyboard.load(fd, size);
+                app.draw_all();
+            }
             wl_keyboard::Event::Key { key, state: WEnum::Value(state), .. } => match state {
                 KeyState::Pressed => {
                     if let Some(pressed) = app.keyboard.read(key) {
@@ -162,13 +186,14 @@ impl Dispatch2<WlKeyboard, App> for Keys {
                 }
             },
             wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
+                let before = app.keyboard.typing();
                 if let Some(state) = app.keyboard.state.as_mut() {
                     state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
-                    let caps = state.mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_EFFECTIVE);
-                    if caps != app.keyboard.caps_lock {
-                        app.keyboard.caps_lock = caps;
-                        app.draw_all();
-                    }
+                    app.keyboard.caps_lock = state.mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_EFFECTIVE);
+                }
+                // the warning, the layout's name and the letters on the keys follow
+                if app.keyboard.typing() != before {
+                    app.draw_all();
                 }
             }
             // another surface has the keyboard now: a held key's release will not come

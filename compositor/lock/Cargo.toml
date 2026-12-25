@@ -9,6 +9,11 @@ workspace = true
 
 [dependencies]
 ab_glyph = "0.2"
+# the wallpaper (the desktop's own reader, included from ../src/session/picture.rs)
+png = "0.18"
+zune-jpeg = "0.5"
+# the media buttons (MPRIS)
+zbus = "5"
 # without its own keyboard code (the version it wants is not used here: see src/keyboard.rs)
 smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop"] }
 xkbcommon = "0.9"

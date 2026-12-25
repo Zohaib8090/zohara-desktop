@@ -1,8 +1,16 @@
-//! The picture of the lock screen: time, date, name, the password field and one line about what is going on.
+//! The picture of the lock screen: the background, time, date, name, the password field, a line about what is going on,
+//! the corner with the network, battery and keyboard layout, and the buttons.
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 
-use crate::entry::Status;
+use crate::osk::Hold;
+
+use crate::{
+    entry::Status,
+    keys::Act,
+    layout::{Layout, NOTES, Place, Rect, Target},
+    media::{Control, Playing},
+};
 
 const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const MONTHS: [&str; 12] =
@@ -27,6 +35,69 @@ pub struct Show<'a> {
     pub characters: usize,
     pub status: &'a Status,
     pub caps_lock: bool,
+    /// Where everything is (`layout`).
+    pub layout: &'a Layout,
+    /// What a key says on its face.
+    pub label: &'a dyn Fn(Act) -> String,
+    /// Shift is held: the Shift key shows it.
+    pub shift: Hold,
+    pub altgr: bool,
+    /// The line about notifications that came in while locked; None when there are none to say.
+    pub notes: Option<&'a str>,
+    /// The power menu's question, when it asks, and what its confirming button says.
+    pub question: Option<&'a str>,
+    pub confirm: &'a str,
+    /// The softened wallpaper, already of the picture's own size; None for the plain background.
+    pub background: Option<&'a [u8]>,
+    /// How far the password field stands to the side just now (the shake of a wrong password).
+    pub shake: f32,
+    /// The corner's line: network and battery, and the layout when it has no button.
+    pub corner: &'a str,
+    /// The name on the layout button.
+    pub layout_name: &'a str,
+    pub message: &'a str,
+    pub playing: Option<&'a Playing>,
+}
+
+/// The shake of a wrong password lasts this long.
+pub const SHAKE: f32 = 0.42;
+
+/// Where the field stands `seconds` after a wrong password, in units: to and fro, ever less.
+pub fn shake(seconds: f32) -> f32 {
+    if !(0.0..SHAKE).contains(&seconds) {
+        return 0.0;
+    }
+    (seconds / 0.07 * std::f32::consts::TAU / 2.0).sin() * 14.0 * (1.0 - seconds / SHAKE)
+}
+
+fn width_of(font: &FontVec, text: &str, size: f32) -> f32 {
+    let scaled = font.as_scaled(PxScale::from(size));
+    let mut width = 0.0;
+    let mut last = None;
+    for c in text.chars() {
+        let id = font.glyph_id(c);
+        width += last.map_or(0.0, |l| scaled.kern(l, id)) + scaled.h_advance(id);
+        last = Some(id);
+    }
+    width
+}
+
+/// `text` as it is if it fits in `most` pixels, else cut with "…" at its end.
+fn fitted(font: &FontVec, text: &str, size: f32, most: f32) -> String {
+    if width_of(font, text, size) <= most {
+        return text.to_owned();
+    }
+    let scaled = font.as_scaled(PxScale::from(size));
+    let mut room = most - width_of(font, "…", size);
+    let mut cut: String = text
+        .chars()
+        .take_while(|c| {
+            room -= scaled.h_advance(font.glyph_id(*c));
+            room >= 0.0
+        })
+        .collect();
+    cut.push('…');
+    cut
 }
 
 pub fn load_font() -> Option<FontVec> {
@@ -86,16 +157,21 @@ impl Canvas<'_> {
         }
     }
 
+    /// One line in its place, cut to the place's width.
+    fn placed(&mut self, font: &FontVec, place: Place, text: &str, size: f32, colour: Colour) {
+        let text = fitted(font, text, size, place.width);
+        self.text(font, &text, size, place.middle, place.baseline, colour);
+    }
+
+    /// A label centred in a rectangle.
+    fn labelled(&mut self, font: &FontVec, rect: &Rect, text: &str, size: f32, colour: Colour) {
+        self.text(font, text, size, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0 + size * 0.35, colour);
+    }
+
     /// One line of text, centred on `middle`, with its baseline at `baseline`.
     fn text(&mut self, font: &FontVec, text: &str, size: f32, middle: f32, baseline: f32, colour: Colour) {
         let scaled = font.as_scaled(PxScale::from(size));
-        let mut width = 0.0;
-        let mut last = None;
-        for c in text.chars() {
-            let id = font.glyph_id(c);
-            width += last.map_or(0.0, |l| scaled.kern(l, id)) + scaled.h_advance(id);
-            last = Some(id);
-        }
+        let width = width_of(font, text, size);
         // too wide: begin at the left edge
         let mut x = (middle - width / 2.0).max(4.0);
         let mut last = None;
@@ -119,34 +195,67 @@ impl Canvas<'_> {
 }
 
 /// Draws the screen into `pixels` (`width` by `height`), with everything `scale` times its usual size.
-pub fn screen(pixels: &mut [u8], width: i32, height: i32, scale: f32, font: Option<&FontVec>, show: &Show<'_>) {
+pub fn screen(pixels: &mut [u8], width: i32, height: i32, font: Option<&FontVec>, show: &Show<'_>) {
     if width <= 0 || height <= 0 || pixels.len() < width as usize * height as usize * 4 {
         return;
     }
     let mut canvas = Canvas { pixels, width, height };
-    canvas.background();
-    let middle = width as f32 / 2.0;
-    // the block from the clock to the status line is about 430 high; smaller screens shrink it
-    let s = scale.min(height as f32 / 480.0).min(width as f32 / 420.0).max(0.2);
-    let top = (height as f32 - 430.0 * s) / 2.0;
+    match show.background.filter(|b| b.len() == width as usize * height as usize * 4) {
+        Some(background) => canvas.pixels[..background.len()].copy_from_slice(background),
+        None => canvas.background(),
+    }
+    let layout = show.layout;
+    let s = layout.s;
 
-    let field = (middle - 170.0 * s, top + 290.0 * s, 340.0 * s, 52.0 * s);
+    if let Some(band) = layout.band {
+        canvas.rounded(band.x, band.y, band.w, band.h, 18.0 * s, [14, 18, 30], 0.9);
+    }
+    // the field, its dots and its hint stand to the side together while it shakes
+    let field = Rect { x: layout.field.x + show.shake, ..layout.field };
+    field_and_dots(&mut canvas, &field, s, show);
+    for (act, rect) in &layout.keys {
+        let fill = match act {
+            Act::Shift if show.shift != Hold::Off => ACCENT,
+            Act::AltGr if show.altgr => ACCENT,
+            _ => [34, 42, 66],
+        };
+        canvas.rounded(rect.x, rect.y, rect.w, rect.h, 10.0 * s, fill, 1.0);
+    }
+
+    let Some(font) = font else { return };
+    for (act, rect) in &layout.keys {
+        let text = (show.label)(*act);
+        canvas.text(font, &text, 22.0 * s, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0 + 8.0 * s, WHITE);
+    }
+    words(&mut canvas, font, &field, show);
+    buttons(&mut canvas, font, show);
+    // over everything else
+    power_panel(&mut canvas, font, show);
+}
+
+fn field_and_dots(canvas: &mut Canvas<'_>, field: &Rect, s: f32, show: &Show<'_>) {
     let edge = match show.status {
         Status::Refused(_) => WARN,
         Status::Checking | Status::Unlocking => ACCENT,
         Status::Ready => SOFT,
     };
-    canvas.rounded(field.0 - 2.0 * s, field.1 - 2.0 * s, field.2 + 4.0 * s, field.3 + 4.0 * s, 28.0 * s, edge, 0.55);
-    canvas.rounded(field.0, field.1, field.2, field.3, 26.0 * s, [18, 22, 36], 1.0);
+    canvas.rounded(field.x - 2.0 * s, field.y - 2.0 * s, field.w + 4.0 * s, field.h + 4.0 * s, 28.0 * s, edge, 0.55);
+    canvas.rounded(field.x, field.y, field.w, field.h, 26.0 * s, [18, 22, 36], 1.0);
     let dots = show.characters.min(MOST_DOTS);
-    let step = (11.0 * s).min((field.2 - 40.0 * s) / MOST_DOTS as f32);
-    let from = middle - step * dots as f32 / 2.0;
+    let step = (11.0 * s).min((field.w - 40.0 * s) / MOST_DOTS as f32);
+    let from = field.x + field.w / 2.0 - step * dots as f32 / 2.0;
     for i in 0..dots {
         let d = 8.0 * s;
-        canvas.rounded(from + i as f32 * step + (step - d) / 2.0, field.1 + (field.3 - d) / 2.0, d, d, d / 2.0, WHITE, 1.0);
+        canvas.rounded(from + i as f32 * step + (step - d) / 2.0, field.y + (field.h - d) / 2.0, d, d, d / 2.0, WHITE, 1.0);
     }
+}
 
-    let Some(font) = font else { return };
+/// The lines of text: clock, date, name, what is going on, notes, the person's own line and the corner.
+fn words(canvas: &mut Canvas<'_>, font: &FontVec, field: &Rect, show: &Show<'_>) {
+    let layout = show.layout;
+    let (s, middle, top) = (layout.s, layout.middle, layout.top);
+    let wide = canvas.width as f32 - 32.0 * s;
+    let line = |baseline: f32| Place { middle, baseline: top + baseline * s, width: wide };
     if let Some((hour, minute)) = show.time {
         canvas.text(font, &format!("{hour:02}:{minute:02}"), 112.0 * s, middle, top + 100.0 * s, WHITE);
     }
@@ -155,14 +264,14 @@ pub fn screen(pixels: &mut [u8], width: i32, height: i32, scale: f32, font: Opti
         let month = MONTHS.get(usize::from(month).wrapping_sub(1)).copied().unwrap_or("");
         canvas.text(font, &format!("{weekday}, {day} {month}"), 24.0 * s, middle, top + 146.0 * s, SOFT);
     }
-    canvas.text(font, show.name, 28.0 * s, middle, top + 250.0 * s, WHITE);
+    canvas.placed(font, line(250.0), show.name, 28.0 * s, WHITE);
     if show.characters == 0 {
         let hint = match show.status {
             Status::Checking => "Checking…",
             Status::Unlocking => "Unlocking…",
             _ => "Password",
         };
-        canvas.text(font, hint, 18.0 * s, middle, field.1 + field.3 / 2.0 + 6.0 * s, SOFT);
+        canvas.text(font, hint, 18.0 * s, field.x + field.w / 2.0, field.y + field.h / 2.0 + 6.0 * s, SOFT);
     }
     if let Status::Refused(why) = show.status {
         canvas.text(font, why, 18.0 * s, middle, top + 382.0 * s, WARN);
@@ -170,41 +279,176 @@ pub fn screen(pixels: &mut [u8], width: i32, height: i32, scale: f32, font: Opti
     if show.caps_lock {
         canvas.text(font, "Caps Lock is on", 18.0 * s, middle, top + 412.0 * s, ACCENT);
     }
+    if let Some(notes) = show.notes {
+        canvas.placed(font, line(NOTES), notes, 18.0 * s, SOFT);
+    }
+    if let Some(place) = layout.message {
+        canvas.placed(font, place, show.message, 18.0 * s, WHITE);
+    }
+    if let (Some(place), Some(playing)) = (layout.title, show.playing) {
+        canvas.placed(font, place, &playing.title, 18.0 * s, SOFT);
+    }
+    let (right, baseline) = layout.corner;
+    let corner = fitted(font, show.corner, 16.0 * s, right - 8.0 * s);
+    canvas.text(font, &corner, 16.0 * s, right - width_of(font, &corner, 16.0 * s) / 2.0, baseline, SOFT);
+}
+
+fn button(canvas: &mut Canvas<'_>, font: &FontVec, rect: &Rect, text: &str, s: f32) {
+    canvas.rounded(rect.x, rect.y, rect.w, rect.h, 10.0 * s, [44, 54, 84], 1.0);
+    let text = fitted(font, text, 18.0 * s, rect.w - 8.0 * s);
+    canvas.labelled(font, rect, &text, 18.0 * s, WHITE);
+}
+
+fn buttons(canvas: &mut Canvas<'_>, font: &FontVec, show: &Show<'_>) {
+    let layout = show.layout;
+    let s = layout.s;
+    button(canvas, font, &layout.keyboard_button, "Keyboard", s);
+    if let Some(r) = layout.power_button {
+        button(canvas, font, &r, "Power", s);
+    }
+    if let Some(r) = layout.layout_button {
+        button(canvas, font, &r, show.layout_name, s);
+    }
+    for (control, rect) in &layout.media {
+        let text = match control {
+            Control::Previous => "Previous",
+            Control::PlayPause if show.playing.is_some_and(|p| p.playing) => "Pause",
+            Control::PlayPause => "Play",
+            Control::Next => "Next",
+        };
+        button(canvas, font, rect, text, s);
+    }
+}
+
+fn power_panel(canvas: &mut Canvas<'_>, font: &FontVec, show: &Show<'_>) {
+    let layout = show.layout;
+    let s = layout.s;
+    let Some(panel) = layout.panel else { return };
+    canvas.rounded(panel.x, panel.y, panel.w, panel.h, 18.0 * s, [22, 28, 48], 0.97);
+    for (target, rect) in &layout.buttons {
+        let text = match target {
+            Target::Choice(c) => c.label(),
+            Target::Cancel => "Cancel",
+            Target::Confirm => show.confirm,
+            _ => "",
+        };
+        button(canvas, font, rect, text, s);
+    }
+    if let Some(question) = show.question {
+        canvas.text(font, question, 18.0 * s, panel.x + panel.w / 2.0, panel.y + 36.0 * s, WHITE);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::power::{Menu, Power};
+    use crate::layout::Extras;
+    use crate::osk::Page;
 
-    fn show(status: &Status, characters: usize) -> Show<'_> {
-        Show { time: Some((9, 5)), date: Some((2, 1, 12)), name: "A very long name indeed ".repeat(20).leak(), characters, status, caps_lock: true }
+    const EVERYTHING: Extras = Extras { altgr: true, layouts: true, message: true, media: true, title: true };
+
+    fn label(act: Act) -> String {
+        match act {
+            Act::Char(c) => format!("k{c}"),
+            _ => "x".into(),
+        }
+    }
+
+    fn show<'a>(layout: &'a Layout, status: &'a Status, label: &'a dyn Fn(Act) -> String, characters: usize) -> Show<'a> {
+        Show {
+            time: Some((9, 5)),
+            date: Some((2, 1, 12)),
+            name: "A very long name indeed ".repeat(20).leak(),
+            characters,
+            status,
+            caps_lock: true,
+            layout,
+            label,
+            shift: Hold::Once,
+            altgr: false,
+            notes: Some("3 notifications while locked"),
+            question: None,
+            confirm: "",
+            background: None,
+            shake: 0.0,
+            corner: "Network: connected    Battery 100%, charging",
+            layout_name: "English (US, a very long name of a layout)",
+            message: "A message of one's own that goes on and on and on and on and on and on and on and on and on",
+            playing: None,
+        }
     }
 
     #[test]
     fn any_size_draws_without_going_outside() {
         let font = load_font();
+        let power = Power { enabled: true, menu: Menu::Open };
         for (w, h) in [(1, 1), (7, 900), (900, 7), (320, 200), (1280, 800), (3840, 2160)] {
-            let mut pixels = vec![0u8; w * h * 4];
-            for status in [Status::Ready, Status::Checking, Status::Refused("no ".repeat(100))] {
-                screen(&mut pixels, w as i32, h as i32, 2.0, font.as_ref(), &show(&status, 600));
+            for keyboard in [None, Some(Page::Letters), Some(Page::Symbols)] {
+                let layout = Layout::new(w as f32, h as f32, 2.0, keyboard, &power, EVERYTHING);
+                let mut pixels = vec![0u8; w * h * 4];
+                let playing = Playing { playing: true, title: "Song ".repeat(40) };
+                for status in [Status::Ready, Status::Checking, Status::Refused("no ".repeat(100))] {
+                    let mut s = show(&layout, &status, &label, 600);
+                    (s.playing, s.shake) = (Some(&playing), -30.0);
+                    screen(&mut pixels, w as i32, h as i32, font.as_ref(), &s);
+                }
+                assert!(pixels.chunks_exact(4).all(|p| p[3] == 255), "{w}x{h} left a see-through pixel");
             }
-            assert!(pixels.chunks_exact(4).all(|p| p[3] == 255), "{w}x{h} left a see-through pixel");
         }
         // a buffer that is too small is left alone
+        let layout = Layout::new(100.0, 100.0, 1.0, None, &power, Extras::default());
         let mut small = vec![0u8; 10];
-        screen(&mut small, 100, 100, 1.0, None, &show(&Status::Ready, 1));
+        screen(&mut small, 100, 100, None, &show(&layout, &Status::Ready, &label, 1));
         assert!(small.iter().all(|b| *b == 0));
     }
 
     #[test]
     fn the_dots_show_how_much_was_typed() {
+        let power = Power { enabled: true, menu: Menu::Closed };
+        let layout = Layout::new(1280.0, 800.0, 1.0, None, &power, Extras::default());
         let draw = |n| {
             let mut pixels = vec![0u8; 1280 * 800 * 4];
-            screen(&mut pixels, 1280, 800, 1.0, None, &show(&Status::Ready, n));
+            let mut s = show(&layout, &Status::Ready, &label, n);
+            s.notes = None;
+            screen(&mut pixels, 1280, 800, None, &s);
             pixels.chunks_exact(4).filter(|p| p[0] == 255 && p[1] == 255 && p[2] == 255).count()
         };
         assert_eq!(draw(0), 0);
         assert!(draw(1) > 0 && draw(5) > draw(1));
         assert_eq!(draw(MOST_DOTS), draw(500));
+    }
+
+    #[test]
+    fn the_wallpaper_takes_the_place_of_the_plain_background() {
+        let layout = Layout::new(64.0, 48.0, 1.0, None, &Power::new(false), Extras::default());
+        let red = [0u8, 0, 90, 255].repeat(64 * 48);
+        let draw = |background: Option<&[u8]>| {
+            let mut pixels = vec![0u8; 64 * 48 * 4];
+            let mut s = show(&layout, &Status::Ready, &label, 0);
+            s.background = background;
+            screen(&mut pixels, 64, 48, None, &s);
+            [pixels[0], pixels[1], pixels[2]]
+        };
+        assert_eq!(draw(Some(&red)), [0, 0, 90]);
+        assert_eq!(draw(None), [58, 34, 26]);
+        // one of another size is not used
+        assert_eq!(draw(Some(&red[..8])), [58, 34, 26]);
+    }
+
+    #[test]
+    fn the_shake_goes_both_ways_and_ends_where_it_began() {
+        assert_eq!((shake(0.0), shake(SHAKE), shake(10.0), shake(-1.0)), (0.0, 0.0, 0.0, 0.0));
+        let steps: Vec<f32> = (0..60).map(|i| shake(i as f32 * 0.007)).collect();
+        assert!(steps.iter().any(|x| *x > 5.0) && steps.iter().any(|x| *x < -5.0));
+        assert!(steps.iter().all(|x| x.abs() <= 14.0));
+    }
+
+    #[test]
+    fn a_long_line_is_cut_to_its_room() {
+        let Some(font) = load_font() else { return };
+        let cut = fitted(&font, &"wide words ".repeat(30), 18.0, 200.0);
+        assert!(cut.ends_with('…') && width_of(&font, &cut, 18.0) <= 201.0, "{cut}");
+        assert_eq!(fitted(&font, "short", 18.0, 200.0), "short");
     }
 }
