@@ -148,6 +148,10 @@ pub struct State {
     pub attention_written: Option<String>,
     /// What the lock file last said.
     pub locked_written: Option<bool>,
+    /// The lock screen's notification setting as last written (`count`, `programs` or `off`).
+    pub lock_mode_written: Option<String>,
+    /// The lock screen's settings as last written for the lock program.
+    pub lock_settings_written: Option<String>,
     /// What the stay-awake file last said.
     pub awake_written: Option<bool>,
     /// What the schedule said when it was last looked at: `None` with no schedule (see `night`).
@@ -178,6 +182,10 @@ pub struct State {
     pub suppressed_keys: std::collections::HashSet<smithay::backend::input::Keycode>,
     /// Super held: whether it is still pressed alone, so that its release opens the start menu.
     pub super_alone: crate::key_hints::Alone,
+    /// Tablet mode: the lid switch, what was asked for, and whether it is on.
+    pub tablet: crate::tablet::Tablet,
+    /// The touchpad key switched the touchpad off (for this session).
+    pub touchpad_off: bool,
     /// The lock keys after the last key event, to name them when one of them changes.
     pub key_seen: Option<crate::key_hints::Seen>,
     /// The fingers on the screen and where they are, so that they can all be taken back.
@@ -374,6 +382,8 @@ impl State {
             text_input: Default::default(),
             attention_written: None,
             locked_written: None,
+            lock_mode_written: None,
+            lock_settings_written: None,
             awake_written: None,
             night_sched: None,
             night_checked: None,
@@ -390,6 +400,8 @@ impl State {
             popup_grab: None,
             suppressed_keys: Default::default(),
             super_alone: Default::default(),
+            tablet: Default::default(),
+            touchpad_off: false,
             key_seen: None,
             fingers: Vec::new(),
             wallpaper: Wallpaper::default(),
@@ -535,9 +547,12 @@ impl State {
         self.sync_night(std::time::Instant::now());
         self.sync_night_file();
         self.sync_lock_file();
+        self.sync_lock_mode_file();
+        self.sync_lock_settings_file();
         self.sync_awake_file();
         self.sync_layout_file();
         self.sync_keyboard_room();
+        self.sync_tablet();
         self.sync_text_file();
         self.sync_text_input_file();
         self.sync_access_file();
@@ -668,7 +683,7 @@ impl State {
                     .is_some_and(|l| l.can_receive_keyboard_focus())
             });
             if window || layer {
-                keyboard.set_focus(self, Some(root), SERIAL_COUNTER.next_serial());
+                self.give_keyboard(Some(root));
             }
         }
         let pointer = self.seat.get_pointer().unwrap();
@@ -735,6 +750,7 @@ impl CompositorHandler for State {
                 if !self.apply_window_rule(&window) && !self.apply_remembered(&window) {
                     self.ask_new_size(&window);
                 }
+                self.maximise_for_tablet(&window);
                 window.toplevel().unwrap().send_configure();
             }
         }
@@ -1007,6 +1023,8 @@ impl XdgShellHandler for State {
         }
         let kind = PopupKind::Xdg(surface);
         let Ok(root) = find_popup_root_surface(&kind) else { return };
+        // a menu that opens behind the password dialog gets no keyboard: it is closed
+        let barred = !crate::windows::keyboard_may_go_to(self.admin_dialog().as_ref(), &root);
         let Ok(mut grab) = self.popups.grab_popup(root.clone(), kind, &seat, serial) else { return };
         // both are checked before either is changed
         let previous = grab.previous_serial().unwrap_or_else(|| grab.serial());
@@ -1014,7 +1032,7 @@ impl XdgShellHandler for State {
         let pointer = seat.get_pointer();
         let keyboard_taken = keyboard.as_ref().is_some_and(|k| k.is_grabbed() && !(k.has_grab(serial) || k.has_grab(previous)));
         let pointer_taken = pointer.as_ref().is_some_and(|p| p.is_grabbed() && !(p.has_grab(serial) || p.has_grab(previous)));
-        if keyboard_taken || pointer_taken {
+        if barred || keyboard_taken || pointer_taken {
             grab.ungrab(PopupUngrabStrategy::All);
             return;
         }
@@ -1068,7 +1086,9 @@ impl WlrLayerShellHandler for State {
     }
 
     fn new_layer_surface(&mut self, surface: WlrLayerSurface, output: Option<wl_output::WlOutput>, _layer: Layer, namespace: String) {
-        let output = output.as_ref().and_then(Output::from_resource).or_else(|| self.space.outputs().next().cloned());
+        // a notice that names no screen is shown on the one in use
+        let in_use = (namespace == "zohara-osd").then(|| self.screen_in_use()).flatten();
+        let output = output.as_ref().and_then(Output::from_resource).or(in_use).or_else(|| self.space.outputs().next().cloned());
         if let Some(output) = output {
             let mut map = layer_map_for_output(&output);
             let _ = map.map_layer(&smithay::desktop::LayerSurface::new(surface, namespace));

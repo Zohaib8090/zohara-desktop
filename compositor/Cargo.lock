@@ -2685,9 +2685,12 @@ name = "zohara-lock"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "png",
  "smithay-client-toolkit",
  "xkbcommon",
+ "zbus",
  "zohara-lock-sys",
+ "zune-jpeg",
 ]
 
 [[package]]

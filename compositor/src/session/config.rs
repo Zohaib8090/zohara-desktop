@@ -63,6 +63,19 @@
 //! num_lock = true                # Num Lock when the session starts; left out: as it is
 //! on_screen = "auto"            # the on-screen keyboard by itself: auto (a touch screen and a finger), always, or never
 //!
+//! [tablet]
+//! mode = "auto"                  # tablet mode: auto (the lid switch of libinput), on, or off
+//!
+//! [notices]                      # the cards a change shows on the screen in use; each true unless set false
+//! desktop = true
+//! caps_lock = true
+//! num_lock = true
+//! layout = true
+//! microphone = true
+//! keyboard_light = true
+//! touchpad = true
+//! media = true                   # the title and state after a media key
+//!
 //! [touchpad]
 //! tap = true
 //! disable_while_typing = true
@@ -79,6 +92,12 @@
 //! speed = 0.0
 //! hide_after = 0                 # seconds still before the pointer is hidden; 0 never
 //! hide_while_typing = false      # hidden while keys are typed; back at the next movement, click or scroll
+//!
+//! [lock]
+//! notifications = "count"         # while locked: "count" (how many came in), "programs" (their names and counts) or "off"
+//! power = true                   # the power button (sleep, restart, shut down) on the lock screen
+//! message = ""                    # a line of your own on the lock screen, at most 120 characters are shown
+//! media = "controls"              # a playing program's buttons: "controls", "full" (with title and artist) or "off"
 //!
 //! [power]
 //! screen_off_after = 600         # seconds; 0 never
@@ -186,6 +205,19 @@ pub enum Action {
     MicMute,
     BrightnessUp,
     BrightnessDown,
+    KeyboardLightUp,
+    KeyboardLightDown,
+    KeyboardLightToggle,
+    /// The media keys, for the player that plays (MPRIS).
+    MediaPlayPause,
+    MediaPause,
+    MediaNext,
+    MediaPrevious,
+    MediaStop,
+    /// The touchpad key: the touchpad off or on, for this session.
+    TouchpadToggle,
+    TouchpadOn,
+    TouchpadOff,
     /// Super pressed and let go alone. Not a setting: see key_hints.
     StartMenu,
     /// The quick settings of the shell's corner.
@@ -230,13 +262,19 @@ pub enum Action {
 impl Action {
     /// The sound and screen-light keys: they change nothing that can be read, so they work on the lock screen too.
     pub fn works_locked(self) -> bool {
-        // the magnifier and the colour filter change only how the lock screen looks, and help people who need them to unlock
-        self.media().is_some() || self.view_only()
+        // the magnifier and the colour filter change only how the lock screen looks, and help people who need them to
+        // unlock; so does the next layout, without which a password of another alphabet cannot be typed
+        self.media().is_some() || self.view_only() || self.touchpad() || self == Self::NextLayout
     }
 
     /// Changes only how the picture looks: it closes no menu or overview, which the person may want to read.
     pub fn view_only(self) -> bool {
         matches!(self, Self::MagnifyIn | Self::MagnifyOut | Self::MagnifyReset | Self::ColourFilter)
+    }
+
+    /// The touchpad key, in its three forms.
+    pub fn touchpad(self) -> bool {
+        matches!(self, Self::TouchpadToggle | Self::TouchpadOn | Self::TouchpadOff)
     }
 
     /// What `zohara-shell --media` is told for this action.
@@ -248,6 +286,14 @@ impl Action {
             Self::MicMute => "mic-mute",
             Self::BrightnessUp => "brightness-up",
             Self::BrightnessDown => "brightness-down",
+            Self::KeyboardLightUp => "kbd-light-up",
+            Self::KeyboardLightDown => "kbd-light-down",
+            Self::KeyboardLightToggle => "kbd-light-toggle",
+            Self::MediaPlayPause => "media-play-pause",
+            Self::MediaPause => "media-pause",
+            Self::MediaNext => "media-next",
+            Self::MediaPrevious => "media-previous",
+            Self::MediaStop => "media-stop",
             _ => return None,
         })
     }
@@ -298,6 +344,17 @@ impl Action {
             "mic-mute" => Self::MicMute,
             "brightness-up" => Self::BrightnessUp,
             "brightness-down" => Self::BrightnessDown,
+            "keyboard-light-up" => Self::KeyboardLightUp,
+            "keyboard-light-down" => Self::KeyboardLightDown,
+            "keyboard-light-toggle" => Self::KeyboardLightToggle,
+            "media-play-pause" => Self::MediaPlayPause,
+            "media-pause" => Self::MediaPause,
+            "media-next" => Self::MediaNext,
+            "media-previous" => Self::MediaPrevious,
+            "media-stop" => Self::MediaStop,
+            "touchpad-toggle" => Self::TouchpadToggle,
+            "touchpad-on" => Self::TouchpadOn,
+            "touchpad-off" => Self::TouchpadOff,
             "quick-settings" => Self::QuickSettings,
             "accessibility" => Self::Accessibility,
             "power-menu" => Self::PowerMenu,
@@ -373,6 +430,17 @@ const USUAL: &[(Action, &str)] = &[
     (Action::MicMute, "XF86AudioMicMute"),
     (Action::BrightnessUp, "XF86MonBrightnessUp"),
     (Action::BrightnessDown, "XF86MonBrightnessDown"),
+    (Action::KeyboardLightUp, "XF86KbdBrightnessUp"),
+    (Action::KeyboardLightDown, "XF86KbdBrightnessDown"),
+    (Action::KeyboardLightToggle, "XF86KbdLightOnOff"),
+    (Action::MediaPlayPause, "XF86AudioPlay"),
+    (Action::MediaPause, "XF86AudioPause"),
+    (Action::MediaNext, "XF86AudioNext"),
+    (Action::MediaPrevious, "XF86AudioPrev"),
+    (Action::MediaStop, "XF86AudioStop"),
+    (Action::TouchpadToggle, "XF86TouchpadToggle"),
+    (Action::TouchpadOn, "XF86TouchpadOn"),
+    (Action::TouchpadOff, "XF86TouchpadOff"),
     (Action::QuickSettings, "Super+A"),
     (Action::Accessibility, "Super+Ctrl+A"),
     (Action::PowerMenu, "Super+X"),
@@ -567,6 +635,52 @@ impl Default for Keyboard {
     }
 }
 
+/// Which changes show a card on the screen.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Notices {
+    pub desktop: bool,
+    pub caps_lock: bool,
+    pub num_lock: bool,
+    pub layout: bool,
+    pub microphone: bool,
+    pub keyboard_light: bool,
+    pub touchpad: bool,
+    pub media: bool,
+}
+
+impl Default for Notices {
+    fn default() -> Self {
+        Self { desktop: true, caps_lock: true, num_lock: true, layout: true, microphone: true, keyboard_light: true, touchpad: true, media: true }
+    }
+}
+
+impl Notices {
+    /// Whether the card of this key's change is wanted. Volume and the screen's light have no switch.
+    pub fn after(&self, action: Action) -> bool {
+        match action {
+            Action::MicMute => self.microphone,
+            Action::KeyboardLightUp | Action::KeyboardLightDown | Action::KeyboardLightToggle => self.keyboard_light,
+            Action::MediaPlayPause | Action::MediaPause | Action::MediaNext | Action::MediaPrevious | Action::MediaStop => self.media,
+            Action::TouchpadToggle | Action::TouchpadOn | Action::TouchpadOff => self.touchpad,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Tablet {
+    /// Tablet mode: `auto` (the lid switch of libinput), `on` or `off`.
+    pub mode: String,
+}
+
+impl Default for Tablet {
+    fn default() -> Self {
+        Self { mode: "auto".into() }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Pointing {
@@ -595,6 +709,26 @@ pub struct Pointing {
 impl Default for Pointing {
     fn default() -> Self {
         Self { tap: true, disable_while_typing: true, off_with_mouse: false, secondary_click: SecondaryClick::Corner, acceleration: None, left_handed: false, scroll_speed: 1.0, natural_scroll: false, speed: 0.0, hide_after: 0, hide_while_typing: false }
+    }
+}
+
+/// The lock screen: what the shell may say while the screen is locked, and whether it has the power buttons.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Lock {
+    /// `count`, `programs` or `off`. Only counts or program names: never the text of a notification.
+    pub notifications: String,
+    /// The power button on the lock screen.
+    pub power: bool,
+    /// The person's own line on the lock screen; only the first 120 characters are shown.
+    pub message: String,
+    /// `controls`, `full` or `off`: what the lock screen offers for a media player.
+    pub media: String,
+}
+
+impl Default for Lock {
+    fn default() -> Self {
+        Self { notifications: "count".into(), power: true, message: String::new(), media: "controls".into() }
     }
 }
 
@@ -891,10 +1025,13 @@ struct File {
     appearance: Appearance,
     night_light: NightLight,
     keyboard: Keyboard,
+    tablet: Tablet,
+    notices: Notices,
     touchpad: Pointing,
     mouse: Pointing,
     programs: Programs,
     power: Power,
+    lock: Lock,
     windows: Windows,
     sounds: Sounds,
     screenshots: Screenshots,
@@ -913,10 +1050,13 @@ pub struct Config {
     pub appearance: Appearance,
     pub night_light: NightLight,
     pub keyboard: Keyboard,
+    pub tablet: Tablet,
+    pub notices: Notices,
     pub touchpad: Pointing,
     pub mouse: Pointing,
     pub programs: Programs,
     pub power: Power,
+    pub lock: Lock,
     pub windows: Windows,
     pub sounds: Sounds,
     pub screenshots: Screenshots,
@@ -958,6 +1098,9 @@ impl Config {
         if !matches!(file.keyboard.on_screen.as_str(), "auto" | "always" | "never") {
             return Err("keyboard.on_screen is \"auto\", \"always\" or \"never\"".into());
         }
+        if !matches!(file.tablet.mode.as_str(), "auto" | "on" | "off") {
+            return Err("tablet.mode is \"auto\", \"on\" or \"off\"".into());
+        }
         for (name, p) in [("touchpad", &file.touchpad), ("mouse", &file.mouse)] {
             if !(-1.0..=1.0).contains(&p.speed) {
                 return Err(format!("{name}.speed must be between -1 and 1"));
@@ -988,6 +1131,12 @@ impl Config {
             if after != 0 && !(10..=86_400).contains(&after) {
                 return Err(format!("power.{name} must be 0 (never) or 10 to 86400 seconds"));
             }
+        }
+        if !matches!(file.lock.notifications.as_str(), "count" | "programs" | "off") {
+            return Err("lock.notifications is \"count\", \"programs\" or \"off\"".into());
+        }
+        if crate::lock_settings::Media::parse(&file.lock.media).is_none() {
+            return Err("lock.media is \"controls\", \"full\" or \"off\"".into());
         }
         if !(1..=crate::desktops::MOST).contains(&file.desktops.count) {
             return Err(format!("desktops.count must be 1 to {}", crate::desktops::MOST));
@@ -1042,10 +1191,13 @@ impl Config {
             appearance: file.appearance,
             night_light: file.night_light,
             keyboard: file.keyboard,
+            tablet: file.tablet,
+            notices: file.notices,
             touchpad: file.touchpad,
             mouse: file.mouse,
             programs: file.programs,
             power: file.power,
+            lock: file.lock,
             windows: file.windows,
             sounds: file.sounds,
             screenshots: file.screenshots,
@@ -1112,6 +1264,7 @@ mod tests {
     #[test]
     fn the_magnifier_and_the_filter_work_on_the_lock_screen() {
         assert!(Action::MagnifyIn.works_locked() && Action::ColourFilter.works_locked());
+        assert!(Action::NextLayout.works_locked());
         assert!(!Action::Terminal.works_locked());
     }
 
@@ -1392,11 +1545,60 @@ mod tests {
     }
 
     #[test]
+    fn each_notice_has_its_own_switch_and_is_on_unless_set_off() {
+        let c = Config::default();
+        for action in [Action::MicMute, Action::KeyboardLightUp, Action::MediaNext, Action::TouchpadToggle, Action::VolumeUp] {
+            assert!(c.notices.after(action));
+        }
+        let c = Config::from_text("[notices]\nmedia = false\n").unwrap();
+        assert!(!c.notices.after(Action::MediaStop) && c.notices.after(Action::MicMute) && c.notices.desktop);
+        assert!(Config::from_text("[notices]\nbattery = false\n").is_err());
+    }
+
+    #[test]
+    fn the_media_light_and_touchpad_keys_work_on_the_lock_screen() {
+        let c = Config::default();
+        let none = mods(false, false, false, false);
+        for (key, action) in [
+            (Keysym::XF86_AudioPlay, Action::MediaPlayPause),
+            (Keysym::XF86_AudioNext, Action::MediaNext),
+            (Keysym::XF86_KbdBrightnessUp, Action::KeyboardLightUp),
+            (Keysym::XF86_TouchpadToggle, Action::TouchpadToggle),
+        ] {
+            assert_eq!(c.action_for(&none, key), Some(action));
+            assert!(action.works_locked());
+        }
+    }
+
+    #[test]
+    fn tablet_mode_is_auto_on_or_off() {
+        assert_eq!(Config::default().tablet.mode, "auto");
+        assert_eq!(Config::from_text("[tablet]\nmode = \"on\"\n").unwrap().tablet.mode, "on");
+        assert_eq!(Config::from_text("[tablet]\nmode = \"off\"\n").unwrap().tablet.mode, "off");
+        assert!(Config::from_text("[tablet]\nmode = \"sometimes\"\n").is_err());
+    }
+
+    #[test]
     fn the_on_screen_keyboard_comes_by_itself_only_as_auto_always_or_never() {
         assert_eq!(Config::default().keyboard.on_screen, "auto");
         assert!(Config::from_text("[keyboard]\non_screen = \"never\"\n").is_ok());
         assert_eq!(Config::from_text("[keyboard]\non_screen = \"always\"\n").unwrap().keyboard.on_screen, "always");
         assert!(Config::from_text("[keyboard]\non_screen = \"sometimes\"\n").is_err());
+    }
+
+    #[test]
+    fn the_lock_screen_says_counts_by_default_and_has_its_power_buttons() {
+        let usual = Config::default().lock;
+        assert_eq!((usual.notifications.as_str(), usual.power), ("count", true));
+        let set = Config::from_text("[lock]\nnotifications = \"programs\"\npower = false\n").unwrap().lock;
+        assert_eq!((set.notifications.as_str(), set.power), ("programs", false));
+        assert!(Config::from_text("[lock]\nnotifications = \"text\"\n").is_err());
+        assert!(Config::from_text("[lock]\nnotifications = \"off\"\n").is_ok());
+        assert!(Config::from_text("[lock]\nsound = true\n").is_err());
+        assert_eq!((Config::default().lock.media.as_str(), Config::default().lock.message.as_str()), ("controls", ""));
+        let own = Config::from_text("[lock]\nmedia = \"full\"\nmessage = \"Ring 123\"\n").unwrap().lock;
+        assert_eq!((own.media.as_str(), own.message.as_str()), ("full", "Ring 123"));
+        assert!(Config::from_text("[lock]\nmedia = \"loud\"\n").is_err());
     }
 
     #[test]

@@ -30,6 +30,8 @@ impl State {
         #[cfg(feature = "drm")]
         self.recall_screens();
         self.start_num_lock();
+        // the keys as they are now: no notice of the start, and the first change is named
+        self.name_lock_keys();
         let added = self.handle.insert_source(Timer::from_duration(LOOK), |_, _, state| {
             state.read_settings();
             TimeoutAction::ToDuration(LOOK)
@@ -48,6 +50,10 @@ impl State {
                     // and the schedule is looked at anew, at once: not a change by the clock
                     self.night_sched = None;
                     self.night_checked = None;
+                }
+                // the file says what tablet mode is again once it says something new about it
+                if config.tablet != self.config.tablet {
+                    self.tablet.hand = None;
                 }
                 // the desktops follow the settings, and what was chosen by hand for them when the settings say the same
                 if self.layout.source.as_ref() != Some(&config.desktops) {
