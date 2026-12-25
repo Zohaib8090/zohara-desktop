@@ -165,12 +165,181 @@ pub fn media_key(what: &str) -> bool {
     true
 }
 
+/// What a key asks the running shell to open or close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Toggle {
+    StartMenu,
+    QuickSettings,
+    Notifications,
+    Clipboard,
+    Emoji,
+    /// The lock has started: the pickers close.
+    ClosePickers,
+    PowerMenu,
+}
+
+impl Toggle {
+    fn from_word(word: &str) -> Option<Self> {
+        Some(match word {
+            "start-menu" => Self::StartMenu,
+            "quick-settings" => Self::QuickSettings,
+            "notifications" => Self::Notifications,
+            "clipboard" => Self::Clipboard,
+            "emoji" => Self::Emoji,
+            "close-pickers" => Self::ClosePickers,
+            "power-menu" => Self::PowerMenu,
+            _ => return None,
+        })
+    }
+
+    pub fn to_line(self) -> String {
+        let word = match self {
+            Self::StartMenu => "start-menu",
+            Self::QuickSettings => "quick-settings",
+            Self::Notifications => "notifications",
+            Self::Clipboard => "clipboard",
+            Self::Emoji => "emoji",
+            Self::ClosePickers => "close-pickers",
+            Self::PowerMenu => "power-menu",
+        };
+        format!("toggle {word}")
+    }
+
+    pub fn from_line(line: &str) -> Option<Self> {
+        let mut words = line.split_whitespace();
+        if words.next()? != "toggle" {
+            return None;
+        }
+        let toggle = Self::from_word(words.next()?)?;
+        words.next().is_none().then_some(toggle)
+    }
+}
+
+/// `zohara-shell --taskbar N`: tells the running shell to start or show the Nth program of the taskbar (from 1).
+pub fn taskbar_key(n: u8) -> bool {
+    if let (Some(path), Ok(socket)) = (socket_path(), UnixDatagram::unbound()) {
+        let _ = socket.send_to(shell_model::taskbar::line(n).as_bytes(), path);
+    }
+    true
+}
+
+/// `zohara-shell --toggle WHAT`: tells the running shell to open or close that, if there is one.
+pub fn toggle_key(what: &str) -> bool {
+    let Some(toggle) = Toggle::from_word(what) else {
+        eprintln!("zohara-shell: cannot toggle {what}");
+        return false;
+    };
+    if let (Some(path), Ok(socket)) = (socket_path(), UnixDatagram::unbound()) {
+        let _ = socket.send_to(toggle.to_line().as_bytes(), path);
+    }
+    true
+}
+
+/// What a key names on the screen: Caps Lock or Num Lock, now on or off, or the keyboard layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    Caps(bool),
+    NumLock(bool),
+    Layout(String),
+    /// The desktop now shown, by its name.
+    Desktop(String),
+}
+
+impl Notice {
+    /// From the words after `--notice`: `caps on`, `num off`, `layout English (US)`, `desktop Work`.
+    pub fn from_args(words: &[String]) -> Option<Self> {
+        if let Some(kind @ ("layout" | "desktop")) = words.first().map(String::as_str) {
+            let name = words[1..].join(" ");
+            let name = name.trim().to_owned();
+            return (!name.is_empty()).then(|| if kind == "layout" { Self::Layout(name) } else { Self::Desktop(name) });
+        }
+        let [kind, state] = words else { return None };
+        let on = match state.as_str() {
+            "on" => true,
+            "off" => false,
+            _ => return None,
+        };
+        match kind.as_str() {
+            "caps" => Some(Self::Caps(on)),
+            "num" => Some(Self::NumLock(on)),
+            _ => None,
+        }
+    }
+
+    pub fn to_line(&self) -> String {
+        match self {
+            Self::Caps(on) => format!("notice caps {}", u8::from(*on)),
+            Self::NumLock(on) => format!("notice num {}", u8::from(*on)),
+            Self::Layout(name) => format!("notice layout {name}"),
+            Self::Desktop(name) => format!("notice desktop {name}"),
+        }
+    }
+
+    pub fn from_line(line: &str) -> Option<Self> {
+        if let Some(name) = line.strip_prefix("notice layout ") {
+            return (!name.trim().is_empty()).then(|| Self::Layout(name.trim().to_owned()));
+        }
+        if let Some(name) = line.strip_prefix("notice desktop ") {
+            return (!name.trim().is_empty()).then(|| Self::Desktop(name.trim().to_owned()));
+        }
+        let mut words = line.split_whitespace();
+        if words.next()? != "notice" {
+            return None;
+        }
+        let kind = words.next()?;
+        let on = match words.next()? {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        if words.next().is_some() {
+            return None;
+        }
+        match kind {
+            "caps" => Some(Self::Caps(on)),
+            "num" => Some(Self::NumLock(on)),
+            _ => None,
+        }
+    }
+
+    /// The picture and the words shown for it.
+    pub fn icon(&self) -> &'static str {
+        match self {
+            Self::Desktop(_) => "view-grid-symbolic",
+            _ => "input-keyboard-symbolic",
+        }
+    }
+
+    pub fn text(&self) -> String {
+        let state = |on: bool| if on { "on" } else { "off" };
+        match self {
+            Self::Caps(on) => format!("Caps Lock {}", state(*on)),
+            Self::NumLock(on) => format!("Num Lock {}", state(*on)),
+            Self::Layout(name) => format!("Keyboard: {name}"),
+            Self::Desktop(name) => name.clone(),
+        }
+    }
+}
+
+/// `zohara-shell --notice WHAT`: tells the running shell to name the key, if there is one.
+pub fn notice_key(words: &[String]) -> bool {
+    let Some(notice) = Notice::from_args(words) else {
+        eprintln!("zohara-shell: cannot show that notice");
+        return false;
+    };
+    if let (Some(path), Ok(socket)) = (socket_path(), UnixDatagram::unbound()) {
+        let _ = socket.send_to(notice.to_line().as_bytes(), path);
+    }
+    true
+}
+
 /// Opens the socket the keys write to. The old one of an earlier shell is replaced.
 pub fn listen() -> Option<UnixDatagram> {
     let path = socket_path()?;
     let _ = std::fs::remove_file(&path);
     let socket = UnixDatagram::bind(&path).ok()?;
     socket.set_nonblocking(true).ok()?;
+    shell_parts::guard::name_senders(&socket);
     Some(socket)
 }
 
@@ -198,11 +367,10 @@ fn start(words: &[String]) {
     let Some((program, rest)) = words.split_first() else {
         return;
     };
-    match Command::new(program)
-        .args(rest)
-        .stdin(Stdio::null())
-        .spawn()
-    {
+    let mut command = Command::new(program);
+    command.args(rest).stdin(Stdio::null());
+    shell_services::child_env::restore(&mut command);
+    match command.spawn() {
         // waited for elsewhere, so that no dead entry stays behind
         Ok(mut child) => {
             std::thread::spawn(move || child.wait());
@@ -221,6 +389,24 @@ pub fn menu_event(event: &str) {
         }
     } else if event == "settings:open" {
         start(&["zohara-settings".to_owned()]);
+    } else if event == "terminal:open" {
+        // the same choice as the other terminal entries: ZOHARA_TERMINAL, else the first one installed
+        let path = std::env::var_os("PATH");
+        let zohara = std::env::var("ZOHARA_TERMINAL").ok();
+        match shell_services::apps::find_terminal(zohara.as_deref(), path.as_deref()) {
+            Ok(terminal) => start(&[terminal]),
+            Err(e) => eprintln!("zohara-shell: no terminal: {e}"),
+        }
+    } else if event == "files:open" {
+        if let Ok(home) = std::env::var("HOME") {
+            start(&["xdg-open".to_owned(), home]);
+        }
+    } else if event == "run:open" {
+        start(&["zohara-shell".to_owned(), "--run".to_owned()]);
+    } else if event == "tasks:open" {
+        if let Some(task_manager) = shell_surface::power::task_manager() {
+            start(&[task_manager.to_owned()]);
+        }
     }
 }
 
@@ -252,5 +438,61 @@ mod tests {
         );
         assert_eq!(power_command("logout", None), None);
         assert_eq!(power_command("format-disk", Some("3")), None);
+    }
+
+    #[test]
+    fn a_toggle_survives_the_socket() {
+        for toggle in [
+            Toggle::StartMenu,
+            Toggle::QuickSettings,
+            Toggle::Notifications,
+            Toggle::Clipboard,
+            Toggle::Emoji,
+            Toggle::ClosePickers,
+            Toggle::PowerMenu,
+        ] {
+            assert_eq!(Toggle::from_line(&toggle.to_line()), Some(toggle));
+        }
+        assert_eq!(Toggle::from_line("toggle start-menu now"), None);
+        assert_eq!(Toggle::from_line("toggle format-disk"), None);
+        assert_eq!(Toggle::from_line("toggle"), None);
+        assert_eq!(Toggle::from_line("osd volume 40 0"), None);
+        assert_eq!(Level::from_line("toggle start-menu"), None);
+    }
+
+    #[test]
+    fn a_notice_comes_from_the_command_and_survives_the_socket() {
+        let words = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(Notice::from_args(&words("caps on")), Some(Notice::Caps(true)));
+        assert_eq!(Notice::from_args(&words("num off")), Some(Notice::NumLock(false)));
+        assert_eq!(Notice::from_args(&words("caps")), None);
+        assert_eq!(Notice::from_args(&words("caps on now")), None);
+        assert_eq!(Notice::from_args(&words("scroll on")), None);
+        assert_eq!(Notice::from_args(&words("caps maybe")), None);
+        for notice in [Notice::Caps(true), Notice::NumLock(false), Notice::Layout("English (US)".to_owned())] {
+            assert_eq!(Notice::from_line(&notice.to_line()), Some(notice));
+        }
+        assert_eq!(Notice::from_args(&words("layout English (US)")), Some(Notice::Layout("English (US)".to_owned())));
+        assert_eq!(Notice::from_args(&words("layout")), None);
+        assert_eq!(Notice::from_line("notice layout "), None);
+        assert_eq!(Notice::Layout("Urdu (Pakistan)".to_owned()).text(), "Keyboard: Urdu (Pakistan)");
+        assert_eq!(Notice::from_line("notice caps 2"), None);
+        assert_eq!(Notice::from_line("notice scroll 1"), None);
+        assert_eq!(Notice::Caps(true).text(), "Caps Lock on");
+        assert_eq!(Notice::NumLock(false).text(), "Num Lock off");
+        assert_eq!(Toggle::from_line("notice caps 1"), None);
+    }
+
+    #[test]
+    fn a_desktop_is_named_by_its_name() {
+        let words = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let work = Notice::Desktop("Work".to_owned());
+        assert_eq!(Notice::from_args(&words("desktop Work")), Some(work.clone()));
+        assert_eq!(Notice::from_args(&words("desktop Desktop 2")), Some(Notice::Desktop("Desktop 2".to_owned())));
+        assert_eq!(Notice::from_args(&words("desktop")), None);
+        assert_eq!(Notice::from_line(&work.to_line()), Some(work.clone()));
+        assert_eq!(Notice::from_line("notice desktop "), None);
+        assert_eq!(work.text(), "Work");
+        assert_eq!(work.icon(), "view-grid-symbolic");
     }
 }

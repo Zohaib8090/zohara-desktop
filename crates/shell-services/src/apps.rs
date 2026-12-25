@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 use crate::gpu::{GpuChoice, GpuFiles, launch_env};
-use shell_adapter::{AdapterError, AdapterResult, AppEntry, AppsService};
+use shell_adapter::{AdapterError, AdapterResult, AppAction, AppEntry, AppsService};
 use shell_model::AppId;
 
 const TERMINAL_CANDIDATES: &[&str] = &["foot", "kitty", "alacritty", "konsole", "xterm"];
@@ -21,6 +21,16 @@ struct StoredApp {
     exec: String,
     try_exec: Option<String>,
     terminal: bool,
+    /// The `[Desktop Action]` sections the entry lists, in its order.
+    actions: Vec<StoredAction>,
+}
+
+/// One `[Desktop Action ...]` of an entry: its id, its name and its own command.
+#[derive(Debug, Clone)]
+struct StoredAction {
+    id: String,
+    name: String,
+    exec: String,
 }
 
 /// Discovers and launches `.desktop` applications from XDG application directories.
@@ -96,6 +106,17 @@ impl DesktopAppsService {
         zohara_terminal: Option<&str>,
         path_env: Option<&OsStr>,
     ) -> AdapterResult<()> {
+        self.launch_action_with_env(id, None, zohara_terminal, path_env)
+    }
+
+    /// Starts the program, or one of its actions when `action` names one.
+    fn launch_action_with_env(
+        &self,
+        id: &AppId,
+        action: Option<&str>,
+        zohara_terminal: Option<&str>,
+        path_env: Option<&OsStr>,
+    ) -> AdapterResult<()> {
         self.reload();
         let stored = {
             let guard = self
@@ -116,7 +137,16 @@ impl DesktopAppsService {
             )));
         }
 
-        let tokens = split_exec(&stored.exec);
+        let exec = match action {
+            None => stored.exec.clone(),
+            Some(wanted) => stored
+                .actions
+                .iter()
+                .find(|a| a.id == wanted)
+                .map(|a| a.exec.clone())
+                .ok_or_else(|| AdapterError::NotFound(format!("{} has no action {wanted}", id.0)))?,
+        };
+        let tokens = split_exec(&exec);
         let Some((program, args)) = tokens.split_first() else {
             return Err(AdapterError::InvalidArgument(format!(
                 "empty Exec line for {}",
@@ -133,6 +163,8 @@ impl DesktopAppsService {
 
         let mut cmd = Command::new(&launch_program);
         cmd.args(&launch_args);
+        // what was kept from the shell but not from the person's programs
+        crate::child_env::restore(&mut cmd);
         // the graphics card this app prefers, as variables the program's graphics libraries read
         let choice = self
             .gpu
@@ -180,6 +212,31 @@ impl AppsService for DesktopAppsService {
         )
     }
 
+    fn actions(&self, id: &AppId) -> Vec<AppAction> {
+        let Ok(guard) = self.cache.lock() else {
+            return Vec::new();
+        };
+        guard.get(id).map_or_else(Vec::new, |stored| {
+            stored
+                .actions
+                .iter()
+                .map(|a| AppAction {
+                    id: a.id.clone(),
+                    name: a.name.clone(),
+                })
+                .collect()
+        })
+    }
+
+    fn launch_action(&self, id: &AppId, action: &str) -> AdapterResult<()> {
+        self.launch_action_with_env(
+            id,
+            Some(action),
+            env::var("ZOHARA_TERMINAL").ok().as_deref(),
+            env::var_os("PATH").as_deref(),
+        )
+    }
+
     fn set_gpu_preferences(&self, preferences: BTreeMap<String, String>) {
         // a name that is not one of the known choices is left out, so that the app starts as usual
         let next: BTreeMap<AppId, GpuChoice> = preferences
@@ -212,6 +269,10 @@ fn default_app_dirs() -> Vec<PathBuf> {
 fn parse_desktop_file(path: &Path, id: AppId) -> Option<StoredApp> {
     let content = fs::read_to_string(path).ok()?;
     let mut in_desktop_entry = false;
+    // the `[Desktop Action ...]` section being read, and what the entry says of its actions
+    let mut action: Option<String> = None;
+    let mut action_fields: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+    let mut action_order: Vec<String> = Vec::new();
     let mut entry_type: Option<String> = None;
     let mut name: Option<String> = None;
     let mut icon: Option<String> = None;
@@ -231,9 +292,13 @@ fn parse_desktop_file(path: &Path, id: AppId) -> Option<StoredApp> {
         }
         if line.starts_with('[') && line.ends_with(']') {
             in_desktop_entry = line == "[Desktop Entry]";
-            continue;
-        }
-        if !in_desktop_entry {
+            action = line
+                .strip_prefix("[Desktop Action ")
+                .and_then(|rest| rest.strip_suffix(']'))
+                .map(str::to_owned);
+            if let Some(id) = &action {
+                action_fields.entry(id.clone()).or_default();
+            }
             continue;
         }
         let Some((key, val)) = line.split_once('=') else {
@@ -241,7 +306,26 @@ fn parse_desktop_file(path: &Path, id: AppId) -> Option<StoredApp> {
         };
         let key = key.trim();
         let val = val.trim();
+        if let Some(id) = &action {
+            let fields = action_fields.entry(id.clone()).or_default();
+            match key {
+                "Name" => fields.0 = Some(val.to_owned()),
+                "Exec" => fields.1 = Some(val.to_owned()),
+                _ => {}
+            }
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
         match key {
+            "Actions" => {
+                action_order = val
+                    .split(';')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
             "Type" => entry_type = Some(val.to_owned()),
             "Name" => name = Some(val.to_owned()),
             "Icon" => icon = Some(val.to_owned()),
@@ -271,6 +355,19 @@ fn parse_desktop_file(path: &Path, id: AppId) -> Option<StoredApp> {
         return None;
     }
 
+    // an action without both a name and a command is left out, as one the entry does not really have
+    let actions = action_order
+        .iter()
+        .filter_map(|id| {
+            let (name, exec) = action_fields.get(id)?;
+            Some(StoredAction {
+                id: id.clone(),
+                name: name.clone()?,
+                exec: exec.clone()?,
+            })
+        })
+        .collect();
+
     Some(StoredApp {
         entry: AppEntry {
             id,
@@ -281,6 +378,7 @@ fn parse_desktop_file(path: &Path, id: AppId) -> Option<StoredApp> {
         exec: exec?,
         try_exec,
         terminal,
+        actions,
     })
 }
 
@@ -335,7 +433,7 @@ fn is_field_code(tok: &str) -> bool {
     )
 }
 
-fn command_exists_in_path(cmd: &str, path_env: Option<&OsStr>) -> bool {
+pub fn command_exists_in_path(cmd: &str, path_env: Option<&OsStr>) -> bool {
     if cmd.is_empty() {
         return false;
     }
@@ -348,7 +446,7 @@ fn command_exists_in_path(cmd: &str, path_env: Option<&OsStr>) -> bool {
         .unwrap_or(false)
 }
 
-fn find_terminal(zohara_terminal: Option<&str>, path_env: Option<&OsStr>) -> AdapterResult<String> {
+pub fn find_terminal(zohara_terminal: Option<&str>, path_env: Option<&OsStr>) -> AdapterResult<String> {
     if let Some(term) = zohara_terminal.map(str::trim).filter(|s| !s.is_empty()) {
         if command_exists_in_path(term, path_env) {
             return Ok(term.to_owned());
@@ -624,6 +722,31 @@ mod tests {
 
         assert_eq!(zombies, 0, "found unreaped zombie child process(es)");
         assert!(clean, "launched children did not finish and reap within 3s");
+    }
+
+    #[test]
+    fn the_actions_of_an_entry_are_read_in_its_order_and_only_complete_ones_are_kept() {
+        let dir = temp_dir("actions");
+        fs::write(
+            dir.join("org.zohara.browser.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Browser\nExec=true\nActions=private;broken;new;\n\
+             [Desktop Action new]\nName=New window\nExec=true --new\n\
+             [Desktop Action private]\nName=New private window\nExec=true --private\n\
+             [Desktop Action broken]\nName=No command\n",
+        )
+        .unwrap();
+        let svc = DesktopAppsService::with_dirs(vec![dir.clone()]);
+        let id = AppId::from("org.zohara.browser");
+        let got: Vec<(String, String)> = svc.actions(&id).into_iter().map(|a| (a.id, a.name)).collect();
+        let want = vec![
+            ("private".to_owned(), "New private window".to_owned()),
+            ("new".to_owned(), "New window".to_owned()),
+        ];
+        assert_eq!(got, want);
+        assert!(svc.actions(&AppId::from("missing")).is_empty());
+        // refused before anything is started
+        assert!(matches!(svc.launch_action(&id, "broken"), Err(AdapterError::NotFound(_))));
+        assert!(matches!(svc.launch_action(&id, "nope"), Err(AdapterError::NotFound(_))));
     }
 
     #[test]

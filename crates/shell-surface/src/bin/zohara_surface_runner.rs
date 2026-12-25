@@ -214,6 +214,8 @@ fn main() {
                         menu_ctl.handle().set_search("");
                     } else if let Some(id) = cmd.strip_prefix("pin ") {
                         menu_ctl.handle().pin_app(id.trim());
+                    } else if cmd == "all-apps" {
+                        menu_ctl.handle().open_all_apps();
                     } else if let Some(cat) = cmd.strip_prefix("folder ") {
                         menu_ctl.handle().open_folder(cat.trim());
                     } else if let Some(id) = cmd.strip_prefix("launch ") {

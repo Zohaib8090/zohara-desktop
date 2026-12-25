@@ -1,5 +1,10 @@
 //! Desktop system services (apps, tray, notifications, audio, network, power).
 
 pub mod apps;
+pub mod child_env;
+pub mod control;
 pub mod gpu;
+pub mod launcher;
+pub mod media;
+pub mod shot;
 pub mod system;

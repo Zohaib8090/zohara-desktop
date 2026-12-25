@@ -3,12 +3,24 @@
 //! Each part is a plain GTK4 widget returned as `gtk4::Widget`, carrying the class `zohara-part-<kind>` so that its
 //! text and padding can be set on their own. The caller appends it to the bar's content `Box`.
 
+pub mod bluez_bus;
 pub mod icons;
+mod keyboard_layout;
+pub mod launcher_bus;
 pub mod start_menu;
 mod status;
+mod task_mark;
+mod task_menu;
+mod task_plan;
+pub mod text_size;
+mod tray;
+mod tray_bus;
+mod thumbs;
+pub mod guard;
+pub mod thumbs_bus;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gtk4::glib;
@@ -16,7 +28,8 @@ use gtk4::prelude::*;
 use gtk4::{Box as GtkBox, Label, Orientation, Widget};
 use shell_adapter::{AppEntry, AppsService};
 use shell_model::preset::PartSpec;
-use shell_model::{WindowId, WindowInfo};
+use shell_model::marks::{TaskMarks, attention_for, badge_for};
+use shell_model::{AppId, SurfaceRect, WindowId, WindowInfo, WorkspaceId, WorkspaceInfo};
 use ui_sizes::BarSizes;
 
 pub use start_menu::{PartEventCallback, StartMenuHandle, build_start_menu};
@@ -30,7 +43,16 @@ pub struct PartContext {
     pub on_launcher_click: Option<Rc<dyn Fn()>>,
     pub on_event: PartOnEvent,
     pub windows: Option<Rc<RefCell<Vec<WindowInfo>>>>,
+    /// The marks on the task buttons (badges, progress, attention), as the launcher and the compositor report them.
+    pub marks: Option<Rc<RefCell<TaskMarks>>>,
+    /// The virtual desktops, as they are now, and what a click on one does.
+    pub workspaces: Option<Rc<RefCell<Vec<WorkspaceInfo>>>>,
+    pub on_workspace_click: Option<Rc<dyn Fn(WorkspaceId)>>,
     pub on_window_click: Option<Rc<dyn Fn(WindowId)>>,
+    /// Closes a window from its group's list in the task list.
+    pub on_window_close: Option<Rc<dyn Fn(WindowId)>>,
+    /// Told where a window's button is, when that changes: in points from the corner of the bar's window.
+    pub on_window_button: Option<Rc<dyn Fn(WindowId, SurfaceRect)>>,
     pub fixed_clock: Option<String>,
     /// Where program names and icons come from.
     pub apps: Option<Rc<dyn AppsService>>,
@@ -46,6 +68,8 @@ pub struct PartContext {
     pub notification_count: Option<Rc<Cell<usize>>>,
     /// The room across the bar, in points; icons are never larger, so the bar keeps its thickness. 0 = unknown.
     pub room: i32,
+    /// The pictures of the windows for the cards on the task buttons (`None`: no cards).
+    pub thumbs: Option<Rc<thumbs_bus::ThumbBus>>,
 }
 
 /// A task or dock icon when no size is set.
@@ -110,14 +134,17 @@ pub fn build_part_full(
 /// Build a GTK4 widget for `spec` using a full `PartContext`.
 pub fn build_part_with_context(spec: &PartSpec, ctx: &PartContext) -> Widget {
     let widget = match spec {
-        PartSpec::Clock { use_24h, .. } => {
-            build_clock(*use_24h, ctx.fixed_clock.as_deref(), ctx.vertical)
+        PartSpec::Clock { use_24h, zones, .. } => {
+            build_clock(*use_24h, zones, ctx.fixed_clock.as_deref(), ctx.vertical)
         }
         PartSpec::LauncherButton { icon } => build_launcher_button(icon.as_deref(), ctx),
-        PartSpec::Tasks { .. } => build_task_list(ctx),
+        PartSpec::Tasks { group, pinned, thumbnails } => build_task_list(ctx, *group, pinned, *thumbnails),
+        PartSpec::Workspaces { .. } => build_workspaces(ctx),
+        PartSpec::ShowDesktop => build_show_desktop(ctx),
+        PartSpec::KeyboardLayout => keyboard_layout::build(ctx),
         PartSpec::Spacer { flex } => build_spacer(*flex, ctx.vertical),
         PartSpec::Separator => build_separator(ctx.vertical),
-        PartSpec::Tray { .. } => build_tray_placeholder(ctx),
+        PartSpec::Tray { max_visible } => tray::build(*max_visible, ctx),
         PartSpec::Island { .. } => build_island(ctx),
         PartSpec::Notifications { show_count } => build_notifications(*show_count, ctx),
         PartSpec::QuickSettings { .. } => status::build(status::Shown::all(), ctx),
@@ -167,11 +194,16 @@ fn trigger_animation_burst(widget: &impl IsA<Widget>, tag: &'static str, on_even
 }
 
 /// Clock: label showing current time (or fixed test string in `--test-mode`).
-fn build_clock(use_24h: bool, fixed: Option<&str>, vertical: bool) -> Widget {
+fn build_clock(use_24h: bool, zones: &[String], fixed: Option<&str>, vertical: bool) -> Widget {
     let label = Label::new(None);
     label.add_css_class("zohara-clock");
     label.set_justify(gtk4::Justification::Center);
+    // digits of one width: otherwise everything beside the clock moves a little every second
+    let even = gtk4::pango::AttrList::new();
+    even.insert(gtk4::pango::AttrFontFeatures::new("tnum=1"));
+    label.set_attributes(Some(&even));
     calendar_on_click(&label);
+    label.set_tooltip_text(Some(&clock_tip(zones, use_24h)));
 
     if let Some(fixed_text) = fixed {
         label.set_text(fixed_text);
@@ -193,8 +225,9 @@ fn build_clock(use_24h: bool, fixed: Option<&str>, vertical: bool) -> Widget {
         label.set_text(&text);
     }
 
-    // Tick every second.
+    // Tick every second; the tooltip follows the date at midnight.
     let label_weak = label.downgrade();
+    let zones = zones.to_vec();
     glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
         let Some(lbl) = label_weak.upgrade() else {
             return glib::ControlFlow::Break;
@@ -204,10 +237,60 @@ fn build_clock(use_24h: bool, fixed: Option<&str>, vertical: bool) -> Widget {
         if let Ok(text) = now.format(fmt) {
             lbl.set_text(&text);
         }
+        let tip = clock_tip(&zones, use_24h);
+        if lbl.tooltip_text().as_deref() != Some(tip.as_str()) {
+            lbl.set_tooltip_text(Some(&tip));
+        }
         glib::ControlFlow::Continue
     });
 
     label.upcast()
+}
+
+/// How many extra time zones the tooltip shows.
+const MOST_ZONES: usize = 8;
+
+/// The clock's tooltip: the full date, then the time in each extra zone the preset names.
+fn clock_tip(zones: &[String], use_24h: bool) -> String {
+    let now = glib::DateTime::now_local().ok();
+    let mut lines = Vec::new();
+    if let Some(date) = now.as_ref().and_then(|n| n.format("%A, %-e %B %Y").ok()) {
+        lines.push(date.to_string());
+    }
+    // a preset from elsewhere may name thousands, and each is a file looked at every second
+    lines.extend(
+        zones
+            .iter()
+            .take(MOST_ZONES)
+            .filter_map(|name| zone_line(name, use_24h)),
+    );
+    lines.join("\n")
+}
+
+/// `Name: 14:05` for a zone that exists; `None` for a name that is not a zone file (no paths, no `..`).
+fn zone_line(name: &str, use_24h: bool) -> Option<String> {
+    // a leading slash would leave the zone directory altogether
+    let plain = !name.is_empty()
+        && !name.starts_with('/')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'));
+    if !plain
+        || !std::path::Path::new("/usr/share/zoneinfo")
+            .join(name)
+            .is_file()
+    {
+        return None;
+    }
+    // an unknown name would fall back to UTC, so the zone must say it is the one asked for
+    let zone = glib::TimeZone::new(Some(name));
+    if zone.identifier().as_str() != name {
+        return None;
+    }
+    let fmt = if use_24h { "%H:%M" } else { "%I:%M %p" };
+    let time = glib::DateTime::now(&zone).ok()?.format(fmt).ok()?;
+    Some(format!("{name}: {time}"))
 }
 
 /// A click on the clock opens this month, a second one (or a click elsewhere) closes it.
@@ -281,11 +364,45 @@ fn one_line(title: &str) -> String {
 /// One window's button, kept as long as the window is there, so that a changing title does not take it from under the
 /// pointer.
 struct Task {
+    /// first, so that the menu is let go of before the button (see `task_menu::Menu`)
+    _menu: task_menu::Menu,
+    /// the card of the program's windows, let go of before the button
+    _card: Option<thumbs::Card>,
     id: String,
     shown: (String, String),
     button: gtk4::Button,
     content: GtkBox,
+    mark: task_mark::Mark,
     name: Option<Label>,
+    /// the program, for the button's menu (which the menu holds too)
+    app: Rc<RefCell<String>>,
+}
+
+/// The button of a program whose windows share one button: its icon and a count, and a list of its windows.
+struct Group {
+    /// first, so that the menu is let go of before the button (see `task_menu::Menu`)
+    _menu: task_menu::Menu,
+    /// the card of the program's windows, let go of before the button
+    _card: Option<thumbs::Card>,
+    button: gtk4::Button,
+    content: GtkBox,
+    mark: task_mark::Mark,
+    list: GtkBox,
+    popover: gtk4::Popover,
+    /// the windows (id and title) the list was made for
+    shown: Vec<(String, String)>,
+    /// each row's title, so that a changing title is written into the row and does not remake it
+    titles: Vec<Label>,
+    /// the program and its windows, for the button's menu
+    app: Rc<RefCell<String>>,
+    windows: Rc<RefCell<Vec<WindowId>>>,
+}
+
+impl Drop for Group {
+    /// The list is a child of its button to GTK: it is let go of before the button is.
+    fn drop(&mut self) {
+        self.popover.unparent();
+    }
 }
 
 /// The programs found, and when they were last looked for.
@@ -319,7 +436,259 @@ impl Known {
 
 /// Live task list synced from `ctx.windows` (or `[Tasks]` placeholder if no adapter wired). With more windows than
 /// the bar has room for, the list scrolls; it never pushes the rest of the bar off the screen.
-fn build_task_list(ctx: &PartContext) -> Widget {
+/// A thin strip at the end of the bar: a click minimises every window, or brings them back (the compositor decides).
+fn build_show_desktop(ctx: &PartContext) -> Widget {
+    let button = gtk4::Button::new();
+    button.add_css_class("zohara-show-desktop");
+    button.set_focusable(false);
+    button.set_tooltip_text(Some("Show desktop"));
+    // a strip: a few pixels along the bar, the length of the bar across it
+    if ctx.vertical {
+        button.set_size_request(-1, 8);
+    } else {
+        button.set_size_request(8, -1);
+    }
+    button.connect_clicked(|_| {
+        shell_services::control::show_desktop();
+    });
+    button.upcast()
+}
+
+/// A numbered button for each virtual desktop, the one shown marked. Nothing where there is only one.
+/// The text on a desktop's button and its tooltip: the number, and the name the compositor gives (or "Desktop N").
+pub fn desktop_button(index: usize, name: &str) -> (String, String) {
+    let tip = if name.trim().is_empty() { format!("Desktop {}", index + 1) } else { name.to_owned() };
+    ((index + 1).to_string(), tip)
+}
+
+fn build_workspaces(ctx: &PartContext) -> Widget {
+    let bx = GtkBox::new(ctx.direction(), 2);
+    bx.add_css_class("zohara-workspaces");
+    let Some(desktops) = ctx.workspaces.clone() else {
+        return bx.upcast();
+    };
+    let click = ctx.on_workspace_click.clone();
+    let shown: RefCell<Vec<WorkspaceInfo>> = RefCell::default();
+    let sync = move |target: &GtkBox| {
+        let current = desktops.borrow().clone();
+        if *shown.borrow() == current {
+            return;
+        }
+        while let Some(child) = target.first_child() {
+            target.remove(&child);
+        }
+        for (index, desktop) in current.iter().enumerate().filter(|_| current.len() > 1) {
+            let (label, tip) = desktop_button(index, &desktop.name);
+            let button = gtk4::Button::with_label(&label);
+            button.set_has_frame(desktop.active);
+            button.set_focusable(false);
+            button.set_valign(gtk4::Align::Center);
+            button.set_tooltip_text(Some(&tip));
+            if desktop.active {
+                button.add_css_class("active");
+            }
+            if let Some(click) = click.clone() {
+                let id = desktop.id.clone();
+                button.connect_clicked(move |_| click(id.clone()));
+            }
+            target.append(&button);
+        }
+        *shown.borrow_mut() = current;
+    };
+    sync(&bx);
+    let weak = bx.downgrade();
+    glib::timeout_add_local(std::time::Duration::from_millis(150), move || match weak.upgrade() {
+        Some(bx) => {
+            sync(&bx);
+            glib::ControlFlow::Continue
+        }
+        None => glib::ControlFlow::Break,
+    });
+    bx.upcast()
+}
+
+/// A window's title in the task list: its own, else its program's, else a word.
+fn task_title(w: &WindowInfo) -> String {
+    let app_id = w.app_id.as_ref().map_or("", |a| a.0.as_str());
+    one_line(match (w.title.as_str(), app_id) {
+        ("", "") => "window",
+        ("", id) => id,
+        (title, _) => title,
+    })
+}
+
+/// The room the task buttons have along the bar: the bar's length less the other parts and the gaps between them.
+/// `None` while the bar has no size yet.
+fn room_beside(part: &Widget, vertical: bool) -> Option<i32> {
+    let bar = part.parent()?;
+    let total = if vertical { bar.height() } else { bar.width() };
+    if total <= 0 {
+        return None;
+    }
+    let orientation = if vertical {
+        Orientation::Vertical
+    } else {
+        Orientation::Horizontal
+    };
+    let (mut used, mut others) = (0, 0);
+    let mut child = bar.first_child();
+    while let Some(c) = child {
+        if c != *part && c.is_visible() {
+            used += c.measure(orientation, -1).1;
+            others += 1;
+        }
+        child = c.next_sibling();
+    }
+    let spacing = bar.downcast_ref::<GtkBox>().map_or(0, |b| b.spacing());
+    Some(total - used - spacing * others)
+}
+
+/// Whether a widget stands in a box.
+fn in_box(w: &Widget, target: &GtkBox) -> bool {
+    w.parent()
+        .is_some_and(|p| p == *target.upcast_ref::<Widget>())
+}
+
+/// A new group button: a click opens the list of its windows, and resting on it the card of their pictures (`thumbs`).
+fn make_group(ctx: &PartContext, thumbs: bool) -> Group {
+    let content = GtkBox::new(Orientation::Horizontal, 4);
+    let list = GtkBox::new(Orientation::Vertical, 2);
+    list.add_css_class("zohara-task-list");
+    let popover = gtk4::Popover::new();
+    // the bar's style gives it the bar's colours, or its text could not be read on a light theme
+    popover.add_css_class("zohara-task-popover");
+    popover.set_child(Some(&list));
+    let button = gtk4::Button::new();
+    let mark = task_mark::wrap(&button, &content);
+    button.add_css_class("zohara-task-btn");
+    button.add_css_class("zohara-task-group");
+    popover.set_parent(&button);
+    let pop = popover.downgrade();
+    button.connect_clicked(move |_| {
+        if let Some(pop) = pop.upgrade() {
+            pop.popup();
+        }
+    });
+    let app = Rc::new(RefCell::new(String::new()));
+    let windows = Rc::new(RefCell::new(Vec::new()));
+    let menu = task_menu::attach(&button, Rc::clone(&app), Rc::clone(&windows), ctx);
+    let card = thumbs.then(|| thumbs::attach(&button, Rc::clone(&app), ctx)).flatten();
+    Group {
+        _menu: menu,
+        _card: card,
+        button,
+        content,
+        mark,
+        list,
+        popover,
+        shown: Vec::new(),
+        titles: Vec::new(),
+        app,
+        windows,
+    }
+}
+
+/// Shows a group's icon, count and window list for its windows.
+fn show_group(
+    group: &mut Group,
+    icon: Option<&str>,
+    app_id: &str,
+    windows: &[&WindowInfo],
+    size: i32,
+    ctx: &PartContext,
+    marks: &TaskMarks,
+) {
+    let attention = windows.iter().any(|w| attention_for(marks, app_id, &w.title));
+    tell_marks(ctx, group.mark.show(badge_for(marks, app_id), attention));
+    *group.app.borrow_mut() = app_id.to_owned();
+    *group.windows.borrow_mut() = windows.iter().map(|w| w.id.clone()).collect();
+    while let Some(child) = group.content.first_child() {
+        group.content.remove(&child);
+    }
+    group.content.append(&icons::image(icon, app_id, size));
+    group
+        .content
+        .append(&Label::new(Some(&windows.len().to_string())));
+    group
+        .button
+        .set_tooltip_text(Some(&format!("{} windows", windows.len())));
+
+    let shown: Vec<(String, String)> = windows
+        .iter()
+        .map(|w| (w.id.0.clone(), w.title.clone()))
+        .collect();
+    if group.shown == shown {
+        return;
+    }
+    // the same windows with other titles: the rows stay, or a title that keeps changing could never be clicked
+    if group
+        .shown
+        .iter()
+        .map(|(id, _)| id)
+        .eq(shown.iter().map(|(id, _)| id))
+    {
+        for (label, w) in group.titles.iter().zip(windows) {
+            label.set_text(&task_title(w));
+        }
+        group.shown = shown;
+        return;
+    }
+    group.titles.clear();
+    while let Some(child) = group.list.first_child() {
+        group.list.remove(&child);
+    }
+    for w in windows {
+        let row = GtkBox::new(Orientation::Horizontal, 4);
+        let label = Label::new(Some(&task_title(w)));
+        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        label.set_max_width_chars(40);
+        label.set_xalign(0.0);
+        let title = gtk4::Button::new();
+        title.set_child(Some(&label));
+        group.titles.push(label);
+        title.set_hexpand(true);
+        let pick = ctx.on_window_click.clone();
+        let wid = w.id.clone();
+        let pop = group.popover.downgrade();
+        title.connect_clicked(move |_| {
+            if let Some(pop) = pop.upgrade() {
+                pop.popdown();
+            }
+            if let Some(ref cb) = pick {
+                cb(wid.clone());
+            }
+        });
+        let close = gtk4::Button::from_icon_name("window-close-symbolic");
+        close.set_tooltip_text(Some("Close"));
+        close.add_css_class("zohara-task-close");
+        let shut = ctx.on_window_close.clone();
+        let wid = w.id.clone();
+        close.connect_clicked(move |_| {
+            if let Some(ref cb) = shut {
+                cb(wid.clone());
+            }
+        });
+        row.append(&title);
+        row.append(&close);
+        group.list.append(&row);
+    }
+    group.shown = shown;
+}
+
+/// Tells the shell's log what changed on a button's marks, as `badge:`, `progress:` and `attention:` words.
+fn tell_marks(ctx: &PartContext, told: Vec<String>) {
+    if let Some(emit) = &ctx.on_event {
+        for line in &told {
+            emit(line);
+        }
+    }
+}
+
+/// What the task list was last made from: the windows (id, title, program) and the room there was for them.
+type Made = (Vec<(String, String, String)>, Option<i32>, TaskMarks);
+
+/// `group`: the windows of one program may share a button when the bar is too full (the preset's `group`).
+fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails: bool) -> Widget {
     let spacing = ctx.sizes.spacing.map_or(4, i32::from);
     let bx = GtkBox::new(ctx.direction(), spacing);
     bx.add_css_class("zohara-tasks");
@@ -332,38 +701,61 @@ fn build_task_list(ctx: &PartContext) -> Widget {
 
     let ctx = ctx.clone();
     let vertical = ctx.vertical;
+    // the cards need a picture source, which the shell may not have (no compositor support)
+    let thumbs = thumbnails && ctx.thumbs.is_some();
     let tasks: RefCell<Vec<Task>> = RefCell::default();
+    let groups: RefCell<Vec<(String, Group)>> = RefCell::default();
     let known: RefCell<Known> = RefCell::default();
-    let last: RefCell<Option<Vec<(String, String)>>> = RefCell::default();
+    let last: RefCell<Option<Made>> = RefCell::default();
+    let grouped_before: Cell<Option<usize>> = Cell::new(None);
+    let places: RefCell<HashMap<String, SurfaceRect>> = RefCell::default();
+    // the pinned programs, each once; a button for each one that is not running, made the first time it is needed
+    let pinned = pinned_programs(pinned);
+    let pins: RefCell<Vec<Pin>> = RefCell::default();
 
     let sync_box = move |target: &GtkBox| {
         let current: Vec<WindowInfo> = windows_ref.borrow().clone();
-        let sig: Vec<(String, String)> = current
-            .iter()
-            .map(|w| (w.id.0.clone(), w.title.clone()))
-            .collect();
-        if last.borrow().as_ref() == Some(&sig) {
+        let marks: TaskMarks = ctx.marks.as_ref().map(|m| m.borrow().clone()).unwrap_or_default();
+        // the list stands in a scrolled window (with a viewport between), and that stands on the bar beside the
+        // other parts; the room changes when they do or the bar does, with the same windows
+        let room = target
+            .ancestor(gtk4::ScrolledWindow::static_type())
+            .and_then(|part| room_beside(&part, vertical))
+            .filter(|_| group);
+        let made: Made = (
+            current
+                .iter()
+                .map(|w| {
+                    let app_id = w.app_id.as_ref().map_or("", |a| a.0.as_str());
+                    (w.id.0.clone(), w.title.clone(), app_id.to_owned())
+                })
+                .collect(),
+            room,
+            marks.clone(),
+        );
+        if last.borrow().as_ref() == Some(&made) {
+            // the same buttons, which may have been laid out or moved since
+            if let Some(tell) = &ctx.on_window_button {
+                tell_places(target, &tasks.borrow(), &groups.borrow(), &mut places.borrow_mut(), tell);
+            }
             return;
         }
-        *last.borrow_mut() = Some(sig);
+        *last.borrow_mut() = Some(made);
 
         let size = ctx.icon("tasks", ICON);
         let mut tasks = tasks.borrow_mut();
         tasks.retain(|task| {
             let there = current.iter().any(|w| w.id.0 == task.id);
-            if !there {
+            if !there && in_box(task.button.upcast_ref(), target) {
                 target.remove(&task.button);
             }
             there
         });
-        let mut before: Option<gtk4::Button> = None;
+        // each window keeps its own button; which of them show is worked out below
+        let mut index: Vec<usize> = Vec::new();
         for w in &current {
             let app_id = w.app_id.as_ref().map_or("", |a| a.0.as_str());
-            let title = one_line(match (w.title.as_str(), app_id) {
-                ("", "") => "window",
-                ("", id) => id,
-                (title, _) => title,
-            });
+            let title = task_title(w);
             let at = match tasks.iter().position(|t| t.id == w.id.0) {
                 Some(at) => at,
                 None => {
@@ -377,25 +769,35 @@ fn build_task_list(ctx: &PartContext) -> Widget {
                         name
                     });
                     let button = gtk4::Button::new();
-                    button.set_child(Some(&content));
+                    let mark = task_mark::wrap(&button, &content);
                     button.add_css_class("zohara-task-btn");
                     if let Some(ref click_cb) = ctx.on_window_click {
                         let cb = Rc::clone(click_cb);
                         let wid = w.id.clone();
                         button.connect_clicked(move |_| cb(wid.clone()));
                     }
-                    target.append(&button);
+                    let app = Rc::new(RefCell::new(String::new()));
+                    let windows = Rc::new(RefCell::new(vec![w.id.clone()]));
+                    let menu = task_menu::attach(&button, Rc::clone(&app), windows, &ctx);
+                    let card = thumbs.then(|| thumbs::attach(&button, Rc::clone(&app), &ctx)).flatten();
                     tasks.push(Task {
+                        _menu: menu,
+                        _card: card,
                         id: w.id.0.clone(),
                         shown: (String::new(), String::new()),
                         button,
                         content,
+                        mark,
                         name,
+                        app,
                     });
                     tasks.len() - 1
                 }
             };
+            index.push(at);
             let task = &mut tasks[at];
+            *task.app.borrow_mut() = app_id.to_owned();
+            tell_marks(&ctx, task.mark.show(badge_for(&marks, app_id), attention_for(&marks, app_id, &w.title)));
             known.borrow_mut().look_for(app_id, &ctx);
             let icon = icons::find(&known.borrow().apps, app_id).and_then(|a| a.icon.clone());
             let picture = format!("{app_id}\n{}", icon.as_deref().unwrap_or_default());
@@ -420,9 +822,106 @@ fn build_task_list(ctx: &PartContext) -> Widget {
                     emit(&format!("window:{}", w.title));
                 }
             }
-            // the buttons stand in the windows' order
-            target.reorder_child_after(&task.button, before.as_ref());
-            before = Some(task.button.clone());
+        }
+
+        // too full for a button each: the windows of one program share one
+        let apps: Vec<&str> = current
+            .iter()
+            .map(|w| w.app_id.as_ref().map_or("", |a| a.0.as_str()))
+            .collect();
+        // pins and windows are compared as programs, so a pin "firefox" is the window "org.mozilla.firefox"
+        for app in &pinned {
+            known.borrow_mut().look_for(app, &ctx);
+        }
+        let key = |app: &str| icons::program_key(&known.borrow().apps, app);
+        let pin_keys = pinned_programs(&pinned.iter().map(|a| key(a)).collect::<Vec<_>>());
+        let keys: Vec<String> = apps.iter().map(|a| key(a)).collect();
+        // a pinned program that runs is shown by its windows' buttons; one that does not has a button to start it
+        let (ranks, pin_buttons): (Vec<usize>, Vec<gtk4::Button>) = pin_keys
+            .iter()
+            .enumerate()
+            .filter(|(_, app)| !keys.contains(app))
+            .map(|(rank, app)| (rank, pin_button(app, &ctx, &known, &pins, size)))
+            .unzip();
+        // every button is measured on the bar, where the bar's style applies; those not shown leave it again below
+        for button in &pin_buttons {
+            let button = button.upcast_ref::<Widget>();
+            if !in_box(button, target) {
+                target.append(button);
+            }
+        }
+        for &at in &index {
+            let button = tasks[at].button.upcast_ref::<Widget>();
+            if !in_box(button, target) {
+                target.append(button);
+            }
+        }
+        let widths: Vec<i32> = index
+            .iter()
+            .map(|&at| tasks[at].button.measure(natural_side(vertical), -1).1)
+            .collect();
+        let pin_room: i32 = pin_buttons
+            .iter()
+            .map(|b| b.measure(natural_side(vertical), -1).1 + spacing)
+            .sum();
+        let slots = task_plan::plan(&apps, &widths, room.map_or(i32::MAX, |r| r - pin_room), spacing);
+        let grouped = slots.iter().filter(|s| s.windows.len() > 1).count();
+        if grouped_before.replace(Some(grouped)) != Some(grouped)
+            && let Some(ref emit) = ctx.on_event
+        {
+            emit(&format!("tasks:groups:{grouped}"));
+        }
+
+        let mut groups = groups.borrow_mut();
+        // each button with its place among the pins, so that the bar has the order Super+Alt+N counts in
+        let rank_of = |window: usize| pin_keys.iter().position(|p| *p == keys[window]).unwrap_or(usize::MAX);
+        let mut ranked: Vec<(usize, Widget)> = ranks
+            .into_iter()
+            .zip(pin_buttons.iter().map(|b| b.clone().upcast()))
+            .collect();
+        let mut used: Vec<String> = Vec::new();
+        for slot in &slots {
+            if let [one] = slot.windows.as_slice() {
+                ranked.push((rank_of(*one), tasks[index[*one]].button.clone().upcast()));
+                continue;
+            }
+            let app = apps[slot.windows[0]].to_owned();
+            let windows: Vec<&WindowInfo> = slot.windows.iter().map(|&i| &current[i]).collect();
+            let at = match groups.iter().position(|(a, _)| *a == app) {
+                Some(at) => at,
+                None => {
+                    groups.push((app.clone(), make_group(&ctx, thumbs)));
+                    groups.len() - 1
+                }
+            };
+            known.borrow_mut().look_for(&app, &ctx);
+            let icon = icons::find(&known.borrow().apps, &app).and_then(|a| a.icon.clone());
+            let group = &mut groups[at].1;
+            show_group(group, icon.as_deref(), &app, &windows, size, &ctx, &marks);
+            ranked.push((rank_of(slot.windows[0]), group.button.clone().upcast()));
+            used.push(app);
+        }
+        // groups no longer needed are dropped, which takes their lists down
+        groups.retain(|(app, _)| used.contains(app));
+        // stable: the pinned programs first, in their order, then the rest in their windows' order
+        ranked.sort_by_key(|(rank, _)| *rank);
+        let shown: Vec<Widget> = ranked.into_iter().map(|(_, w)| w).collect();
+
+        // buttons not shown leave the bar; the others stand in the plan's order
+        let mut child = target.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            if !shown.contains(&c) {
+                target.remove(&c);
+            }
+        }
+        let mut before: Option<Widget> = None;
+        for w in &shown {
+            if !in_box(w, target) {
+                target.append(w);
+            }
+            target.reorder_child_after(w, before.as_ref());
+            before = Some(w.clone());
         }
     };
 
@@ -451,6 +950,119 @@ fn build_task_list(ctx: &PartContext) -> Widget {
     scroll.upcast()
 }
 
+/// The pinned programs in the preset's order, each once, without the empty names.
+fn pinned_programs(pinned: &[String]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for app in pinned.iter().filter(|a| !a.is_empty()) {
+        if !found.contains(app) {
+            found.push(app.clone());
+        }
+    }
+    found
+}
+
+/// A pinned program's button, kept while the bar is there.
+struct Pin {
+    /// first, so that the menu is let go of before the button (see `task_menu::Menu`)
+    _menu: task_menu::Menu,
+    app: String,
+    button: gtk4::Button,
+}
+
+/// The button of a pinned program that is not running: its icon, its name as the tip, a click starts it, and its menu
+/// is the same as a window's. It is made once and kept, so that it is the same button each time.
+fn pin_button(
+    app: &str,
+    ctx: &PartContext,
+    known: &RefCell<Known>,
+    pins: &RefCell<Vec<Pin>>,
+    size: i32,
+) -> gtk4::Button {
+    if let Some(pin) = pins.borrow().iter().find(|p| p.app == app) {
+        return pin.button.clone();
+    }
+    known.borrow_mut().look_for(app, ctx);
+    let (icon, name) = {
+        let known = known.borrow();
+        let found = icons::find(&known.apps, app);
+        (
+            found.and_then(|a| a.icon.clone()),
+            found.map_or_else(|| app.to_owned(), |a| a.name.clone()),
+        )
+    };
+    let button = gtk4::Button::new();
+    button.set_child(Some(&icons::image(icon.as_deref(), app, size)));
+    button.add_css_class("zohara-task-btn");
+    button.add_css_class("zohara-pin-btn");
+    button.set_tooltip_text(Some(&name));
+    let apps = ctx.apps.clone();
+    let id = app.to_owned();
+    button.connect_clicked(move |_| {
+        if let Some(apps) = &apps
+            && let Err(err) = apps.launch(&AppId::from(id.as_str()))
+        {
+            eprintln!("zohara-shell: taskbar: {err}");
+        }
+    });
+    let menu = task_menu::attach(
+        &button,
+        Rc::new(RefCell::new(app.to_owned())),
+        Rc::new(RefCell::new(Vec::new())),
+        ctx,
+    );
+    pins.borrow_mut().push(Pin {
+        _menu: menu,
+        app: app.to_owned(),
+        button: button.clone(),
+    });
+    button
+}
+
+/// Tells where each window's button is, or its group's, where that is news. A window that is gone is forgotten.
+fn tell_places(
+    target: &GtkBox,
+    tasks: &[Task],
+    groups: &[(String, Group)],
+    places: &mut HashMap<String, SurfaceRect>,
+    tell: &Rc<dyn Fn(WindowId, SurfaceRect)>,
+) {
+    let Some(bar) = target.root().filter(|_| target.is_mapped()) else {
+        return;
+    };
+    places.retain(|id, _| tasks.iter().any(|t| t.id == *id));
+    for task in tasks {
+        let own = task.button.upcast_ref::<Widget>();
+        let button = if in_box(own, target) {
+            own
+        } else if let Some((_, group)) = groups.iter().find(|(_, g)| g.shown.iter().any(|(id, _)| *id == task.id)) {
+            group.button.upcast_ref()
+        } else {
+            continue;
+        };
+        let Some(at) = button.compute_bounds(&bar).filter(|b| b.width() >= 1.0) else {
+            continue;
+        };
+        let rect = SurfaceRect {
+            x: at.x().round() as i32,
+            y: at.y().round() as i32,
+            width: at.width().round() as u32,
+            height: at.height().round() as u32,
+        };
+        if places.insert(task.id.clone(), rect) != Some(rect) {
+            tell(WindowId(task.id.clone()), rect);
+        }
+    }
+}
+
+/// The side the task buttons are measured along: their width, or their height on a side bar.
+fn natural_side(vertical: bool) -> Orientation {
+    if vertical {
+        Orientation::Vertical
+    } else {
+        Orientation::Horizontal
+    }
+}
+
 /// Flexible or fixed spacer, along the bar.
 fn build_spacer(flex: bool, vertical: bool) -> Widget {
     let spacer = gtk4::Separator::new(Orientation::Horizontal);
@@ -473,14 +1085,6 @@ fn build_separator(vertical: bool) -> Widget {
     let sep = gtk4::Separator::new(across);
     sep.add_css_class("zohara-separator");
     sep.upcast()
-}
-
-/// Tray placeholder: labelled box; real tray service wired in A8+.
-fn build_tray_placeholder(ctx: &PartContext) -> Widget {
-    let bx = GtkBox::new(ctx.direction(), 4);
-    bx.add_css_class("zohara-tray");
-    bx.append(&build_generic_placeholder("Tray", ctx.vertical));
-    bx.upcast()
 }
 
 /// The button that opens the list of notifications, with how many are in it.
@@ -701,6 +1305,27 @@ mod tests {
     use shell_model::preset::PartSpec;
 
     #[test]
+    fn a_clock_zone_must_be_a_zone_file_name() {
+        let zone_line = |name| super::zone_line(name, true);
+        assert_eq!(zone_line("../../etc/passwd"), None);
+        assert_eq!(zone_line("/etc/localtime"), None);
+        assert_eq!(zone_line("/usr/share/zoneinfo/Europe/Berlin"), None);
+        assert_eq!(zone_line("Nowhere/Nothing"), None);
+        assert_eq!(zone_line(""), None);
+        if std::path::Path::new("/usr/share/zoneinfo/Europe/Berlin").is_file() {
+            let line = zone_line("Europe/Berlin").expect("a real zone");
+            assert!(
+                line.starts_with("Europe/Berlin: ") && line.len() == "Europe/Berlin: 00:00".len(),
+                "{line}"
+            );
+            let half = super::zone_line("Europe/Berlin", false).expect("a real zone");
+            assert!(half.ends_with('M'), "{half}");
+            let many = vec!["Europe/Berlin".to_owned(); 1000];
+            assert_eq!(super::clock_tip(&many, true).lines().count(), 1 + 8);
+        }
+    }
+
+    #[test]
     fn a_title_is_one_short_line() {
         assert_eq!(super::one_line("a\nb\tc\u{2028}d"), "a b c d");
         assert_eq!(
@@ -714,7 +1339,8 @@ mod tests {
         assert_eq!(
             part_type_name(&PartSpec::Clock {
                 show_date: true,
-                use_24h: true
+                use_24h: true,
+                zones: Vec::new(),
             }),
             "clock"
         );
@@ -765,5 +1391,18 @@ mod tests {
             }),
             "system-monitor"
         );
+        assert_eq!(part_type_name(&PartSpec::KeyboardLayout), "keyboard-layout");
+    }
+}
+
+#[cfg(test)]
+mod desktop_button_tests {
+    use super::desktop_button;
+
+    #[test]
+    fn a_button_shows_its_number_and_the_name_as_tooltip() {
+        assert_eq!(desktop_button(0, "Work"), ("1".to_owned(), "Work".to_owned()));
+        assert_eq!(desktop_button(1, "Desktop 2"), ("2".to_owned(), "Desktop 2".to_owned()));
+        assert_eq!(desktop_button(2, "  "), ("3".to_owned(), "Desktop 3".to_owned()));
     }
 }

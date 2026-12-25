@@ -19,6 +19,12 @@ pub fn find<'a>(apps: &'a [AppEntry], id: &str) -> Option<&'a AppEntry> {
         .or_else(|| apps.iter().find(|a| last(&a.id.0) == last(id)))
 }
 
+/// The one name a program goes by, for comparing a pin with a window: the id of its `.desktop` file, else the name
+/// given.
+pub fn program_key(apps: &[AppEntry], id: &str) -> String {
+    find(apps, id).map_or_else(|| id.to_owned(), |a| a.id.0.clone())
+}
+
 /// A picture `size` points high: the program's own icon (a theme name or a file), else one named like the program,
 /// else the general one.
 pub fn image(icon: Option<&str>, id: &str, size: i32) -> Image {

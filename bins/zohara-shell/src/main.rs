@@ -11,12 +11,19 @@
 //! Flags:
 //!   --test-mode              Fix clock to "12:00" and use deterministic app list.
 //!   --event-log <path>       Append shell events (one per line).
+//!   --taskbar <n>            Tells the running shell to start or show the nth program of the taskbar (1 to 9).
+//!   --toggle <what>          Tells the running shell to open or close start-menu, quick-settings, notifications,
+//!                            clipboard, emoji or power-menu (the compositor's keys use it), then leaves. close-pickers closes the pickers
+//!                            when the screen locks.
+//!   --notice <caps|num> <on|off>
+//!                            Names Caps Lock or Num Lock on the screen (the compositor uses it), then leaves.
 //!   --ctl-fifo <path>        Named pipe accepting: apply <file>, undo, dump-geometry <file>, open, close, toggle,
 //!                            notifications (open or close the list), notifications-clear, settings, quit.
 //!   --apps-dir <path>        Override .desktop directory.
 //!   --config-dir <path>      Override config directory (default: $XDG_CONFIG_HOME/zohara).
 
 mod sizes_entry;
+mod sound_player;
 mod system;
 
 use std::cell::RefCell;
@@ -41,7 +48,8 @@ use shell_model::preset::{
     LauncherConfig, LookConfig, PartSpec, Preset, PresetMeta, ThemeMode, TilingMode,
     WindowButtonsSide, WindowsConfig,
 };
-use shell_model::{DesktopValues, RestoreToken, WindowAction};
+use shell_model::{DesktopValues, RestoreToken, WindowAction, WorkspaceAction};
+use shell_parts::launcher_bus;
 use shell_services::apps::DesktopAppsService;
 use shell_surface::{NotificationsUi, StartMenuOverlay, SurfaceEventCallback, SurfaceManager};
 
@@ -109,16 +117,21 @@ fn fallback_preset() -> Preset {
             visibility: BarVisibility::Always,
             part: vec![
                 PartSpec::LauncherButton { icon: None },
+                PartSpec::Workspaces { show_names: false },
                 PartSpec::Tasks {
                     pinned: vec![],
                     group: true,
+                    thumbnails: true,
                 },
                 PartSpec::Spacer { flex: true },
+                PartSpec::Tray { max_visible: None },
                 PartSpec::QuickSettings { compact: false },
                 PartSpec::Notifications { show_count: true },
+                PartSpec::KeyboardLayout,
                 PartSpec::Clock {
                     show_date: false,
                     use_24h: true,
+                    zones: Vec::new(),
                 },
             ],
             sizes: Default::default(),
@@ -130,6 +143,8 @@ fn fallback_preset() -> Preset {
         },
         ui: Default::default(),
         gpu: Default::default(),
+        sounds: Default::default(),
+        notifications: Default::default(),
     }
 }
 
@@ -187,6 +202,19 @@ fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
+/// The pinned programs of the preset's task list: the first list that has any.
+fn pinned_of(preset: &Preset) -> Vec<String> {
+    preset
+        .bar
+        .iter()
+        .flat_map(|bar| bar.part.iter())
+        .find_map(|part| match part {
+            PartSpec::Tasks { pinned, .. } if !pinned.is_empty() => Some(pinned.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 fn load_initial_preset(store: &PresetStore) -> Preset {
     match store.load_active() {
         Ok(Some(p)) => p,
@@ -199,7 +227,9 @@ fn load_initial_preset(store: &PresetStore) -> Preset {
 }
 
 fn main() {
+    // the compositor's connection for window pictures comes in on standard input: kept before anything can start a program
     let args: Vec<String> = std::env::args().collect();
+    shell_parts::guard::keep_picture_connection(&args);
     let test_mode = args.iter().any(|a| a == "--test-mode");
     let event_log = arg_val(&args, "--event-log");
     let ctl_fifo = arg_val(&args, "--ctl-fifo");
@@ -208,6 +238,29 @@ fn main() {
     if let Some(at) = args.iter().position(|a| a == "--media") {
         let done = args.get(at + 1).is_some_and(|what| system::media_key(what));
         std::process::exit(i32::from(!done));
+    }
+    // a key that names Caps Lock or Num Lock on the screen: `--notice caps on`
+    if let Some(at) = args.iter().position(|a| a == "--notice") {
+        let done = system::notice_key(&args[at + 1..]);
+        std::process::exit(i32::from(!done));
+    }
+    // a key that starts or shows a program of the taskbar: `--taskbar 3` is the third (Super+Alt+3)
+    if let Some(at) = args.iter().position(|a| a == "--taskbar") {
+        let done = args
+            .get(at + 1)
+            .and_then(|n| n.parse::<u8>().ok())
+            .filter(|n| (1..=9).contains(n))
+            .is_some_and(system::taskbar_key);
+        std::process::exit(i32::from(!done));
+    }
+    // a key that opens or closes a part of the running shell: start-menu, quick-settings, notifications
+    if let Some(at) = args.iter().position(|a| a == "--toggle") {
+        let done = args.get(at + 1).is_some_and(|what| system::toggle_key(what));
+        std::process::exit(i32::from(!done));
+    }
+    if args.iter().any(|a| a == "--run") {
+        shell_surface::run::run_dialog();
+        return;
     }
     let config_dir = arg_val(&args, "--config-dir").unwrap_or_else(default_config_dir);
 
@@ -252,7 +305,13 @@ fn main() {
         .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
         .build();
 
+    // GTK has asked the portal for its settings by now, which it could not do afterwards
+    app.connect_startup(|_| shell_parts::guard::close_to_others());
     app.connect_activate(move |app| {
+        // the size of text for GTK programs follows the compositor (not in test mode: the session is not ours then)
+        if !test_mode {
+            shell_parts::text_size::watch();
+        }
         let cb: Option<SurfaceEventCallback> = event_log.clone().map(|log_path| {
             Rc::new(move |ev: &str| {
                 if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
@@ -353,6 +412,28 @@ fn main() {
             first_edge(&initial_preset),
             cb.clone(),
         );
+        // a sound with each notification, unless the preset turns it off or do not disturb is on
+        let sounds_on = Rc::new(std::cell::Cell::new(initial_preset.sounds.notifications));
+        {
+            let on = Rc::clone(&sounds_on);
+            let pacer = RefCell::new(notifications::sound::Pacer::default());
+            center.set_sound(Rc::new(move |cue| {
+                if on.get()
+                    && !shell_services::system::quiet()
+                    && pacer.borrow_mut().allow(std::time::Instant::now())
+                {
+                    sound_player::play(cue);
+                }
+            }));
+        }
+        let notice_settings = {
+            let (center, ui) = (Rc::clone(&center), Rc::clone(&notices));
+            move |set: &shell_model::preset::NoticeConfig| {
+                center.set_usual(Duration::from_secs(set.popup_seconds.into()));
+                ui.set_hide_when_locked(set.hide_when_locked);
+            }
+        };
+        notice_settings(&initial_preset.notifications);
         center.serve_session();
         {
             let ui = Rc::clone(&notices);
@@ -372,6 +453,54 @@ fn main() {
                 .set_quick_settings(Rc::new(move || quick.toggle()));
         }
 
+        // the card after a screenshot
+        let shots = shell_surface::ShotCard::new(
+            app,
+            &initial_preset.look,
+            first_edge(&initial_preset),
+            Rc::clone(&center),
+            cb.clone(),
+        );
+
+        {
+            let shots = Rc::clone(&shots);
+            quick.set_on_delay(Rc::new(move |seconds| shots.count(seconds)));
+        }
+
+        // Super+V: the clipboard history, which starts reading copies at once
+        let clips = shell_surface::ClipboardPanel::new(
+            app,
+            &initial_preset.look,
+            first_edge(&initial_preset),
+            cb.clone(),
+        );
+        // Super+period: the emoji picker; its notice of a copy is an OSD of its own
+        let emoji = shell_surface::EmojiPanel::new(
+            app,
+            &initial_preset.look,
+            shell_surface::Osd::new(app),
+            cb.clone(),
+        );
+
+        // Super+X: the same events as the start menu's power entries, and only logged under test
+        let power_cb: Option<SurfaceEventCallback> = if test_mode {
+            cb.clone()
+        } else {
+            let log = cb.clone();
+            Some(Rc::new(move |ev: &str| {
+                system::menu_event(ev);
+                if let Some(log) = &log {
+                    log(ev);
+                }
+            }))
+        };
+        let power = shell_surface::PowerMenu::new(
+            app,
+            &initial_preset.look,
+            first_edge(&initial_preset),
+            power_cb,
+        );
+
         if test_mode {
             mgr.borrow_mut().set_fixed_clock(Some("12:00".to_owned()));
         }
@@ -382,6 +511,38 @@ fn main() {
                 .set_on_window_click(Some(Rc::new(move |wid| {
                     let _ = adapter_click.borrow().window(&wid, WindowAction::Activate);
                 })));
+        }
+
+        {
+            let adapter_place = Rc::clone(&adapter);
+            mgr.borrow_mut()
+                .set_on_window_button(Some(Rc::new(move |wid, rect| {
+                    let _ = adapter_place
+                        .borrow()
+                        .window(&wid, WindowAction::MinimizeTarget(Some(rect)));
+                })));
+        }
+
+        // the pictures for the cards of the task buttons; without them the cards are not made
+        mgr.borrow_mut().set_thumbs(shell_parts::thumbs_bus::ThumbBus::start());
+
+        {
+            let adapter_close = Rc::clone(&adapter);
+            mgr.borrow_mut()
+                .set_on_window_close(Some(Rc::new(move |wid| {
+                    let _ = adapter_close.borrow().window(&wid, WindowAction::Close);
+                })));
+        }
+
+        {
+            let adapter_click = Rc::clone(&adapter);
+            mgr.borrow_mut().set_on_desktop_click(Rc::new(move |id| {
+                let _ = adapter_click
+                    .borrow()
+                    .workspace(WorkspaceAction::Activate(id));
+            }));
+            mgr.borrow()
+                .set_desktops(adapter.borrow().snapshot().workspaces);
         }
 
         // Seed initial window list from KWinAdapter.
@@ -403,7 +564,9 @@ fn main() {
             let last_sig: Rc<RefCell<WinSig>> = Rc::new(RefCell::new(Vec::new()));
             glib::timeout_add_local(Duration::from_millis(100), move || {
                 while rx_events.try_recv().is_ok() {}
-                let wins = ad_poll.borrow().snapshot().windows;
+                let now = ad_poll.borrow().snapshot();
+                mgr_poll.borrow().set_desktops(now.workspaces);
+                let wins = now.windows;
                 let sig: WinSig = wins
                     .iter()
                     .map(|w| (w.id.0.clone(), w.title.clone()))
@@ -416,16 +579,69 @@ fn main() {
             });
         }
 
+        // a larger text makes the bars thicker, so that it has room (the compositor says the size)
+        if !test_mode {
+            let mgr_text = Rc::clone(&mgr);
+            glib::timeout_add_local(Duration::from_secs(1), move || {
+                let factor = shell_services::control::text_size().map_or(1.0, |t| t.factor);
+                mgr_text.borrow_mut().set_text_factor(factor);
+                glib::ControlFlow::Continue
+            });
+        }
+
+        // Launcher badges and the windows that asked for attention: the bar is told when either changes.
+        {
+            use shell_model::marks::TaskMarks;
+            use shell_services::control::{attention, attention_file};
+            let marks = Rc::new(RefCell::new(TaskMarks::default()));
+            let tell = {
+                let (mgr_m, marks) = (Rc::clone(&mgr), Rc::clone(&marks));
+                Rc::new(move || mgr_m.borrow().set_task_marks(marks.borrow().clone()))
+            };
+            let listed = {
+                let (marks, tell) = (Rc::clone(&marks), Rc::clone(&tell));
+                move || {
+                    let now = attention();
+                    if marks.borrow().attention != now {
+                        marks.borrow_mut().attention = now;
+                        tell();
+                    }
+                }
+            };
+            listed();
+            let monitor = attention_file().and_then(|path| launcher_bus::watch_file(&path, listed));
+            launcher_bus::watch(move |badges| {
+                // the watch of the file lives as long as this does
+                let _ = &monitor;
+                if marks.borrow().badges != badges {
+                    marks.borrow_mut().badges = badges;
+                    tell();
+                }
+            });
+        }
+
         let apply_ui_preset = {
             let mgr_u = Rc::clone(&mgr);
             let menu_u = Rc::clone(&menu);
             let apps_u = Rc::clone(&apps_svc);
             let notices_u = Rc::clone(&notices);
             let quick_u = Rc::clone(&quick);
+            let clips_u = Rc::clone(&clips);
+            let emoji_u = Rc::clone(&emoji);
+            let power_u = Rc::clone(&power);
+            let shots_u = Rc::clone(&shots);
+            let sounds_u = Rc::clone(&sounds_on);
+            let notice_settings = notice_settings.clone();
             move |p: &Preset| {
+                notice_settings(&p.notifications);
                 notices_u.apply(&p.look, &p.ui.notifications, first_edge(p));
                 quick_u.apply(&p.look, first_edge(p));
+                power_u.apply(&p.look, first_edge(p));
+                shots_u.apply(&p.look, first_edge(p));
+                clips_u.apply(&p.look, first_edge(p));
+                emoji_u.apply(&p.look);
                 apps_u.set_gpu_preferences(p.gpu.apps.clone());
+                sounds_u.set(p.sounds.notifications);
                 mgr_u.borrow_mut().update(p.bar.clone(), p.look.clone());
                 let next_menu = make_menu(p);
                 wire_menu_bar_sync(&next_menu);
@@ -473,14 +689,125 @@ fn main() {
         if let Some(socket) = system::listen() {
             let osd = shell_surface::Osd::new(app);
             let log = cb.clone();
+            let menu_keys = Rc::clone(&menu);
+            let quick_keys = Rc::clone(&quick);
+            let clips_keys = Rc::clone(&clips);
+            let emoji_keys = Rc::clone(&emoji);
+            let power_keys = Rc::clone(&power);
+            let notices_keys = Rc::clone(&notices);
+            let shots_keys = Rc::clone(&shots);
+            // whose word a screenshot's report is
+            let compositor = shell_parts::guard::compositor_pid();
+            let pick_adapter = Rc::clone(&adapter);
+            let pick_apps = Rc::clone(&apps_svc);
+            let pick_store = Rc::clone(&store);
+            let pick_log = log.clone();
+            let pick_taskbar = move |n: usize| {
+                use shell_model::taskbar::{Program, nth, program_order};
+                use shell_parts::icons::program_key;
+                let entries = pick_apps.list_apps();
+                let pinned: Vec<String> = pick_store
+                    .borrow()
+                    .load_active()
+                    .ok()
+                    .flatten()
+                    .map(|p| pinned_of(&p))
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|a| program_key(&entries, a))
+                    .collect();
+                let windows = pick_adapter.borrow().snapshot().windows;
+                let keys: Vec<String> = windows
+                    .iter()
+                    .map(|w| program_key(&entries, w.app_id.as_ref().map_or("", |a| a.0.as_str())))
+                    .collect();
+                let running: Vec<&str> = keys.iter().map(String::as_str).collect();
+                let order = program_order(&pinned, &running);
+                let kind = match nth(&order, n).cloned() {
+                    Some(Program::Show(app)) => {
+                        if let Some((window, _)) = windows.iter().zip(&keys).find(|(_, key)| **key == app) {
+                            let _ = pick_adapter.borrow().window(&window.id, WindowAction::Activate);
+                        }
+                        "show"
+                    }
+                    Some(Program::Launch(app)) => {
+                        if let Err(err) = pick_apps.launch(&shell_model::AppId::from(app.as_str())) {
+                            eprintln!("zohara-shell: taskbar: {err}");
+                        }
+                        "launch"
+                    }
+                    None => "none",
+                };
+                if let Some(log) = &pick_log {
+                    log(&format!("taskbar:{n}:{kind}"));
+                }
+            };
             glib::timeout_add_local(Duration::from_millis(30), move || {
-                let mut buffer = [0u8; 64];
+                // room for a screenshot's path as well as the numbers
+                let mut buffer = [0u8; 8192];
                 let mut latest = None;
-                while let Ok(n) = socket.recv(&mut buffer) {
-                    latest = std::str::from_utf8(&buffer[..n])
-                        .ok()
-                        .and_then(system::Level::from_line)
-                        .or(latest);
+                while let Some((n, sender)) = shell_parts::guard::receive(&socket, &mut buffer) {
+                    let Ok(line) = std::str::from_utf8(&buffer[..n]) else { continue };
+                    // what became of a screenshot: from the compositor alone, any program can write to this socket
+                    if let Some(report) = shell_model::screenshot::Report::from_line(line) {
+                        if sender.is_some() && sender == compositor {
+                            shots_keys.tell(report);
+                        } else if let Some(log) = &log {
+                            log("shot:refused");
+                        }
+                        continue;
+                    }
+                    // a program of the taskbar, by its place (Super+Alt+N)
+                    if let Some(n) = shell_model::taskbar::parse_line(line) {
+                        pick_taskbar(n);
+                        continue;
+                    }
+                    // Caps Lock and Num Lock named on the screen
+                    if let Some(notice) = system::Notice::from_line(line) {
+                        osd.show_text(notice.icon(), &notice.text());
+                        if let Some(log) = &log {
+                            log(&notice.to_line());
+                        }
+                        continue;
+                    }
+                    // the start menu, quick settings and the notification list, as the keys ask
+                    if let Some(toggle) = system::Toggle::from_line(line) {
+                        // one card at a time: opening one closes the others
+                        if toggle != system::Toggle::StartMenu {
+                            menu_keys.borrow().close();
+                        }
+                        if toggle != system::Toggle::QuickSettings {
+                            quick_keys.close();
+                        }
+                        if toggle != system::Toggle::Notifications {
+                            notices_keys.set_open(false);
+                        }
+                        if toggle != system::Toggle::Clipboard {
+                            clips_keys.close();
+                        }
+                        if toggle != system::Toggle::Emoji {
+                            emoji_keys.close();
+                        }
+                        if toggle != system::Toggle::PowerMenu {
+                            power_keys.close();
+                        }
+                        // the screenshot card gives way, to the lock too; its entry stays in the list
+                        shots_keys.close();
+                        if toggle == system::Toggle::ClosePickers {
+                            shots_keys.stop_count();
+                        }
+                        match toggle {
+                            system::Toggle::StartMenu => menu_keys.borrow().toggle(),
+                            system::Toggle::QuickSettings => quick_keys.toggle(),
+                            system::Toggle::Notifications => notices_keys.toggle(),
+                            system::Toggle::Clipboard => clips_keys.toggle(),
+                            system::Toggle::Emoji => emoji_keys.toggle(),
+                            system::Toggle::ClosePickers => {}
+                            system::Toggle::PowerMenu => power_keys.toggle(),
+                        }
+                        continue;
+                    }
+                    latest = system::Level::from_line(line).or(latest);
                 }
                 if let Some(level) = latest {
                     if level.kind == system::Kind::Desktop {
@@ -583,6 +910,8 @@ fn main() {
                         }
                     } else if cmd == "open" {
                         menu_ctl.borrow().open();
+                    } else if cmd == "all-apps" {
+                        menu_ctl.borrow().handle().open_all_apps();
                     } else if cmd == "close" {
                         menu_ctl.borrow().close();
                     } else if cmd == "toggle" {
@@ -604,6 +933,8 @@ fn main() {
         }
     });
 
+    // discovery and the Bluetooth agent stop with the shell
+    app.connect_shutdown(|_| shell_parts::bluez_bus::Bluez::shut_down());
     app.run_with_args::<String>(&[]);
 }
 

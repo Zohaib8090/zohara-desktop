@@ -21,6 +21,7 @@ dependencies = [
  "shell-adapter",
  "shell-model",
  "wayland-client",
+ "wayland-protocols",
  "wayland-protocols-wlr",
 ]
 
@@ -850,10 +851,13 @@ name = "shell-parts"
 version = "0.1.0"
 dependencies = [
  "gtk4",
+ "rustix",
  "shell-adapter",
  "shell-model",
  "shell-services",
  "ui-sizes",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]
@@ -874,6 +878,7 @@ dependencies = [
  "libc",
  "notifications",
  "preset",
+ "rustix",
  "shell-adapter",
  "shell-model",
  "shell-parts",
@@ -882,6 +887,7 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wayland-protocols-plasma",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]
