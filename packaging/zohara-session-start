@@ -116,13 +116,16 @@ if [ "$own" -eq 0 ]; then
         nothing=1
     fi
 fi
-# the program that asks for the administrator password (Settings needs it, among them to choose Plasma again)
-for agent in /usr/lib/polkit-kde-authentication-agent-1 /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1; do
-    if [ -x "$agent" ]; then
-        set -- "$@" --run "$agent"
-        break
-    fi
-done
+# the program that asks for the administrator password (Settings needs it, among them to choose Plasma again). With the
+# shell started here, the shell is the agent and starts polkit's own program only if it cannot register (no second agent).
+if [ "$own" -eq 1 ] || ! command -v zohara-shell >/dev/null 2>&1; then
+    for agent in /usr/lib/polkit-kde-authentication-agent-1 /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1; do
+        if [ -x "$agent" ]; then
+            set -- "$@" --run "$agent"
+            break
+        fi
+    done
+fi
 
 # Plasma in place of this session, when this one cannot be used. Returns only if Plasma is not there either.
 plasma_instead() {
