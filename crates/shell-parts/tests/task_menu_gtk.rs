@@ -56,6 +56,7 @@ fn each_kind_of_press_does_one_thing() {
         active: false,
         minimized: false,
         maximized: false,
+        fullscreen: false,
     }]));
     // the window names its program differently from the file of the program
     let fake = Rc::new(FakeAppsService::new(vec![AppEntry {

@@ -30,6 +30,7 @@ fn window(i: usize, app: &str, title: &str) -> WindowInfo {
         active: false,
         minimized: false,
         maximized: false,
+        fullscreen: false,
     }
 }
 

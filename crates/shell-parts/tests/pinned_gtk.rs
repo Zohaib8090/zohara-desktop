@@ -31,6 +31,7 @@ fn window(app: &str) -> WindowInfo {
         active: false,
         minimized: false,
         maximized: false,
+        fullscreen: false,
     }
 }
 
