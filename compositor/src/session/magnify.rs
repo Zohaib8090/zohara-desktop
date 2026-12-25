@@ -129,6 +129,11 @@ impl Magnifier {
         self.level.set(0);
     }
 
+    /// The step set at once, as a kept choice gives it (a step above `STEPS` is `STEPS`).
+    pub fn set_level(&self, level: u8) {
+        self.level.set(level.min(STEPS));
+    }
+
     /// The pointer is here: the view is there at once, or it would lag behind the hand.
     pub fn follow(&self, at: Point<f64, Logical>) {
         self.centre.set(Some(at));
