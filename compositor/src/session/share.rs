@@ -60,8 +60,9 @@ const SETTLE_MOST: Duration = Duration::from_secs(6);
 /// A choice is good for this long: the program that asked starts its share at once.
 const CHOICE_LASTS: Duration = Duration::from_secs(60);
 
-/// How long the picker may stay unanswered.
-const PICK_LASTS: Duration = Duration::from_secs(300);
+/// How long the picker may stay unanswered. The portal program does nothing else meanwhile, and does not read what the
+/// compositor tells it: too long, and its connection would fill up.
+const PICK_LASTS: Duration = Duration::from_secs(120);
 
 /// A window being resized: the share takes its new size when it has kept it this long. Until then it is cut or padded.
 const SIZE_SETTLES: Duration = Duration::from_millis(300);
