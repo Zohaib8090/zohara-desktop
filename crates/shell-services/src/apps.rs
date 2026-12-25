@@ -23,6 +23,8 @@ struct StoredApp {
     terminal: bool,
     /// The `[Desktop Action]` sections the entry lists, in its order.
     actions: Vec<StoredAction>,
+    /// When the entry came onto this computer, in seconds since 1970.
+    added: i64,
 }
 
 /// One `[Desktop Action ...]` of an entry: its id, its name and its own command.
@@ -237,6 +239,19 @@ impl AppsService for DesktopAppsService {
         )
     }
 
+    /// The programs added last come first.
+    fn suggested(&self) -> Vec<AppId> {
+        let Ok(guard) = self.cache.lock() else {
+            return Vec::new();
+        };
+        newest_first(
+            guard
+                .values()
+                .map(|s| (s.added, s.entry.name.clone(), s.entry.id.clone()))
+                .collect(),
+        )
+    }
+
     fn set_gpu_preferences(&self, preferences: BTreeMap<String, String>) {
         // a name that is not one of the known choices is left out, so that the app starts as usual
         let next: BTreeMap<AppId, GpuChoice> = preferences
@@ -249,6 +264,19 @@ impl AppsService for DesktopAppsService {
             *guard = next;
         }
     }
+}
+
+/// When a file was put here. The time a package gives its files is that of its making; the change time is that of the
+/// install or the update.
+fn added_at(path: &Path) -> i64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).map_or(0, |m| m.ctime())
+}
+
+/// The programs, the newest on this computer first; those that came together by name.
+fn newest_first(mut apps: Vec<(i64, String, AppId)>) -> Vec<AppId> {
+    apps.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    apps.into_iter().map(|(_, _, id)| id).collect()
 }
 
 fn default_app_dirs() -> Vec<PathBuf> {
@@ -379,6 +407,7 @@ fn parse_desktop_file(path: &Path, id: AppId) -> Option<StoredApp> {
         try_exec,
         terminal,
         actions,
+        added: added_at(path),
     })
 }
 
@@ -750,6 +779,20 @@ mod tests {
         // refused before anything is started
         assert!(matches!(svc.launch_action(&id, "broken"), Err(AdapterError::NotFound(_))));
         assert!(matches!(svc.launch_action(&id, "nope"), Err(AdapterError::NotFound(_))));
+    }
+
+    #[test]
+    fn the_programs_added_last_are_suggested_first() {
+        let app = |at: i64, name: &str| (at, name.to_owned(), AppId::from(name.to_lowercase().as_str()));
+        let got = newest_first(vec![app(5, "Zed"), app(9, "New"), app(5, "apple"), app(1, "Old")]);
+        assert_eq!(got, ["new", "apple", "zed", "old"].map(AppId::from));
+
+        let dir = temp_dir("suggested");
+        fs::write(dir.join("one.desktop"), "[Desktop Entry]\nType=Application\nName=One\nExec=true\n").unwrap();
+        fs::write(dir.join("hidden.desktop"), "[Desktop Entry]\nType=Application\nName=No\nExec=true\nNoDisplay=true\n")
+            .unwrap();
+        assert_eq!(DesktopAppsService::with_dirs(vec![dir.clone()]).suggested(), [AppId::from("one")]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

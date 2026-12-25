@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 use ui_sizes::{
     BAR_FIELDS, BAR_MARGIN_FIELD, BAR_SIZE_FIELD, Field, MENU_WIDTH_FIELD, PART_FIELDS, UI_GROUPS,
 };
@@ -317,6 +317,60 @@ pub fn reset_all(text: &str) -> Result<String, ValidationError> {
         for target in section.rows.iter().filter(|t| t.optional()) {
             change(&mut doc, target, None)?;
         }
+    }
+    finished(&doc)
+}
+
+/// The tables of an array of tables, written either way: `[[bar]]` or `bar = [{ ... }]`.
+fn tables<'a>(item: Option<&'a mut Item>) -> Vec<&'a mut dyn TableLike> {
+    match item {
+        Some(Item::ArrayOfTables(all)) => all.iter_mut().map(|t| t as &mut dyn TableLike).collect(),
+        Some(Item::Value(Value::Array(all))) => all
+            .iter_mut()
+            .filter_map(Value::as_inline_table_mut)
+            .map(|t| t as &mut dyn TableLike)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The file with a program pinned to the taskbar, at the end of its list, or unpinned: in the task list of every bar,
+/// so that all of them show the same. `same` says whether two names are the same program ("firefox" and
+/// "org.mozilla.firefox").
+pub fn pin(
+    text: &str,
+    app: &str,
+    pinned: bool,
+    same: &dyn Fn(&str, &str) -> bool,
+) -> Result<String, ValidationError> {
+    let mut doc = document(text)?;
+    let mut lists = 0;
+    for bar in tables(doc.get_mut("bar")) {
+        for part in tables(bar.get_mut("part")) {
+            if part.get("type").and_then(Item::as_str) != Some("tasks") {
+                continue;
+            }
+            lists += 1;
+            if !part.contains_key("pinned") {
+                if !pinned {
+                    continue;
+                }
+                part.insert("pinned", Item::Value(Value::Array(Array::new())));
+            }
+            let list = part
+                .get_mut("pinned")
+                .and_then(Item::as_array_mut)
+                .ok_or_else(|| refuse("pinned is not a list"))?;
+            let is = |v: &Value| v.as_str().is_some_and(|name| same(name, app));
+            if !pinned {
+                list.retain(|v| !is(v));
+            } else if !list.iter().any(is) {
+                list.push(app);
+            }
+        }
+    }
+    if lists == 0 {
+        return Err(refuse("no bar has a task list"));
     }
     finished(&doc)
 }
@@ -677,6 +731,53 @@ firefox = "intel"
             "a thickness is not a size that can be unset"
         );
         assert_eq!(preset.gpu.apps.len(), 1);
+    }
+
+    /// The pinned programs of each task list.
+    fn pins(text: &str) -> Vec<Vec<String>> {
+        parse(text)
+            .unwrap()
+            .bar
+            .into_iter()
+            .flat_map(|b| b.part)
+            .filter_map(|p| match p {
+                shell_model::preset::PartSpec::Tasks { pinned, .. } => Some(pinned),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Two names with the same last part are one program.
+    fn same(a: &str, b: &str) -> bool {
+        a.rsplit('.').next() == b.rsplit('.').next()
+    }
+
+    #[test]
+    fn a_pin_is_added_to_the_task_lists_and_the_rest_stays_as_written() {
+        let one = pin(FILE, "org.mozilla.firefox", true, &same).unwrap();
+        assert!(pins(&one).iter().all(|p| p == &["org.mozilla.firefox"]) && !pins(&one).is_empty());
+        assert!(one.contains("# my desktop") && one.contains("# my blue"));
+        // the same program by another name is not pinned twice
+        assert_eq!(pin(&one, "firefox", true, &same).unwrap(), one);
+        let two = pin(&one, "files", true, &same).unwrap();
+        assert!(pins(&two).iter().all(|p| p == &["org.mozilla.firefox", "files"]));
+        let back = pin(&two, "firefox", false, &same).unwrap();
+        assert!(pins(&back).iter().all(|p| p == &["files"]));
+    }
+
+    #[test]
+    fn unpinning_what_is_not_pinned_changes_nothing() {
+        assert_eq!(pin(FILE, "firefox", false, &same).unwrap(), FILE);
+    }
+
+    #[test]
+    fn a_pin_that_the_preset_would_refuse_is_refused() {
+        assert!(pin(FILE, "a\u{7}b", true, &same).is_err());
+        let mut text = FILE.to_owned();
+        for i in 0..64 {
+            text = pin(&text, &format!("p{i}"), true, &same).unwrap();
+        }
+        assert!(pin(&text, "one-more", true, &same).is_err());
     }
 
     #[test]

@@ -119,6 +119,7 @@ fn main() {
             let apps = Rc::clone(&apps_svc);
             let cb = cb.clone();
             let mgr_slot = Rc::clone(&mgr_slot);
+            let pins = Rc::new(shell_services::start_pins::StartPins::in_memory());
             move |p: &preset::Preset| -> Rc<StartMenuOverlay> {
                 let (bar_edge, bar_thickness) = p
                     .bar
@@ -136,6 +137,7 @@ fn main() {
                     bar_edge,
                     bar_thickness,
                     Rc::clone(&apps),
+                    Rc::clone(&pins),
                     cb.clone(),
                 );
                 // S5 bar-menu coordination: reveal bar before menu opens; hide bar after menu closes.

@@ -8,6 +8,32 @@ pub enum Program {
     Show(String),
 }
 
+/// The pinned programs after what was pinned (`true`) and unpinned (`false`) with the mouse, in the order it was done.
+/// `same` says whether two names are the same program, so that unpinning "org.mozilla.firefox" takes "firefox" away.
+pub fn with_changes(pinned: &[String], changes: &[(String, bool)], same: &dyn Fn(&str, &str) -> bool) -> Vec<String> {
+    let mut now = pinned.to_vec();
+    for (app, pin) in changes {
+        if !*pin {
+            now.retain(|p| !same(p, app));
+        } else if !now.iter().any(|p| same(p, app)) {
+            now.push(app.clone());
+        }
+    }
+    now
+}
+
+/// What a click on a window's taskbar button does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Click {
+    Show,
+    Minimise,
+}
+
+/// A click on the button of the window in use minimises it; on any other it shows that window.
+pub fn click(active: bool, minimised: bool) -> Click {
+    if active && !minimised { Click::Minimise } else { Click::Show }
+}
+
 /// The programs in order. `pinned` is the preset's list; `running` the app id of each window, in window order ("" when
 /// unknown, which is no program). A program that runs is listed once, at its first window or its pin.
 pub fn program_order(pinned: &[String], running: &[&str]) -> Vec<Program> {
@@ -93,6 +119,31 @@ mod tests {
     fn unknown_programs_and_repeated_pins_are_not_listed_twice() {
         let pinned = vec!["a".to_owned(), "a".to_owned()];
         assert_eq!(program_order(&pinned, &["", ""]), vec![launch("a")]);
+    }
+
+    #[test]
+    fn pinning_adds_at_the_end_once_and_unpinning_takes_every_name_of_the_program() {
+        let last = |s: &str| s.rsplit('.').next().unwrap_or(s).to_owned();
+        let same = |a: &str, b: &str| last(a) == last(b);
+        let pinned = vec!["files".to_owned(), "firefox".to_owned()];
+        let after = |changes: &[(&str, bool)]| {
+            let changes: Vec<(String, bool)> = changes.iter().map(|(a, p)| ((*a).to_owned(), *p)).collect();
+            with_changes(&pinned, &changes, &same)
+        };
+        assert_eq!(after(&[]), pinned);
+        assert_eq!(after(&[("term", true)]), ["files", "firefox", "term"]);
+        assert_eq!(after(&[("org.mozilla.firefox", true)]), pinned);
+        assert_eq!(after(&[("org.mozilla.firefox", false)]), ["files"]);
+        assert_eq!(after(&[("files", false), ("files", true)]), ["firefox", "files"]);
+        assert_eq!(after(&[("term", false)]), pinned);
+    }
+
+    #[test]
+    fn only_a_click_on_the_window_in_use_minimises() {
+        assert_eq!(click(true, false), Click::Minimise);
+        assert_eq!(click(false, false), Click::Show);
+        assert_eq!(click(false, true), Click::Show);
+        assert_eq!(click(true, true), Click::Show);
     }
 
     #[test]

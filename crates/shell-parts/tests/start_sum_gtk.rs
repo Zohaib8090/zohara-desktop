@@ -40,6 +40,7 @@ fn enter_copies_the_answer_to_what_is_in_the_box() {
         },
         &Default::default(),
         Rc::new(FakeAppsService::new(Vec::new())),
+        Rc::new(shell_services::start_pins::StartPins::in_memory()),
         None,
         None,
     );

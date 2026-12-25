@@ -57,6 +57,7 @@ fn all_apps_starts_at_the_top_with_the_keyboard_on_back() {
         },
         &Default::default(),
         Rc::new(FakeAppsService::new(apps)),
+        Rc::new(shell_services::start_pins::StartPins::in_memory()),
         Some(Rc::new(move |e: &str| seen.borrow_mut().push(e.to_owned()))),
         None,
     );

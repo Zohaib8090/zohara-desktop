@@ -72,7 +72,7 @@ type = "spacer"
 type = "launcher-button"
 [[bar.part]]
 type = "tasks"
-pinned = ["org.kde.dolphin", "firefox"]
+pinned = ["org.kde.dolphin", "firefox"]   # also changed by Pin and Unpin in a taskbar button's menu
 group = true
 [[bar.part]]
 type = "spacer"
@@ -85,7 +85,7 @@ show_date = true
 [launcher]
 style = "grid-with-folders"   # a short name, like the animations; the shell ignores one it does not know
 width = 720                   # 320 .. 1600
-recommended = true
+recommended = true            # false: no Recommended row, and the programs started are not counted
 ```
 
 ## Sizes: every part on its own

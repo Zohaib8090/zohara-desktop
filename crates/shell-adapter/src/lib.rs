@@ -99,6 +99,11 @@ pub trait AppsService: Send + Sync {
     /// Which graphics card each app prefers, by app id: "auto", "hybrid", "intel" or "nvidia". Replaces what was set
     /// before; a service that cannot start apps in a chosen way ignores it.
     fn set_gpu_preferences(&self, _preferences: std::collections::BTreeMap<String, String>) {}
+    /// Programs to offer first ("Recommended" in the start menu), the best first. They may include one that is not
+    /// installed any more. A service that knows of none offers none.
+    fn suggested(&self) -> Vec<AppId> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

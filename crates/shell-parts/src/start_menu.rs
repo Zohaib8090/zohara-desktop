@@ -1,5 +1,5 @@
 //! Start menu widget implementing START-HERE.md section 6 behaviour:
-//! search at top, pinned apps, recommended files, category folders (3 apps
+//! search at top, pinned apps, recommended apps, category folders (3 apps
 //! launch straight from the tile, rest open the folder), user/settings/power
 //! at bottom (power actions are reported to the callback).
 
@@ -14,6 +14,7 @@ use gtk4::{
 use shell_adapter::{AppEntry, AppsService};
 use shell_model::AppId;
 use shell_model::preset::LauncherConfig;
+use shell_services::start_pins::StartPins;
 use ui_sizes::MenuSizes;
 
 use crate::icons;
@@ -66,7 +67,7 @@ pub struct StartMenuHandle {
     root: GtkBox,
     search_entry: SearchEntry,
     apps_service: Rc<dyn AppsService>,
-    pinned: Rc<RefCell<Vec<AppId>>>,
+    pinned: Rc<StartPins>,
     open_folder: Rc<RefCell<Option<String>>>,
     all_apps: Rc<RefCell<bool>>,
     body: GtkBox,
@@ -117,14 +118,11 @@ impl StartMenuHandle {
     /// Toggle or ensure an app is pinned.
     pub fn pin_app(&self, app_id: &str) {
         let id = AppId::from(app_id);
-        let mut pinned = self.pinned.borrow_mut();
-        if !pinned.contains(&id) {
-            pinned.push(id);
-            if let Some(cb) = &self.on_event {
-                cb(&format!("pinned:{app_id}"));
-            }
+        if self.pinned.set(&id, true)
+            && let Some(cb) = &self.on_event
+        {
+            cb(&format!("pinned:{app_id}"));
         }
-        drop(pinned);
         (self.refresh_fn)();
     }
 
@@ -172,11 +170,12 @@ impl StartMenuHandle {
     }
 }
 
-/// Build the Start menu widget and return its `StartMenuHandle`.
+/// Build the Start menu widget and return its `StartMenuHandle`. `pinned` are the pins, which outlast the menu.
 pub fn build_start_menu(
     cfg: &LauncherConfig,
     set: &MenuSizes,
     apps_service: Rc<dyn AppsService>,
+    pinned: Rc<StartPins>,
     on_event: Option<PartEventCallback>,
     on_close: Option<Rc<dyn Fn()>>,
 ) -> StartMenuHandle {
@@ -212,7 +211,6 @@ pub fn build_start_menu(
     scroll.set_child(Some(&body));
     root.append(&scroll);
 
-    let pinned: Rc<RefCell<Vec<AppId>>> = Rc::new(RefCell::new(Vec::new()));
     let open_folder: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let all_apps: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let query: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
@@ -449,13 +447,29 @@ fn primary_category(app: &AppEntry) -> String {
         .unwrap_or_else(|| "Other".to_owned())
 }
 
+/// The installed programs of these ids, in the ids' order.
+fn entries_of(ids: &[AppId], apps: &[AppEntry]) -> Vec<AppEntry> {
+    ids.iter()
+        .filter_map(|id| apps.iter().find(|a| a.id == *id))
+        .cloned()
+        .collect()
+}
+
+/// What "Recommended" shows: the first `room` of the suggested programs that are installed and not pinned just above.
+fn recommended(suggested: &[AppId], pinned: &[AppId], apps: &[AppEntry], room: usize) -> Vec<AppEntry> {
+    let mut found = entries_of(suggested, apps);
+    found.retain(|a| !pinned.contains(&a.id));
+    found.truncate(room);
+    found
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_main_sections(
     sizes: Sizes,
     body: &GtkBox,
     scroll: &gtk4::glib::WeakRef<ScrolledWindow>,
     apps_service: &Rc<dyn AppsService>,
-    pinned: &Rc<RefCell<Vec<AppId>>>,
+    pinned: &Rc<StartPins>,
     open_folder: &Rc<RefCell<Option<String>>>,
     all_apps: &Rc<RefCell<bool>>,
     show_recommended: bool,
@@ -471,13 +485,8 @@ fn render_main_sections(
     pinned_title.add_css_class("zohara-menu-section");
     body.append(&pinned_title);
 
-    let pinned_ids = pinned.borrow();
-    let pinned_apps: Vec<AppEntry> = apps
-        .iter()
-        .filter(|a| pinned_ids.contains(&a.id))
-        .cloned()
-        .collect();
-    drop(pinned_ids);
+    let pinned_ids = pinned.list();
+    let pinned_apps = entries_of(&pinned_ids, &apps);
 
     if pinned_apps.is_empty() {
         let empty = Label::new(Some("Right-click any app to pin"));
@@ -496,13 +505,17 @@ fn render_main_sections(
     }
 
     // Recommended section
-    if show_recommended {
+    let rec_apps = if show_recommended {
+        recommended(&apps_service.suggested(), &pinned_ids, &apps, sizes.columns as usize)
+    } else {
+        Vec::new()
+    };
+    if !rec_apps.is_empty() {
         let rec_title = Label::new(Some("Recommended"));
         rec_title.set_xalign(0.0);
         rec_title.add_css_class("zohara-menu-section");
         body.append(&rec_title);
 
-        let rec_apps: Vec<AppEntry> = apps.iter().take(2).cloned().collect();
         body.append(&build_app_grid(
             sizes,
             &rec_apps,
@@ -637,7 +650,7 @@ fn render_all_apps(
     body: &GtkBox,
     scroll: &gtk4::glib::WeakRef<ScrolledWindow>,
     apps_service: &Rc<dyn AppsService>,
-    pinned: &Rc<RefCell<Vec<AppId>>>,
+    pinned: &Rc<StartPins>,
     all_apps: &Rc<RefCell<bool>>,
     on_event: &Option<PartEventCallback>,
     on_close: &Option<Rc<dyn Fn()>>,
@@ -717,7 +730,7 @@ fn build_app_grid(
     sizes: Sizes,
     apps: &[AppEntry],
     apps_service: &Rc<dyn AppsService>,
-    pinned: &Rc<RefCell<Vec<AppId>>>,
+    pinned: &Rc<StartPins>,
     on_event: &Option<PartEventCallback>,
     on_close: &Option<Rc<dyn Fn()>>,
     refresh_slot: &RefreshSlot,
@@ -751,7 +764,7 @@ fn make_app_button(
     sizes: Sizes,
     app: &AppEntry,
     apps_service: &Rc<dyn AppsService>,
-    pinned: &Rc<RefCell<Vec<AppId>>>,
+    pinned: &Rc<StartPins>,
     on_event: &Option<PartEventCallback>,
     on_close: &Option<Rc<dyn Fn()>>,
     refresh_slot: &RefreshSlot,
@@ -814,19 +827,12 @@ fn make_app_button(
         let ev = on_event.clone();
         let rs = refresh_slot.clone();
         Rc::new(move || {
-            let mut p = pinned_ref.borrow_mut();
-            if let Some(pos) = p.iter().position(|x| x == &id) {
-                p.remove(pos);
-                if let Some(cb) = &ev {
-                    cb(&format!("unpinned:{}", id.0));
-                }
-            } else {
-                p.push(id.clone());
-                if let Some(cb) = &ev {
-                    cb(&format!("pinned:{}", id.0));
-                }
+            let pin = !pinned_ref.has(&id);
+            if pinned_ref.set(&id, pin)
+                && let Some(cb) = &ev
+            {
+                cb(&format!("{}:{}", if pin { "pinned" } else { "unpinned" }, id.0));
             }
-            drop(p);
             redraw(&rs);
         })
     };
@@ -853,6 +859,34 @@ fn make_app_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn app(id: &str) -> AppEntry {
+        AppEntry {
+            id: AppId::from(id),
+            name: id.to_owned(),
+            icon: None,
+            categories: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn recommended_leaves_out_what_is_pinned_or_gone_and_fits_one_row() {
+        let apps = ["a", "b", "c", "d", "e"].map(app);
+        let ids = |names: &[&str]| names.iter().map(|n| AppId::from(*n)).collect::<Vec<_>>();
+        let got: Vec<String> = recommended(&ids(&["e", "gone", "b", "d", "a"]), &ids(&["b"]), &apps, 2)
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(got, ["e", "d"]);
+        assert!(recommended(&[], &[], &apps, 4).is_empty());
+    }
+
+    #[test]
+    fn pinned_programs_stand_in_the_order_they_were_pinned() {
+        let apps = ["a", "b", "c"].map(app);
+        let got = entries_of(&["c", "gone", "a"].map(AppId::from), &apps);
+        assert_eq!(got, [app("c"), app("a")]);
+    }
 
     #[test]
     fn programs_go_under_their_first_letter_in_name_order() {
