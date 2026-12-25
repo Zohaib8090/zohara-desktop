@@ -2,7 +2,10 @@
 //! this compositor's Wayland socket (a second one, nested or on another console, keeps its own): one line a
 //! datagram, `night-light on`, `night-light off` or `night-light toggle`, `show-desktop toggle`, `screenshot-area`,
 //! `screenshot 0`, `3` or `10` (our own shell alone, known by its process),
-//! `layout next`, or `text-scale 1.25` (the text size of quick settings). Those change what the keys change, nothing else. The compositor writes the night light state and whether
+//! `layout next`, `stay-awake on` or `off` (our own shell alone when we started one; held while the asker runs),
+//! `text-scale 1.25` (the text size of quick settings), or an accessibility switch (`sticky-keys on`, `magnifier in`,
+//! `colour-filter next`, see `access::Change`). Those change what the keys and the settings change, nothing else. The
+//! compositor writes the night light state and whether
 //! the screen is locked back to files there (`on` or `off`), and the keyboard layout in use (`layout_text`), which the
 //! shell reads. Only programs of this person can reach the directory. The shell's side is `shell-services/src/control.rs`:
 //! the words match.
@@ -23,7 +26,7 @@ use smithay::{
     utils::IsAlive,
 };
 
-use crate::{shots, state::State, text_size, thumbs};
+use crate::{access, shots, state::State, text_size, thumbs};
 
 /// Windows listed as asking for attention, and the longest program id or title written. The shell caps the same way
 /// (`shell_model::marks`).
@@ -61,12 +64,19 @@ pub enum Request {
     Peek(Option<String>),
     /// Chooses the size of all text (`text_size`): a factor from 0.8 to 2.
     TextScale(f64),
+    /// An accessibility switch, the magnifier or the colour filter.
+    Access(access::Change),
+    /// Keeps the screens on, or lets them go dark again (quick settings' stay awake). Held while the asker runs.
+    StayAwake(bool),
 }
 
 /// A request line, or None when it is not one.
 pub fn parse(line: &str) -> Option<Request> {
     if let Some(rest) = line.trim_start().strip_prefix("peek ") {
         return thumbs::parse_peek(rest).map(Request::Peek);
+    }
+    if let Some(change) = access::Change::parse(line) {
+        return Some(Request::Access(change));
     }
     let mut words = line.split_whitespace();
     let first = words.next()?;
@@ -89,6 +99,8 @@ pub fn parse(line: &str) -> Option<Request> {
         ("night-light", "off") => Request::NightLight(Some(false)),
         ("night-light", "toggle") => Request::NightLight(None),
         ("show-desktop", "toggle") => Request::ShowDesktop,
+        ("stay-awake", "on") => Request::StayAwake(true),
+        ("stay-awake", "off") => Request::StayAwake(false),
         _ => return None,
     };
     words.next().is_none().then_some(request)
@@ -150,6 +162,8 @@ impl State {
                     Some(Request::Screenshot(_)) if !shots::may_ask(sender, state.shell.pid()) => {
                         eprintln!("control: a screenshot asked for by another program than our shell");
                     }
+                    // who asks is part of it: it is held only while that process runs
+                    Some(Request::StayAwake(on)) => state.stay_awake(on, sender),
                     Some(request) => state.control(request),
                     None => eprintln!("control: a request was not understood"),
                 }
@@ -186,6 +200,9 @@ impl State {
             // nothing is peeked at behind the lock, and a window that is gone is not found
             Request::Peek(ident) => self.set_peek(ident),
             Request::TextScale(factor) => self.choose_text_size(factor),
+            Request::Access(change) => self.access_change(change),
+            // taken where the sender is known (`listen_control`)
+            Request::StayAwake(_) => {}
         }
     }
 
@@ -198,12 +215,30 @@ impl State {
         }
     }
 
+    /// Called every round: the accessibility switches as they are now, for quick settings to show.
+    pub fn sync_access_file(&mut self) {
+        let text = self.access.state_text(self.magnifier.level(), self.colour_filter.get());
+        if self.access_written.as_deref() != Some(text.as_str()) {
+            self.write_file("zohara-access", &text);
+            self.access_written = Some(text);
+        }
+    }
+
     /// Called every round: the night light file says what the screens have now.
     pub fn sync_night_file(&mut self) {
         let on = self.night_wanted_now();
         if self.night_written != Some(on) {
             self.night_written = Some(on);
             self.write_state("zohara-night-light", on);
+        }
+    }
+
+    /// Called every round: the shell's stay-awake tile is lit while the screens are held on.
+    pub fn sync_awake_file(&mut self) {
+        let on = self.idle.held();
+        if self.awake_written != Some(on) {
+            self.awake_written = Some(on);
+            self.write_state("zohara-stay-awake", on);
         }
     }
 
@@ -277,9 +312,20 @@ mod tests {
         assert_eq!(parse("night-light toggle"), Some(Request::NightLight(None)));
         assert_eq!(parse("night-light"), None);
         assert_eq!(parse("night-light on now"), None, "one word too many");
+        assert_eq!(parse("stay-awake on"), Some(Request::StayAwake(true)));
+        assert_eq!(parse("stay-awake off\n"), Some(Request::StayAwake(false)));
+        assert_eq!(parse("stay-awake"), None);
+        assert_eq!(parse("stay-awake on forever"), None);
         assert_eq!(parse("night-light  maybe"), None);
         assert_eq!(parse("shutdown now"), None);
         assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn the_accessibility_requests_are_read() {
+        assert_eq!(parse("slow-keys on\n"), Some(Request::Access(access::Change::Switch(access::Switch::SlowKeys, Some(true)))));
+        assert_eq!(parse("magnifier off"), Some(Request::Access(access::Change::Magnifier(access::Zoom::Off))));
+        assert_eq!(parse("slow-keys maybe"), None);
     }
 
     #[test]
