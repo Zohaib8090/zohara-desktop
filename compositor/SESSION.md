@@ -13,7 +13,7 @@ starting (or has no screen or terminal), the script starts Plasma instead, so no
 | Alt+Tab, Super+Tab | Held: the window switcher panel (see below). Tapped quickly: the most recently used other window, minimised ones included |
 | Alt+` (grave), Alt+Shift+` | As Alt+Tab, but only the windows of the program in use (Shift goes backwards); with one window of it nothing happens (`[shortcuts] next-program-window` moves it) |
 | Alt+Shift+Tab, Super+Shift+Tab | As Alt+Tab, but starts one step back |
-| Tab, Shift+Tab, Right, Down, Left, Up, Escape (while the switcher panel is open) | Next or previous window; Escape gives up |
+| Tab, Shift+Tab, Right, Left, Up, Down, Escape (while the switcher panel is open) | Next or previous window; Up and Down move a row of the thumbnails; Escape gives up |
 | Super+Up | Maximise, or back. A half of the screen becomes the upper quarter; a lower quarter the half |
 | Super+Left, Super+Right | Left or right half of the screen; a quarter moves across and stays a quarter. Dragging to a side edge near the top or bottom also gives a quarter |
 | Super+Down | Leave full screen or maximised; a half becomes the lower quarter; a normal window is minimised |
@@ -26,6 +26,8 @@ starting (or has no screen or terminal), the script starts Plasma instead, so no
 | Super+Ctrl+O | Shows or hides the on-screen keyboard along the bottom of the screen (`zohara-shell --toggle keyboard`; a tile in quick settings does the same); `on-screen-keyboard` in `[shortcuts]`; see "On-screen keyboard" |
 | Super+Shift+Escape | Force close: the pointer becomes a cross; a click on a window ends it as Force quit does (asked to stop, killed if it stays); Escape or a right click gives up; `force-close` in `[shortcuts]`; see "Window feel" |
 | Super+X | Opens or closes the power menu by the bar (`zohara-shell --toggle power-menu`); a shortcut you can move with `power-menu` |
+| Super+O | Keeps the turn the built-in screen has, or lets it follow the laptop again (`rotation-lock` in `[shortcuts]`); only with a sensor |
+| Power button | What `[power] power_button` says (`power-button` in `[shortcuts]`); also on the lock screen, where only sleep acts |
 | Caps Lock, Num Lock | When one changes, a short notice says "Caps Lock on" or "Num Lock off" (`zohara-shell --notice`). Not on the lock screen |
 | Keyboard layout (more than one) | When the layout changes, a notice says "Keyboard: English (US)" and the like. With one layout nothing is said. Not on the lock screen |
 | Super+Shift+N | Opens or closes the list of notifications (`zohara-shell --toggle notifications`); Super+N stays night light |
@@ -680,7 +682,7 @@ The compositor talks to `logind` over D-Bus (only as the session on the real scr
 [power]
 suspend_after = 0                # on mains: seconds without input, then suspend; 0 never
 suspend_after_on_battery = 900   # the same on battery; 0 never
-suspend_on_lid_close = true
+lid_close = "sleep"              # "sleep", "lock" or "nothing"
 ```
 
 * Times are 0 or 10 to 86400 seconds. A wrong value keeps the settings in use, as for the whole file.
@@ -689,7 +691,8 @@ suspend_on_lid_close = true
   (`systemd-inhibit`), or while another console is in front. A refused suspend is asked again a minute later.
 * Lid: asked only with no other screen lit (with one, a mirror too, the laptop is taken to be docked; its own panel goes
   dark, see Screens).
-  `logind` has its own lid setting (`HandleLidSwitch` in `logind.conf`, usually `suspend`), which acts whatever is set here.
+  `logind` has its own lid setting (`HandleLidSwitch` in `logind.conf`, usually `suspend`). With `lid_close` "lock" or
+  "nothing" the compositor holds it off (a "block" inhibitor) while its console is in front.
 * **Before any sleep the screen is locked**, also one asked from elsewhere. The compositor holds a "delay" inhibitor,
   starts the lock program and lets go once the lock is on every screen. If the program has not managed after 3 seconds,
   the compositor locks by itself (black screens), lets the system sleep and starts the program again; only that one can
@@ -928,13 +931,13 @@ bar and the overview at 2, the slider's clicks. VM test 105 is written (`composi
 
 Alt+Tab or Super+Tab, with the key held, opens a panel in the middle of the screen under the pointer. It lists the windows
 of this desktop, minimised ones included, most recently used first, each with its title, and marks the chosen one. Tab
-or Right or Down goes to the next, Shift+Tab or Left or Up to the one before, Escape gives up and changes nothing, and
+or Right goes to the next, Shift+Tab or Left to the one before (Up and Down too in the list), Escape gives up and changes nothing, and
 letting the held key go switches to the chosen window (a minimised one comes back). A click on a row chooses it; a click
 elsewhere gives up, and that click reaches no program. The panel shows only when the key is still held after 150 ms, so a
 quick tap switches without it. With one window on the desktop nothing is shown and the plain switch happens. A window that
 closes while the panel is open leaves the list; locking the screen closes it. While it is open no program gets the keys
-(except modifiers and the console keys) or the pointer. Touch is not part of it yet. The panel shows titles only, no
-thumbnails. Its rows use the window menu's row height, text and corner size.
+(except modifiers and the console keys) or the pointer. A tap chooses as a click does. By default the panel is a grid of live thumbnails
+(see "Window switcher thumbnails"); what follows about rows is `switcher = "list"`. Its rows use the window menu's row height, text and corner size.
 Delete closes the chosen window and takes it out of the panel (the panel closes when none is left; before the panel
 shows, Delete does nothing). Snap assist does not
 close windows: Delete there goes to the program as before.
@@ -1842,9 +1845,592 @@ page, the three tiles, on pretend radios). NOT RUN: test 115 has not been run in
   real run, a restart during a run, a clock change during a run, midnight (the cursor's today is read when the card
   opens), locale names other than English.
 
+## Taskbar: running marks, Task View button, bar menu (Lane D, D1)
 
-## Lock screen: an account without a password
+What it does:
 
-An account with no password (`passwd -S` says `NP`): the field says "Press Enter or tap here", and Enter alone or a press on
-the field is sent to the system's password check, which still decides. For every other account Enter with nothing typed is
-not sent, because it would count as a wrong try. After a refusal the account is looked at again. Test 141.
+- **Running pill** on a task button that has a window: a short bar on the screen-edge side of the button, 6 by 3 points,
+  16 by 3 for the window in use (`task_mark::run_size`); a vertical bar turns it (3 by 6, 3 by 16). The progress line
+  moves above it on a bottom bar. A pinned program that is not running has no pill (its button is made by `pin_button`,
+  which has no mark). A group button shows one pill, long when one of its windows is in use. Which window is in use is
+  part of what the list is redrawn for (`Made` in shell-parts and the window signature in `main.rs`): without it the
+  long pill never moved.
+- **Style classes** on the same buttons: `zohara-task-running`, `zohara-task-active`, `zohara-task-grouped`, chosen by
+  `task_mark::task_classes`. The pill's colour is the bar's accent (`zohara-task-run` in `bar_css`).
+- **Task View** is a new part, `PartSpec::TaskView` (`type = "task-view"`), built by `build_task_view` in shell-parts. It
+  shows the grid icon, tooltip `Task view (Super+W)`, and a click sends `overview toggle` to the compositor. The shell
+  adds it after the start button of the first bar that has one, to a saved preset that has none
+  (`preset::with_task_view`, run next to `with_drive_button` when the bars are built). A preset that places it itself is
+  left as it is. The built-in bar in `bins/zohara-shell/src/main.rs` has it after the start button too.
+- **Control line** `overview toggle` (compositor `control.rs`, `Request::Overview`): runs `toggle_overview` as Super+W
+  does. Nothing happens while the screen is locked. Shell side: `shell_services::control::overview_toggle`.
+- **Bar menu** (`shell-surface/src/bar_menu.rs`): a right click, or a finger held on the bar's own background or on a
+  spacer (`zohara-part-spacer`), opens a popover with Task manager (only if installed), Show desktop, Run a command and
+  Settings (only if installed). Show desktop calls the compositor's show-desktop toggle; the others send the events the
+  power menu uses (`tasks:open`, `run:open`, `settings:open`), which `main.rs` now routes through `system::menu_event`
+  outside test mode (`bar_cb`). While the menu is open the bar is held (`held`). It does not open while the screen is
+  locked (`shell_services::control::locked`). A press on a button or another part keeps that part's own menu: the
+  right-click gesture checks what is under the pointer (`content.pick`). When it closes with the pointer off an
+  auto-hiding bar, the bar is hidden 250 ms later (it gets no "leave" for that). The menu holds the content box and the
+  hide hook weakly: a strong hold kept every torn-down bar, and its timers, alive.
+- A finger hold is `GestureLongPress` with `set_delay_factor(1.2)`: about 600 ms when GTK's `gtk-long-press-time` is
+  its usual 500 ms. A mouse button held down is not a long press here.
+
+Where the code is: `crates/shell-model/src/preset.rs` (part, name, `with_task_view`), `crates/preset/src/lib.rs` (the
+validation list), `crates/shell-model/src/lib.rs` (default preset and its test), `crates/shell-parts/src/task_mark.rs`
+(pill, classes), `crates/shell-parts/src/lib.rs` (Task View button, `PartContext::edge`, the pill calls in the task list and
+group), `crates/shell-services/src/control.rs`, `crates/shell-surface/src/bar.rs` (migration, CSS, `edge`, the menu),
+`crates/shell-surface/src/bar_menu.rs`, `bins/zohara-shell/src/main.rs` (the bar's event callback and the default bar),
+`compositor/src/session/control.rs`.
+
+Unit tests (container, `cargo test` for notifications, preset, shell-parts, shell-surface, shell-model, shell-services,
+zohara-shell: all pass, no warnings; compositor `--features drm,nested`: 491 pass): the migration adds the button once,
+after the start button, never on a bar without one; `task-view` is a part name and round-trips; run sizes and the
+vertical turn; pill edge alignment; task classes; menu entries in order and only the installed ones; the events are
+known to the power menu; `overview toggle` parses, and extra words or the bare word are refused.
+
+Settings: nothing new in a file. The Task View button and the pills follow the bar's accent. The part is `task-view` in
+a preset's `part` list. Known gap: a saved preset with no `task-view` gets one at the next start, as the drives button
+does, so there is no way yet to keep it off the bar; a preset that places it itself keeps its place.
+
+GTK tests (Xvfb): `task_marks_gtk` checks that the long pill follows the window in use and its size (6x3, 16x3);
+`shell-surface/tests/bar_menu_gtk.rs` checks that a torn-down bar with the menu is let go of.
+
+VM test: `compositor/vm/tests/138-bar-marks-view-menu.py`, run in the VM on 2026-12-25: 9/9. Tests 27, 29, 50, 53, 54,
+72, 78, 94, 99, 102, 108, 122 and 123 passed with the bar places as they are (34 for the button plus the bar's spacing
+of 8, so 42 to the right of before).
+
+NOT TESTED / NOT DONE:
+- A finger hold (600 ms) is not tested by any run, and the delay depends on the desktop's `gtk-long-press-time`.
+- The Task manager and Settings entries are seen in the menu's picture but never pressed.
+- A pinned program that is not running (no pill), the vertical bar's pills, the bar staying shown while the menu is open,
+  Escape in the menu, the overview by the keyboard, the lock screen.
+- Seen in test 94's picture, not changed: on a button that asks for attention and is in use, the pill merges with the
+  attention underline.
+
+## Launch feedback: spinner, single window, repeat guard (Lane D, D2)
+
+What it does:
+
+- **Spinner while a program starts.** A program started from the Start menu, a pin, or `zohara-shell --taskbar N`
+  (Super+Alt+N) shows a spinner on its pin, or, when no pin's button stands for it (not pinned, or already running), a
+  button of its own at the end of the task list with the tooltip `Starting <name>`. The spinner is a `Spinner` in a corner of the icon (`with_spinner`, `show_waiting`
+  in `shell-parts/src/lib.rs`); it is stopped when it is hidden or its button goes, so it does not redraw when idle.
+- **The wait ends** when a new window of the program shows: a window that was there before the start does not count
+  (`Launch::seen`). Matching is the desktop id, the `StartupWMClass`, or the same last dotted part (`firefox` and
+  `org.mozilla.firefox`). If no window comes, the feedback ends silently after 10 s.
+- **A failed start** (the program cannot be launched) shows no spinner and waits for nothing.
+- **Repeat guard.** A plain start of a program within 3 s of its last start is ignored (`Outcome::Ignored`).
+- **Single window.** A program whose `.desktop` entry says `SingleMainWindow=true` or `X-GNOME-SingleWindow=true` is not
+  started again when it has a window: a plain start brings that window forward (restored, its desktop shown) and starts
+  nothing (`Outcome::Shown`). `StartupWMClass` is read for the matching. For bringing forward the match is stricter than
+  for ending the wait (`Matcher::owns`): `org.gnome.Settings` and `org.zohara.Settings` are two programs.
+- **The wrapper** `WithSizes` in `bins/zohara-shell/src/sizes_entry.rs` must forward `window_hint`, `actions` and
+  `launch_action`; it forwarded none, so in the real shell the single-window rule and the desktop actions did nothing.
+- **Always a new one:** the task menu's New window, a middle click and a Shift+click on a button (`task_menu.rs`) are
+  fresh starts: they skip the single-window check and the repeat guard, and still show the spinner. So is a Shift+click
+  on a program in the Start menu (`start_menu.rs`, read from the seat's modifiers).
+- Desktop actions (`launch_action`) and the Desktop sizes entry are not tracked by this feedback.
+
+Where the code is:
+
+- `crates/shell-model/src/launching.rs`: pure state. `Matcher`, `Launching` (`note`, `settle`, `repeats`, `pending`),
+  `find_window`. Times are milliseconds given by the caller. `WAIT_MS` 10 000, `REPEAT_MS` 3 000.
+- `crates/shell-parts/src/launch.rs`: the one entry point, `start(apps, id, fresh)` and `pending(windows)`. The state is
+  thread-local, on the GTK thread, like the bus helpers; `install(windows, activate)` is called once by `main.rs` with
+  the compositor snapshot and `WindowAction::Activate`.
+- `crates/shell-adapter/src/lib.rs`: `WindowHint { single, wm_class }` and `AppsService::window_hint` (default `None`).
+- `crates/shell-services/src/apps.rs`: the three keys are read into the cached entry. `window_hint` re-reads the entries
+  when the program is not in the cache, so a program installed since the shell started is known on its first start.
+- Callers: `shell-parts/src/lib.rs` (pin click, spinner and placeholder buttons, the list's sync), `task_menu.rs` (fresh
+  starts, New window), `start_menu.rs` (`launch_app` and the app buttons), `bins/zohara-shell/src/main.rs` (Super+Alt+N
+  and the `install` call).
+
+Settings: nothing new in a file. The waits (10 s, 3 s) are constants in `shell-model/src/launching.rs`.
+
+Unit tests (container, `cargo test -p notifications -p preset -p shell-parts -p shell-surface -p shell-model
+-p shell-services -p zohara-shell`: all pass, no warnings): the matcher (id, class, last part), a new window ends a
+launch and an old one does not, the 10 s wait, the 3 s repeat, several launches at once, the window search, the start
+outcomes (plain, repeat, fresh, single shown, single without a window, a refused start), and the three desktop-entry
+keys. The six GTK tests of `shell-parts/tests` (all_apps, pinned, start_sum, task_groups, task_marks, task_menu) pass
+under Xvfb (`GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none xvfb-run -a cargo test -p shell-parts -- --ignored`).
+The two bus tests (`bluez_bus`, `launcher_bus`) and `tray_gtk` fail in the container only because it has no
+machine-id; they never reach this code.
+
+VM test: `compositor/vm/tests/139-launch-feedback.py`, run in the VM on 2026-12-25: 12/12. The run found two faults,
+now fixed: Enter on a search result's cell did nothing (the cell takes the Tab stop, not the button), and the spinner
+hung below the icon onto the running pill.
+
+NOT TESTED / NOT DONE:
+- The placeholder button (a program that is not pinned) was not looked at.
+- Activation on another desktop: `WindowAction::Activate` restores a minimised window (`focus_window`), but the desktop
+  switch on activation is not checked here (compositor `workspaces.rs`, Activate).
+- Middle click and Shift+click on a pin (they go through the task menu's gesture, not run); a program with a
+  `Terminal=true` entry (its window's app id is the terminal's, so the feedback may end at the 10 s limit).
+- The repeat guard is by desktop id: two different entries of one program are not told apart.
+- The feedback is not written to the events log: the test reads the shell's own `taskbar:N:launch` line and the
+  Start menu's `launched:` line, not the spinner.
+
+## Sign out, restart and shut down wait for the programs (Lane D, D3)
+
+What it does:
+
+- **Asks first.** Sign out, Restart and Shut down (power menu, Super+X, or the start menu) are confirmed as before. After
+  the confirmation every open window is asked to close (`WindowAction::Close`), including minimised windows and those on
+  other desktops. The shell's own windows are not asked.
+- **If none is left,** the action runs at once, as it did before. A window opened during the wait is NOT asked to close
+  (it is usually the program's own Save question, which a close would answer with Cancel); it is listed and waited for.
+- **Five seconds.** If all windows are gone within 5 s, the action runs and no card is shown. Otherwise a card in the
+  bottom right corner lists up to 8 window titles, then `and N more`, with the buttons `Go back` (it has the focus;
+  Escape does the same) and `<Sign out|Restart|Shut down> anyway`.
+- **The card has no backdrop and no exclusive keyboard**: it is a layer surface anchored to the corner only, on demand, so
+  a program's own Save question can be answered. When the last window closes, the action runs by itself.
+- **Go back** drops the request. Nothing runs, and no timer is left. Windows already asked to close are left as they are.
+- **Anyway** runs the action at once. The shell never kills a program and never forces the action on a timer.
+- **A second request** while the card is up only replaces the action (the card's button text changes).
+- **Not changed:** Sleep, Lock and the lock screen's power buttons still act at once. If the window list cannot be read,
+  the action runs at once as it did before.
+
+Where the code is:
+
+- `crates/shell-model/src/session_end.rs`: pure state. `SessionEnd::request`, `tick`, `go_back`, `anyway`; `Step` says
+  what to close, what card to show and what to run. `list_titles` and `clean_title` (control and bidi marks removed,
+  spaces made one, empty becomes `Untitled program`).
+- `crates/shell-surface/src/session_end.rs`: the card, `SessionEndCard::new`, `show`, `hide`. Layer `Overlay` (the top
+  layer is hidden under a full-screen window and is not given the keyboard on sight), namespace
+  `zohara-session-end`, anchored to the bottom and right edges with 16 px margins, `KeyboardMode::OnDemand`.
+- `bins/zohara-shell/src/sign_out.rs`: the GTK side. The state and the card are thread-local on the GTK thread, like the
+  launch feedback. `install(windows, close, card)` is called once from `main.rs`. A glib timer looks at the windows every
+  250 ms while a request waits and stops when none does.
+- `bins/zohara-shell/src/system.rs`: `menu_event` sends `logout`, `restart` and `shutdown` to `sign_out::request` (only when
+  the command exists, so a Sign out with no session id still just logs). `run_power` is the old command, unchanged.
+  `main.rs` is wired only with the card (which follows a changed preset's look) and the `install` call; the three power
+  callbacks all go through `menu_event`.
+
+Settings (constants, no file): `WAIT_MS` 5 000 and `LISTED` 8 in `shell-model/src/session_end.rs`; `TITLE_CHARS` 80 in the
+same file; the look interval `LOOK_EVERY` 250 ms in `bins/zohara-shell/src/sign_out.rs`; the card's width 300 px and
+title width 40 characters in `shell-surface/src/session_end.rs`; the corner margin 16 px in the same file.
+
+Unit tests (container, `cargo test -p notifications -p preset -p shell-parts -p shell-surface -p shell-model -p shell-services -p zohara-shell`: all pass, 0 failed, no warnings; the twelve `session_end` tests among them): no window runs at once; windows that close
+in time run without a card; a window still open after 5 s shows the card once; a later close refreshes the card and the
+last one runs the action; a Save question that opens during the wait is left alone; a second request replaces the action; Go back drops
+the request; anyway runs and ends it; the list keeps eight and counts the rest; control and bidi marks and long titles;
+the action words. The GTK card and `sign_out.rs` have no unit tests: they are checked by the VM test only.
+
+VM test: `compositor/vm/tests/140-sign-out.py`, with `compositor/vm/guest/unsaved.py` (a window that refuses every close;
+Ctrl+D or SIGUSR1 discards). The test reads the shell's PATH before it shuts anything down, and uses stand-in `systemctl`
+and `loginctl` first on the session's PATH; they only append to `/tmp/wmtest/power.log`. Three fresh sessions: two normal
+windows close and poweroff runs; the card waits for an unsaved window, Go back runs nothing, a second Shut down and a
+discard run poweroff; Shut down anyway runs poweroff at once with the window still open. Run in the VM on 2026-12-25:
+16/16. From its pictures the card got a transparent window (square corners showed around it) and a ring on the focused
+button.
+
+NOT TESTED / NOT DONE:
+- A real sign-out, restart or shutdown: only the stand-ins run. The test must never run the real commands on the VM.
+- Sleep and Lock: they were not run here; they must still act at once (they never reach `sign_out`).
+- A program's own Save question on the card: only the unsaved stand-in is tried.
+- A window that refuses while the card lists more than eight titles.
+- Only the three power actions wait. A lock, a logout from the lock screen and the lock screen's power buttons are unchanged.
+
+## Window switcher thumbnails (Lane C, C1: D110)
+
+- Settings: `[windows] switcher = "thumbnails"` (default) or `"list"` (the rows as before); `switcher_peek = true`
+  (default; `false` turns the peek off). A value that is not one of these is refused when the file is read
+  (`config.rs`, `SwitcherLook`, and the test in `config.rs`).
+- Layout (`frame/switcher_grid.rs`, `layout()`): a cell is a title band of 28 points over a picture box of 240 by 150;
+  the picture is fitted in the box, never larger than the window. Columns fill 90% of the screen's width less a 16
+  point margin, 12 points between cells, at most three rows; the rows scroll with the choice. A screen too small
+  shrinks every cell by 0.9 steps (down to 0.3). The panel is centred on the screen the switcher opened on.
+- Look: the chosen cell has a 3 point accent frame. A window with a program icon shows it at the title's left; without
+  one, a letter on a disc (`overview::paint_badge`). A minimised window is a card with its icon in the middle and no
+  picture. A window kept out of captures has no title, icon or picture in a capture.
+- Keys: Tab and the arrows Right and Left go to the next and previous window (wrapping). Up and Down move a row in the
+  same column; from the top or bottom they go to the other end of that column (`move_choice`). In the list the arrows
+  keep their old meaning (Up as previous, Down as next). Delete, Escape and Return behave as before. A click or a
+  finger tap on a row or a cell chooses it (`switcher_press`, also from `switcher_touch`).
+  `SwitcherKey` has the new `Up` and `Down`; `displays.rs` and `layouts.rs` take them as Previous and Next.
+- Peek (`switcher.rs`, `arm_peek`): each move of the choice starts a rest (`Rest`, a counter); a timer of 500 ms
+  peeks only if its rest is still the current one. The peek sets `State::peek` (the same as the taskbar's peek, so the
+  other windows are drawn at `PEEK_ALPHA`, 0.25) and sets `Switcher::peeking`. The window it rests on is drawn in
+  front of the others in `render/desktop.rs` (`Switcher::peeked`): the stacking, the focus and the order of the
+  windows do not change. Keys pressed and let go while it shows leave it on (`input.rs` clears `State::peek` on a
+  press or key only when the switcher is not peeking). A move, a close, a window that goes away, Return and Escape each let the peek go. A minimised
+  window is never peeked at. The peek is only for the thumbnails, and only with the setting on. The list and snap
+  assist use the rows. Alt+` (the program's own windows) uses the same grid as Alt+Tab.
+- Snap assist always has the rows. The displays and layouts panels keep their rows.
+- Shared code: `overview.rs` makes `small_window` `pub(super)`; `frame.rs` has the new module; `config.rs` has the new
+  settings and their tests; `render/desktop.rs` orders the peeked window first.
+- Tests: unit tests in the container (`cargo test -p` compositor with `--features drm,nested`, 501 passed):
+  `switcher_grid::tests` (every cell on the screen and none overlap, for 1, 5, 12 and 40 windows at 1280x800,
+  1366x768, 800x600 and a turned 768x1280; a cell no larger than its picture; the choice always in view; the
+  wrap-round and the column moves; a point on a cell, the panel's edge or outside; the scroll follows the choice),
+  `switcher::tests::only_the_last_rest_is_wanted`, and the config tests.
+- VM: `compositor/vm/tests/135-switcher-pictures.py`, run in the VM (9/9, 2026-12-25). Tests 64 and 76 now write
+  `switcher = "list"` to the test config (and remove it at the end) because they check the rows.
+- NOT PROVEN: the peek on a screen (the test takes its pictures after the half second, so the dimming and the raise are
+  not checked by a picture); the colours of the cells (the test programs are all the same grey); a real touch screen;
+  a second screen; the minimised card; the 0.3 limit on a tiny screen; the grid with the text size changed (the title
+  band is fixed at 28 points; only the label's text grows with the text size setting).
+
+## Desktop menu and the lock screen's eye (Lane C, C2: D111)
+
+- Settings: `[windows] desktop_menu = true` (default; `false` turns the menu off). `[lock] reveal = false` (default;
+  `true` adds the eye). Both are read in `config.rs` (`Windows::desktop_menu`, `Lock::reveal`) and the eye reaches the
+  lock program through `zohara-lock-settings` (`reveal on|off`, `lock_settings.rs`, written by `control.rs`). A value
+  that is not yes or no is refused when the file is read.
+- Desktop menu (`frame/desktop_menu.rs`, `DesktopMenus` in `State::desktop_menu`): opens when a right button goes down
+  and comes up on bare wallpaper (`State::hit` is none there), with nothing else open and not locked. It also opens for
+  one finger held on bare wallpaper for 600 ms (`desktop_hold_start`, a calloop timer; the hold ends on lift, on a
+  move of 10 points or more (`moved_away`, max-norm, as the title bar's drag does) and on any other finger or touch
+  cancel). Entries: Open files, Terminal, Run a command, Displays, Settings (only when `zohara-settings` is on the
+  PATH; `on_path` is now `pub(crate)`), Lock. Each runs the shortcut's `Action` through `act` (Settings spawns the
+  program). Same rows and size as the window menu (`draw_rows` from the switcher; `placed`, `row_at`, `step` are
+  `pub(super)` in `menu.rs`).
+- Input: the menu takes the pointer's and fingers' presses on it (rows chosen on release, as the window menu does);
+  a press outside it closes it and is not passed on (no click, no focus). While it is open `surface_under` gives no
+  program the pointer, and the keys are its own (Up, Down, Tab, Enter, Space, Escape: `MenuKey`). Alt+Space or another
+  shortcut closes it first, as the window menu does. `hover.rs` and `gesture_hands.rs` treat it as a menu. It goes
+  when any other panel opens (`check_desktop_menu`: Alt+Tab, the overview, the displays panel), with a corner's action
+  or Super let go alone, and at once when the screen locks (`let_go_of_everything`).
+- With every window minimised a press on empty ground brings the last one back (`focus_ground`). A right press does
+  not while the menu is on, or the menu could not be asked for after Super+D. A finger held there still brings the
+  window back when it lands, and the menu then opens over it.
+- Capture: `capture.rs` `can_picture` refuses protocol captures of a screen while locked (a revealed password must not
+  be capturable). The compositor's own screenshots already refused while locked (`shots.rs`). A picture asked for just
+  before the lock is failed when its screen is next drawn (`drm.rs`, `take_pictures`).
+- Lock eye (`lock/src/reveal.rs`, `layout.rs`, `draw.rs`, `main.rs`, `pointing.rs`, `keyboard.rs`, `entry.rs`):
+  - The eye is `Layout::eye`: the right 52 points of the field (at least 44 points square, as tall as the field),
+    inside it, 4 points from its right edge. Offered only when the setting is on and something is typed
+    (`Extras::reveal`). `Target::Reveal` is checked before the field, so a tap on the eye never brings the keyboard.
+  - Held with the left button (pointer press until the release, `pointer_pressed` / `pointer_released`) or with a
+    finger (its `Down` and `Up`, by the finger's id, `touch_down` / `touch_up`), or toggled with Alt+F8 (`Keyboard`
+    now reads Alt into `Pressed::alt`). `Reveal::held()` is any of those.
+  - Shown: the last characters that fit left of the eye, drawn from the password's bytes borrowed through
+    `Entry::password()` and cut with `last_that_fits`, which returns a part of the text and never a copy. The dots are
+    laid out by `dot_row`: they are where they always were unless the row would reach the eye (more than about 20
+    characters), and then they are drawn closer and smaller, still centred.
+  - Ends: 10 s of the wall clock after the characters were first shown (`MOST_SHOWN`, checked by the one-second clock
+    timer; time asleep counts), on Enter, Escape, any answer from the password check (a wrong one included), when the
+    field empties, when the keyboard leaves the lock surface, when a touch is taken back and when the pointer leaves
+    while holding (`Reveal::hide`, `end`). Held or toggled again after an end, they show again for a new 10 seconds.
+  - Screens off (the idle timer, or a program turning a screen off): the compositor takes the keyboard from the lock
+    surface for a moment (`lock.rs`, `hide_shown_password`) and `sync_lock` gives it back; the lock program hides the
+    characters when it leaves. Moving the pointer to another screen moves the keyboard too, and so also hides them.
+    Not covered: a lid that darkens the panel by the screen layout (only the 10 seconds end it).
+  - Alt+F8 does not repeat while held. Not checked on a real screen.
+- Tests: unit tests in the container. Compositor: `cargo test -j 4 --features drm,nested` gives 501 passed, 0 failed,
+  46 ignored (the 4 new are in `frame::desktop_menu::tests`; the settings lines in `config.rs` and `lock_settings.rs`).
+  Lock crate: `cargo test -j 4 -p zohara-lock` gives 87 passed (`reveal::tests`, `layout::tests` for the eye and the
+  dots, `draw::tests::the_characters_shown_are_the_longest_end_that_fits`, `lock_settings` round trip).
+- VM: `compositor/vm/tests/136-desktop-menu-reveal.py`, run in the VM (11/11, 2026-12-25). It checks the menu on a right click and a
+  finger hold, Terminal opening foot, a right click on a window's body opening no desktop menu, the eye (the field
+  changes while held, and the dots return), a capture while locked failing, and the password of test 21 unlocking.
+- NOT PROVEN: the
+  Settings entry (it shows in the VM, but is not clicked); Displays and Run; a second screen; a real touch screen; the eye on a
+  screen that is turned or scaled other than 1; the 10 s limit on a screen (its state is unit tested only); the eye
+  when the screens go off (wired, not tried); the lock's Escape hiding the eye in a VM.
+- Known doubt: an outside press with the menu open is consumed (`button_at_pointer` returns before the pointer sees
+  it), and a touch that lands outside is consumed before `touch.down`. The later release or up reaches Smithay without
+  its press; this is not checked in the VM.
+
+## Notification cards: pointer holds and the click that brings a program forward (Lane C, C3: D112)
+
+- Scope: this is the shell's notification cards (`crates/shell-surface/src/notifications.rs`), the store and the
+  matching (`crates/notifications`), and one hook in `bins/zohara-shell/src/main.rs`. The compositor is not changed.
+- Holds (`NotificationsUi::rest`, `Grip::Pointer` and `Grip::Press`): a pointer over a card (motion enter and leave) and
+  a press on it (the card's click gesture, cancelled when a child such as a button takes the press) each hold the
+  card's time through `Center::hold`. The time runs again only when neither is on the card any more, and then
+  `let_go` applies the same busy rule as before: a reply being typed, the settings open, or the card expanded keep it
+  held. The store's `release` starts the full time again from the moment of release (`store.rs`).
+- A finger held on a card for 600 ms or more was resting on it: lifting it is not a click (`is_click`). A mouse button
+  is a click however long it was down.
+- Redraw: a full redraw of the cards (not the in-place update) lets go of every pointer and press hold first, so none
+  sticks. After it the card under the pointer is not held again until the pointer moves and GTK says it entered.
+- Click (`card()`, the `GestureClick`): a click or tap that is not on a link, a button, the reply box or a switch.
+  - A card with a default action still sends `ActionInvoked 'default'` through `Center::invoke`, as before.
+  - Then the window: `NotificationsUi::bring_forward` calls the hook set with `set_on_program`, with the card's
+    `desktop-entry` and program name. The shell's hook (`main.rs`) reads the compositor's window list and activates
+    the match with `WindowAction::Activate`, which already restores a minimised window and switches the desktop.
+  - With no default action: the card is dismissed only if a window was found, and never if the card is resident.
+  - Not for the shell's own cards (`Notification::sender` is empty for them), and not while the screen is locked.
+    Nothing is ever started by a click.
+- Matching (`notifications::window_for`, `crates/notifications/src/sender.rs`): three steps in order, and within a step
+  the most recent window wins. (1) the `desktop-entry` equals the window's app_id, ignoring case and `.desktop`;
+  (2) their last dot-separated parts are equal (`org.gnome.Nautilus` and `nautilus`); (3) the program's name equals the
+  app_id or its last part. An empty name never matches. "Most recent" is the last one in the adapter's window list,
+  which keeps the order the windows appeared in; it is not the order they were last used.
+- Store: `Notification` keeps `desktop_entry` (cleaned with the app name's limit). Nothing else in the store changed.
+- Tests: unit tests in the container. `notifications`: `cargo test -p notifications` gives 56 passed and 3 in `bus`
+  (the new ones: `sender::tests` (seven: the entry, the last part, the program name, no match, empty names, an earlier
+  step beating a later window, the most recent match), `store` `a_hover_hold_restarts_the_full_time_and_a_gone_id_is_harmless`
+  and `the_desktop_entry_is_kept_on_the_notification`).
+- The shell crates build and pass as they are: preset 52, shell-model 220, shell-parts 56 (2 ignored),
+  shell-services 98, shell-surface 28 (1 ignored), zohara-shell 14. An earlier note here said `shell-surface` did not
+  compile. That was a stale build of another worktree's `shell-model` in the shared target directory (cargo compares
+  file times, not worktrees): `touch` the sources of your copy before testing in a shared target directory.
+- VM: `compositor/vm/tests/137-toast-hover-click.py`, run in the VM on 2026-12-25: 17/17 (three runs). It found that a finger
+  lifted from a card left the card held for ever (GTK says a finger entered, never that it left); fixed. It checks: a pointer resting on a five second
+  pop-up keeps it, and leaving gives it five seconds again; the same with one finger held and lifted; a card with
+  `desktop-entry = sixty` brings the minimised SIXTY (on desktop 2) forward, is active, and its card goes
+  (NotificationClosed with reason 2, read from `dbus-monitor`); a card with a default action gets ActionInvoked
+  'default' (`notify-send -w -A` prints the key) and brings the window forward; a card with no matching window stays
+  and dismisses nothing; no panic in the journal.
+- NOT PROVEN: all of the VM checks above; that desktop 2 is shown after the click (the test reads only the window's
+  `active`); the card's look under the pointer; a touch screen (a finger only through `finger.py`); a resident card;
+  the shell's own cards (the screenshot card) with a default action; a card on the open list; a card under the lock
+  (hidden cards have no hover or click controllers, so they neither hold nor forward); a second screen; the hold being
+  lost on a redraw while the pointer stays on the card.
+- Doubts: a redraw drops the pointer's hold (see above), so a card under a resting pointer can time out after a redraw
+  until the pointer moves again. "Most recent" is read as "most recently appeared". Dismissal after a default action is
+  unchanged (`invoke` dismisses a card that is not resident): with a default action the card goes as before, whether
+  or not a window was found.
+
+## Dimming, idle lock and software light (lane A, A1, D104)
+
+- Settings in `[power]`: `dim_before_off = 15` (seconds; 0 never; 3 to 600, and it acts only when `screen_off_after`
+  is at least twice it), `lock_when_idle = true`, `lock_delay = 30` (0 to 3600). Out-of-range values are refused with
+  the key named. Defaults: a screen off at 600 s is dimmed from 585 s, and locked 30 s after it went off.
+- Dim: the last `dim_before_off` seconds before the screens go off, every screen is covered with black at 50 %. Nothing
+  dims while `kept_awake()` (a film, a held stay-awake, a fullscreen window that keeps the screen on, or a program's
+  idle inhibit). Any key, pointer movement, button or touch clears it at once; that input still does its normal job.
+  It comes over 200 ms (at once with animations off) and stays past `screen_off_after` until the screens are really off:
+  the off timer looks once a second, and the screens must not light up in full just before. The dim is `dim::idle_dim`,
+  the lock's timing `dim::phase`; both pure.
+- Lock: only when the screens went off by idle time (`idle.screens_off`; a program or a shut lid does not arm it). One
+  `start_locker()` per idle period (`idle.locked_this_period`, cleared by any input). It never calls
+  `lock_without_program()`: if no lock program starts, the session stays unlocked.
+- Software light: `control` request `screen-dim up`, `screen-dim down` or `screen-dim N` (N from 20 to 100; a step is
+  10, clamped to 20..100). Anything else is refused. Starts at 100 and is never saved. The cover is
+  `1 - (1 - idle) * (1 - (100 - N) / 100)`, so it applies on the lock screen too.
+- The cover: one solid element in front of the scene, in `render.rs` (`draw` wraps `draw_scene`), with a stable id kept
+  in `Idle` and a commit counter from its alpha, so an idle, unchanged screen is not drawn again. Captures and
+  screenshots are never covered.
+- State file: `zohara-screen-dim` (the percent and a newline), written only when it changes. The shell reads it with
+  `shell_services::control::screen_dim_percent()` (20 to 100 only).
+- Shell: with no backlight (`system::has_backlight()`, which honours `ZOHARA_BACKLIGHT_DIR` as the brightness code does)
+  the brightness keys send `screen-dim up|down` and show the step predicted by `control::screen_dim_step` (the same
+  rule as the compositor's `dim::next`; a key read from the file one step late shows one step late). The quick settings
+  brightness slider shows and sets the software light; a backlight keeps the old path.
+- Unit tests: `compositor/src/session/dim.rs` (phase table, the 2x rule, lock off, kept awake, ask parsing, steps,
+  alpha), `config.rs` (defaults, out-of-range by name), `control.rs` (request parsing), shell-services
+  `screen_dim_tests`.
+- VM test: `compositor/vm/tests/129-idle-lock-dim.py`, run in the VM (13/13, 2026-12-25). It covers the dim at about half, the wake
+  by a move, a key at 14 s with no lock, the lock 4 s after the screens went off, then the software light from 100 to a
+  floor of 20 with the control socket, and a grim capture kept at full white.
+- Not proven: the brightness keys through the shell in the VM (the test sends the same control line), the quick settings
+  slider's look, a real panel, a real backlight, the look of the dim and its fade, and the lock screen's pixels after a
+  dim.
+- The VM has no backlight, so quick settings now has a brightness row there. Tests 86 and 100 click by place: they set
+  `ZOHARA_BACKLIGHT_DIR` to a folder whose light says nothing, which shows no row at all. Test 18 was read against the
+  lock default: its longest dark stretch is well under the 30 s.
+- An account whose password is disabled (`passwd -S` says `L`) is not locked by idle time: nobody could get back in. Asked
+  once, when the session starts.
+- An account with no password (`passwd -S` says `NP`): the field says "Press Enter or tap here", and Enter alone or a press
+  on the field is sent to the system's password check, which still decides. For every other account Enter with nothing
+  typed is not sent, because it would count as a wrong try. Test 141.
+  After a refusal the account is asked about again, so that a password set while the screen was locked costs one
+  wrong try at most (not VM-tested).
+
+## Power button, lid and logind blocks (lane A, A2, D105)
+
+- Settings in `[power]`: `power_button = "sleep"` (or `"menu"` for the power menu, `"lock"`, `"shutdown"`, `"nothing"`),
+  `lid_close = "sleep"` (or `"lock"`, `"nothing"`). Unknown words are refused with the key named. `lid_close` wins when it
+  is written; otherwise the old `suspend_on_lid_close = false` means `"nothing"` (`Power::lid()`, `config.rs`).
+- Shortcut `power-button`, usual key `XF86PowerOff`, allowed while locked. What it does is one pure function,
+  `power_keys::button_effect(choice, locked, woke)`: while locked only `sleep` acts; a press that lit screens which were
+  off only wakes them (`idle.woke`, set by `someone_is_here`, which runs before the key is read). Presses during a sleep
+  and for 3 s after a wake are dropped, so the press that woke the machine does not send it back to sleep.
+- The physical `XF86PowerOff` key passes no filter and no panel: it skips slow, bounce and sticky keys (`keys_help.rs`;
+  a power button is down for a moment only), and is taken before shortcut inhibitors, the switcher, the displays panel,
+  the choosers and held modifiers (`input.rs`). With logind held off, a press lost on the way would do nothing at all.
+- logind blocks (`sleep.rs`): `handle-power-key` is held always while this console is in front, `handle-lid-switch`
+  only when `lid_close` is not `"sleep"`. They are asked for one at a time from `sync_blocks()`, which runs once a
+  second from `watch_idle`; a refused block is logged once and not asked again until this console is in front again.
+  Another console in front drops both, and a nested compositor takes none. The compositor acts on the power key only
+  while it holds the power-key block
+  (`holds_power_key()`), so logind and the compositor never both act. A crash drops the fds, and logind works again.
+- Lid `lock`: with no other screen lit (`lid_alone()`), starts the locker and switches the screens off through the idle
+  path (`screens_off`), so an open lid shows the lock screen. With a second screen lit the panel rule is unchanged for all
+  three choices; when the last other screen is unplugged under the shut lid, `lock` then locks (5 s later, as `sleep`
+  suspends). Lid `sleep` is as before (`lid_would_suspend()` now reads `lid()`).
+- Shutdown: `sleep::power_off()` calls logind `PowerOff(false)`. Sleep: `suspend(false)` as before, with the lock first.
+- Unit tests: `power_keys.rs` (effect table locked and unlocked, the woke rule, words), `config.rs` (defaults, precedence
+  of `lid_close` over the old switch, unknown words by name, the power key's usual binding and `works_locked`), `sleep.rs`
+  (`wanted_blocks` per setting and VT state; the private-bus logind test now asserts the two `block` inhibits and
+  `PowerOff`).
+- VM test: `compositor/vm/tests/130-power-lid.py`, written and NOT RUN. It uses the stand-in logind (`fake_logind.py`
+  logs `what WHAT MODE` for the blocks and `poweroff`). The compositor's blocks are then at the stand-in only, so the
+  VM's own logind would act on the key and the lid: the test holds `handle-power-key:handle-lid-switch:sleep` on the
+  real one with `systemd-inhibit` and sends nothing without it. The lid checks need one screen.
+- Not built or not proven: a real power button or lid; `systemd-inhibit --list` on the real logind (the test reads the
+  stand-in's log); the second-screen lid rules under the new settings; the lock screen's pixels after a lid lock.
+- Watch: blocks are taken up to a second after the session starts or the console comes back (the timer). A VM test that
+  sends a real power key before that second has passed would not see the block. `power_button = "sleep"` is the default,
+  so a press of the real key now suspends (through logind's `Suspend`) where logind's `HandlePowerKey` used to act (on
+  many systems that is power off). This is a default change: the owner should choose the default.
+
+## Critical battery (lane A, A3, D106)
+
+- Settings in `[power]`: `critical_battery = "sleep"` (or `"hibernate"`, `"shutdown"`, `"nothing"`) and
+  `critical_battery_percent = 3` (1 to 20). Unknown words and levels out of range are refused with the key named
+  (`config.rs`, `Power::critical()`, `Power::critical_percent()`).
+- The state machine is `critical::Machine::step(now, reading, limit)`: pure, the caller gives the time and one reading.
+  A card (`Verdict::Card`) goes up at or below the level while the computer's own battery drains. A charger, or a
+  setting changed to `nothing`, takes it away (`Cancel`). After 30 s still draining it acts (`Act`), once (a status
+  that says "unknown" for a moment does not end the countdown; one that still does at the end cancels). It arms again
+  after a charger was seen or the level rose 3 points. A sleep or a cancel before the action leaves it armed. The first
+  reading after a start or a wake is only the baseline.
+- Readings (`critical::read`): batteries with scope `Device` (a mouse's) are ignored. Several batteries with
+  `energy_now`/`energy_full` are summed; otherwise the `capacity` values are averaged and junk is skipped. No readable
+  level is no reading, and nothing happens. An empty bay (`present` 0) is ignored. A charger is a `Mains` with `online`
+  1, or a battery `Charging` or `Full` while none is discharging (of two batteries one sits full while the other drains).
+- Folder: `ZOHARA_POWER_SUPPLY_DIR` or `/sys/class/power_supply`. The idle check (`on_battery`) reads the same folder.
+- Called once a second from `watch_idle` (`critical_battery()`), beside `idle_suspend()`. It ignores idle inhibitors and
+  calls logind directly: `Suspend(false)`, `PowerOff(false)`, or for `hibernate` `CanHibernate` then `Hibernate`, else
+  (or when that is refused) `Suspend`. `CanHibernate` is also asked once at the start, so the card says "sleep" on a
+  machine that cannot hibernate. A nested compositor does nothing about the battery. The card and the cancel are sent to the shell as `exec zohara-shell --notice critical-battery sleep 30`
+  and `... critical-battery off`. A card and the action are logged to the journal as "critical battery: card, ...",
+  "card taken away", "acting: ...".
+- Shell: `Notice::Critical(Some((word, secs)))` shows the card with the existing sticky card (`show_held(.., true)`, no
+  timer), so it stays until `critical-battery off`. Text: "Battery critical: the computer will sleep in 30 seconds.
+  Plug in the charger.", on two lines (the card cuts a line past 48 characters; `shutdown` reads "shut down"). Icon `battery-caution-symbolic`. The shell's own 15 % and 5 %
+  warnings (`battery_warning`) are unchanged.
+- Unit tests: `critical.rs` (the card, the action once, charger during the 30 s, re-arm by charger and by a rise of 3,
+  the baseline after a wake, no reading, energy and capacity readings, junk, the mouse battery), `config.rs` (defaults,
+  bounds, key named), `system.rs` (notice round trip, text, rejects). Container, after the review of the lane:
+  compositor 521 passed, 46 ignored, no warnings; shell crates pass.
+- VM test: `compositor/vm/tests/131-critical-battery.py`, written and NOT RUN. It uses the stand-in logind and a fake
+  supplies folder (`ZOHARA_POWER_SUPPLY_DIR`), and checks the journal lines and the Suspend count at the stand-in.
+- Not built or not proven: a real battery; the card's pixels on a screen; `hibernate` (the stand-in does not answer
+  `CanHibernate`, so the test would see a Suspend); `shutdown`; a card that appears over a sticky-keys card (the critical card's removal hides it too,
+  because `hide_held` is shared).
+- Default: `critical_battery = "sleep"` and 3 % are new behaviour. A laptop on battery that falls to 3 % without a
+  charger now sleeps 30 s after the card. The owner should confirm the default.
+
+## Screen size from its DPI, and hidden windows slowed (D107, lane B step 1)
+
+- Scale order: `ZOHARA_SCALE` (one start), then the screen's own scale from its saved layout or `[screens."NAME"]`, then
+  `[display] scale`, then `ZOHARA_DEFAULT_SCALE`, then the screen's DPI (`screens::scale_for`). The settings part is
+  `settings::chosen_scale()`, which is None when nothing chooses: each screen then takes its DPI.
+  - Deviation from the plan's order: `ZOHARA_SCALE` is put before the screen's own scale in the plan's text, but the code
+    keeps it after a screen's own wish (`plan` takes the chosen size as one value). Only a one-start test setting is
+    affected. Not changed without the owner's word.
+- DPI (`screens::dpi`, `screens::dpi_scale`): the diagonal in pixels over the diagonal in inches, from the connector's
+  size (`drm` `connector::Info::size`, mm), or `ZOHARA_TEST_SCREEN_MM=WxH` for tests. The preferred mode's pixels are used.
+  Built-in panels (eDP, LVDS, DSI): under 135 is 1, 135 to 169 is 1.25, 170 to 194 is 1.5, 195 to 239 is 1.75, 240 and up
+  is 2. Outside screens: under 125 is 1, 125 to 149 is 1.25, 150 to 199 is 1.5, 200 and up is 2. Then the scale steps down
+  by a quarter until the screen shows at least 1280 on its long side and 720 on its short one. No size, a zero, under 100 mm wide, or 160x90 or 160x100 mm: 1.
+- One log line per lit screen, after each arrangement: `zohara-session: screen NAME DPI N, scale S`.
+- Not changed: a screen memory or settings file never stores a DPI scale; only a scale somebody chose is written.
+- Hidden windows (`occlusion.rs` for the rule, `State::send_window_frames` for the send): a window whose whole area (its
+  frame and popups included) lies inside one rectangle that a full-screen or maximised window above it declares opaque
+  gets its frame callbacks at most once a second. A cover must be drawn solid (opacity 1, not still fading in, not dimmed) and must
+  be a Wayland toplevel. Only the window's own surface region counts (subsurfaces do not). A picture-in-picture window is
+  never slowed (it is drawn over a full-screen window). Nothing is slowed while the peek, the switcher, the overview, a
+  capture (`Capture::busy`) or a window animation is running (`State::windows_moving`: the animation lists keep finished
+  entries, so their being empty says nothing). Layer surfaces and the lock screen are unchanged. There is no setting.
+- Limit: a title bar the compositor draws is not part of what a cover hides, so of two maximised windows with our frame
+  the lower one is not slowed.
+- A program that declares no opaque region is never hidden under another window, and an X11 window never covers one.
+- Unit tests (compositor): the DPI table, the 720-line floor, chosen size against DPI against a screen's wish, the
+  `occlusion` rules (inside, one pixel out, translucent, not full screen, popup, two rectangles, the windows above only),
+  and the once-a-second rule. Full compositor run: 501 passed, 0 failed (before this step: 490).
+- VM test: `compositor/vm/tests/132-dpi-and-hidden.py`, with `compositor/vm/guest/framecount.py` and
+  `guest/start-frames.sh`. Run in the VM (6/6, 2026-12-25). It checks the DPI log line with `ZOHARA_TEST_SCREEN_MM=200x125` (expects
+  about 163, scale 1), BACK under a maximised TWO (at most 2 frames a second), full while the overview is open, hidden
+  again after it, and full again after TWO is restored.
+- NOT TESTED: real panels' EDID sizes; a 2560x1600 mode (it should give 2 at 200x125 mm, not checked); a GTK program
+  reporting its scale; the `[display] scale` override in the VM; that GTK declares its window opaque (the hidden checks
+  depend on it, and if they fail, look there first); touch and pointer use of a slowed window; a video in a picture in
+  picture window.
+
+## Turning the built-in screen with the laptop, and the rotation lock (D108, lane B step 2)
+
+- Sensor: a system service that tells the laptop's position (`iio-sensor-proxy`, `net.hadess.SensorProxy`, optional;
+  listed in the PKGBUILD's optdepends, nothing is installed by itself). `rotate.rs` listens on a thread; the claims
+  (`ClaimAccelerometer` / `ReleaseAccelerometer`) go to a second thread, in the order asked. The compositor never waits on
+  D-Bus. `ZOHARA_SENSOR_BUS=unix:path=...` names a private bus for tests (a stand-in is `vm/guest/fake_sensor.py`).
+- Positions: `normal` 0, `left-up` 90 (`Transform::_90`), `bottom-up` 180, `right-up` 270. Other words are ignored.
+  A position must hold 500 ms (`Settle`) before it is followed; a flicker restarts the wait. A timer gives the round at
+  the end of the hold.
+- `[display] auto_rotate`: `tablet` (the default: only while tablet mode is on), `always` or `never`. Any other value is
+  refused. The sensor is claimed only while turning is wanted (`rotate::follows`), and released otherwise.
+- Only the built-in panel turns (`screens::is_panel`). Not followed: the turn the settings give it (`rotate =`), so a
+  hand-chosen turn applies whenever auto-rotation is not acting. Followed and locked: the turn it has now. Followed: the
+  settled position. Decision: `rotate::panel_turn`.
+- The turn is applied with `show_screens` (drm.rs, `turn_panel_now`), which does not write `screens.toml`, does not raise
+  "Keep these screens?", and does not change the remembered layout. It logs `zohara-session: built-in screen turn NAME`.
+  The screens are planned anew with the turn, so a screen beside the panel moves with its new width. A screen program or
+  the displays panel that sends the lit turn back unchanged does not store it (`configure_screens`).
+  Every other planning (settings reload, a plug, a screen program's change) keeps the turned panel as it is lit
+  (`screens::keep_turn`), except when a new turn is asked or the panel mirrors or is mirrored.
+- The screens are touched only while the sensor is followed, and once afterwards to give the settings' turn back. A panel
+  that mirrors another screen, or whose picture another screen shows, is not turned, and a turn that does not take is not asked for again each round.
+- Nothing turns while a finger is down (`fingers`), a button is held (`buttons_down`) or the pointer is grabbed (a window
+  dragged or a menu open).
+- Rotation lock: Super+O (`Action::RotationLock`, `rotation-lock` in `[shortcuts]`), the control socket words
+  `rotation-lock on|off|toggle`, or the quick settings tile. Without a sensor they do nothing. Locking keeps the turn the
+  panel has, also after tablet mode went off and on again. The lock and its turn are kept in
+  `$XDG_STATE_HOME/zohara/rotation` (else `~/.local/state`), written as `locked WORD` (the sensor's word), `locked` or
+  `unlocked`; junk, a file over 64 bytes, or one that is not text reads as unlocked. It is read at each start
+  (`watch_rotation`). The card says "Rotation locked" or "Rotation unlocked" (`[notices] rotation_lock`).
+- Shell: `zohara-rotation-WAYLAND_DISPLAY` says `locked yes|no` and `sensor yes|no`. The tile `rotation-lock` (after
+  Tablet in the default order, shown by default) draws nothing unless `sensor yes`. `shell-services::control::rotation()`
+  reads it, and `set_rotation_lock` sends the words.
+- No sensor service, or a service without an accelerometer: nothing is claimed, nothing turns, and no tile.
+- Unit tests (compositor, 512 passed, 0 failed, 46 ignored; was 501): the word table, the hold and flicker (`Settle`),
+  the decision table for `follows`, `panel_turn` (settings, locked, sensed, no reading yet), the lock file text and path
+  and junk, the config `auto_rotate` and Super+O, and the request words. Shell crates: the tile list, and the shell's
+  `parse_rotation`. All pass in the container.
+- VM test: `compositor/vm/tests/133-rotation.py` with `guest/fake_sensor.py`. Run in the VM (15/15, 2026-12-25). It checks: the sensor is
+  claimed; left-up logs `built-in screen turn _90`; no `screens.toml` is written; a flicker is not followed; Super+O
+  locks, a turn while locked is not followed, and unlocking follows again (`_180`); tablet mode off gives the settings'
+  turn back; an unrelated settings change does not turn the panel; `auto_rotate = "never"` ignores the sensor; no panic.
+- Not checked: the card on the screen; the portrait layout in a screendump; a finger tap on a taskbar
+  button after a turn; the lock across a compositor restart (only the file is read); a missing sensor (no tile, no claim)
+  in the VM; real accelerometers; what left-up means on real hardware; a second screen while the panel turns.
+- A release forgets the last position, and the position is read again after each claim. The sensor client and the
+  stand-in were tried together on a private bus in the build container (not in the VM). Doubt: if the sensor service
+  restarts, the claim is not made again until turning stops being wanted and is wanted anew.
+
+## Switching the touch screen off (D109, lane B step 3)
+
+- Choice: the quick settings tile "Touch screen" (`Tile::Touchscreen`, hidden until added on the Edit page, drawn only
+  when the compositor says there is a touch screen: `zohara-touchscreen-WAYLAND_DISPLAY` says `on yes|no` and
+  `present yes|no`), the control socket words `touchscreen on`, `off` and `toggle` (`control.rs`, `Request::Touchscreen`),
+  and `Action::TouchscreenToggle` (`touchscreen-toggle`, no key in `USUAL`). A choice lasts for the session only: it is
+  kept in `State.touch.hand`.
+- Settings: `[touchscreen] enabled = true` (default). The settings value decides at sign-in and again whenever it changes
+  (`touch_switch::hand_after` drops the choice made by hand). `[notices] touchscreen = true` switches the card.
+- Decision: `touch_switch::wanted(setting, hand, tablet, has_other_input)`. The touch screen is on unless it is turned
+  off; off is ignored while tablet mode is on (the choice is kept, so it goes off when tablet mode ends); off is refused
+  when no mouse, touchpad or keyboard is there (the card "No mouse or keyboard: the touch screen stays on"). A keyboard
+  counts only when it has letters: libinput calls a power button and a lid a keyboard too. Doubt: a touch screen that
+  also shows a separate "mouse" device would count as a mouse.
+- Applying: `sync_touchscreen` runs every round. When it goes off it takes the fingers back as cancelled touches (the
+  same steps as a touch cancel: window edge gesture, colour picker, window picker, `cancel_touches`) and sets the devices
+  again. The touch screen's libinput device is put in `SendEventsMode::DISABLED` where the device offers it
+  (`drm.rs` `set_up_device`, which also runs at plug-in and after a settings change).
+- Dropping: `process_input_event` returns at once for every touch event (down, motion, up, frame, cancel) while `State.touch.off`, before
+  they count as someone being there or end a peek. Touchpad, mouse and pen are not in that path. Edge swipes and long presses start from a TouchDown, so they are dropped too.
+- Cards: `Notice::Touchscreen(on)` ("Touch screen on|off") and `Notice::TouchscreenRefused`, sent by
+  `exec zohara-shell --notice touchscreen on|off|refused` (the shell's notice socket). Shown only when the switch is on
+  and the screen is not locked. Changes made by the settings or by tablet mode show no card.
+- Unit tests (compositor 518 passed, 0 failed, 46 ignored; was 512): `wanted` table (settings, hand, tablet, other input),
+  `hand_after` (the settings' value changes), `state_text`, the `touchscreen` request words, the config section, the action
+  name, no default key, and the notice switch. Shell crates (notifications, preset, shell-parts, shell-surface, shell-model,
+  shell-services, zohara-shell): the card words, texts and icons, the tile list with the new hidden tile, and
+  `parse_touchscreen`. All pass, exit 0.
+- VM test: `compositor/vm/tests/134-touch-off.py`, written and NOT RUN. It checks: a tap counts while on (touches.py
+  logs `touch down`); the state file says on and present; `touchscreen off` (state `on no`) counts nothing for two taps;
+  `touchscreen on` counts again; a finger held when it goes off gets no later `touch motion`; `touchscreen toggle` twice;
+  `[touchscreen] enabled = false` at sign-in starts it off; no panic.
+- NOT CHECKED: a real touch screen (its libinput send-events mode; a touch screen that cannot be disabled); the refusal
+  card and tablet mode in the VM (the VM always has a keyboard and a mouse; tablet mode has no test); that the
+  on-screen keyboard does not pop up from an ignored touch (the drop happens before the focus change, read in the code
+  only); that a mouse click reaches a window while off (touches.py logs touches only); the tile's look and its target
+  size; the `touchscreen-toggle` shortcut; the card on a second screen; and the card text on the screen.
+- Doubt: a request is applied at once (`set_touchscreen` syncs), but libinput may already have queued touches for the
+  device; those that reach the compositor after the switch are dropped by the guard. Doubt: a touch screen that does not
+  offer DISABLED in its send-events modes is dropped by the compositor alone, so libinput still sees its touches.
+
