@@ -1,0 +1,32 @@
+name: Build Zohara Desktop
+
+# Builds, tests and packages the desktop on every push to `main` or `alpha`, and keeps the package as the run's artifact.
+# It publishes nothing: a finished run of `alpha` is sent to the alpha channel on purpose, from zohara-packages.
+
+on:
+  push:
+    branches: [main, alpha]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      image: mirror.gcr.io/library/archlinux:latest
+    steps:
+      - name: Install the build tools of the approved day
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/packaging/ci/setup.sh" -o /tmp/setup.sh
+          sh /tmp/setup.sh
+      - uses: actions/checkout@v4
+      - name: Build, test and package
+        run: sh packaging/ci/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zohara-compositor-arch-x86_64
+          path: out/*.pkg.tar.zst
+          if-no-files-found: error
