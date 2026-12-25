@@ -18,7 +18,7 @@ use zbus::{
     proxy::CacheProperties,
 };
 
-use crate::{config::Power, state::State};
+use crate::{config::Power, screens, state::State};
 
 /// `logind` waits 5 seconds (`InhibitDelayMaxSec`) unless set otherwise: the lock program gets 3 of them.
 const LOCKER_HAS: Duration = Duration::from_secs(3);
@@ -26,12 +26,17 @@ const LOCKER_HAS: Duration = Duration::from_secs(3);
 const BLACK_HAS: Duration = Duration::from_millis(500);
 /// After a suspend that was refused (something holds it back) it is asked again this much later.
 const ASK_AGAIN: Duration = Duration::from_secs(60);
+/// How long the last other screen may be gone under a shut lid before the machine suspends.
+#[cfg(feature = "drm")]
+const UNPLUGGED_FOR: Duration = Duration::from_secs(5);
 
 enum Event {
     Connected(Connection),
     Inhibitor(OwnedFd),
     /// `PrepareForSleep`: true before the sleep, false after it.
     Sleeping(bool),
+    /// `LidClosed`, asked after time in which the lid may have moved unheard.
+    LidClosed(bool),
 }
 
 #[derive(Default)]
@@ -46,6 +51,9 @@ pub struct Sleep {
     round: u64,
     /// When an idle suspend was last asked for.
     asked: Option<Instant>,
+    /// The lid is shut, as last heard.
+    pub lid_shut: bool,
+    events: Option<Sender<Event>>,
 }
 
 /// The seconds without input after which to suspend (0: never).
@@ -57,9 +65,13 @@ fn due(after: u64, idle: Duration, kept_awake: bool, since_asked: Option<Duratio
     after > 0 && !kept_awake && idle >= Duration::from_secs(after) && since_asked.is_none_or(|t| t >= ASK_AGAIN)
 }
 
-/// With a second screen the laptop is taken to be on a desk, lid shut.
-fn lid_suspends(wanted: bool, screens: usize) -> bool {
-    wanted && screens <= 1
+/// With a second screen lit the laptop is taken to be on a desk, lid shut. `plugged` is each screen's connector name and
+/// whether it is lit. A panel the lid has darkened does not change the answer, and a mirror counts as a screen. Without
+/// a screen known as the panel, one lit screen may be it.
+pub fn lid_suspends(wanted: bool, plugged: &[(String, bool)], test: Option<&str>) -> bool {
+    let lit_others = plugged.iter().filter(|(name, lit)| *lit && !screens::is_panel(name, test)).count();
+    let has_panel = plugged.iter().any(|(name, _)| screens::is_panel(name, test));
+    wanted && lit_others <= usize::from(!has_panel)
 }
 
 /// Whether `logind`'s list of blocked things ("sleep:idle:...") holds back an idle suspend.
@@ -142,6 +154,7 @@ impl State {
             eprintln!("zohara-session: suspend is not watched: {e}");
             return;
         }
+        self.sleep.events = Some(events.clone());
         std::thread::spawn(move || {
             if let Err(e) = connect().and_then(|c| listen(c, events)) {
                 eprintln!("zohara-session: no logind: no suspend, and no lock before a sleep: {e}");
@@ -160,8 +173,45 @@ impl State {
                 self.sleep.asked = None;
                 // the screens come back, and the idle time starts again
                 self.someone_is_here();
+                // the lid may have been opened while the machine slept
+                self.ask_lid();
             }
+            Event::LidClosed(closed) => self.lid_is(closed),
         }
+    }
+
+    /// Asks `logind`, without waiting for it, whether the lid is really shut. Only when something here still says it is:
+    /// an opening made while another console was in front is heard by nobody.
+    pub fn ask_lid(&mut self) {
+        if !(self.sleep.lid_shut || self.lid_holds_panel()) {
+            return;
+        }
+        let (Some(connection), Some(events)) = (self.sleep.connection.clone(), self.sleep.events.clone()) else { return };
+        std::thread::spawn(move || match manager(&connection).and_then(|m| m.get_property::<bool>("LidClosed")) {
+            Ok(closed) => {
+                let _ = events.send(Event::LidClosed(closed));
+            }
+            Err(e) => eprintln!("zohara-session: whether the lid is shut could not be asked: {e}"),
+        });
+    }
+
+    fn lid_is(&mut self, closed: bool) {
+        if !self.console_in_front() {
+            return;
+        }
+        if closed {
+            #[cfg(feature = "drm")]
+            self.lid_follows_screens(false);
+        } else {
+            self.lid_opened();
+        }
+    }
+
+    fn lid_holds_panel(&self) -> bool {
+        #[cfg(feature = "drm")]
+        return self.panel_held_dark();
+        #[cfg(not(feature = "drm"))]
+        false
     }
 
     fn before_sleep(&mut self) {
@@ -237,7 +287,7 @@ impl State {
         }
     }
 
-    fn console_in_front(&self) -> bool {
+    pub fn console_in_front(&self) -> bool {
         #[cfg(feature = "drm")]
         return self.drm.as_ref().is_none_or(|b| !b.paused());
         #[cfg(not(feature = "drm"))]
@@ -250,9 +300,47 @@ impl State {
     }
 
     pub fn lid_closed(&mut self) {
-        if lid_suspends(self.config.power.suspend_on_lid_close, self.space.outputs().count()) {
+        self.sleep.lid_shut = true;
+        if self.lid_would_suspend() {
             self.suspend(false);
+            return;
         }
+        // with another screen lit the laptop's own panel goes dark
+        #[cfg(feature = "drm")]
+        self.lid_closed_panel();
+    }
+
+    fn lid_would_suspend(&self) -> bool {
+        #[cfg(feature = "drm")]
+        let (plugged, test) = (self.screens_lit(), self.test_panel_name());
+        #[cfg(not(feature = "drm"))]
+        let (plugged, test) = (self.space.outputs().map(|o| (o.name(), true)).collect::<Vec<_>>(), None::<String>);
+        lid_suspends(self.config.power.suspend_on_lid_close, &plugged, test.as_deref())
+    }
+
+    /// The only other screen was unplugged under the shut lid: the machine suspends, unless the screen is back within a
+    /// few seconds (some monitors drop off the cable and return).
+    #[cfg(feature = "drm")]
+    pub fn suspend_under_shut_lid(&mut self) {
+        let added = self.handle.insert_source(Timer::from_duration(UNPLUGGED_FOR), |_, _, state| {
+            if state.sleep.lid_shut && !state.sleep.sleeping && state.console_in_front() && state.lid_would_suspend() {
+                state.suspend(false);
+            }
+            TimeoutAction::Drop
+        });
+        if let Err(e) = added {
+            eprintln!("zohara-session: no suspend after the screen was unplugged: {e}");
+        }
+    }
+
+    /// The lid opened: the laptop's own panel is lit again if the lid turned it off.
+    pub fn lid_opened(&mut self) {
+        // a "Keep these screens?" asked under the shut lid would bring the dark panel back when it runs out
+        if std::mem::take(&mut self.sleep.lid_shut) {
+            self.go_back_display();
+        }
+        #[cfg(feature = "drm")]
+        self.lid_opened_panel();
     }
 }
 
@@ -282,9 +370,17 @@ mod tests {
 
     #[test]
     fn a_closed_lid_suspends_only_without_a_second_screen() {
-        assert!(lid_suspends(true, 1));
-        assert!(!lid_suspends(true, 2));
-        assert!(!lid_suspends(false, 1));
+        let of = |screens: &[(&str, bool)]| screens.iter().map(|(n, lit)| (n.to_string(), *lit)).collect::<Vec<_>>();
+        let suspends = |screens: &[(&str, bool)]| lid_suspends(true, &of(screens), None);
+        assert!(suspends(&[("eDP-1", true)]));
+        assert!(!suspends(&[("eDP-1", true), ("DP-1", true)]), "a second screen, a mirror too");
+        assert!(!suspends(&[("eDP-1", false), ("DP-1", true)]), "the lid shut again, the panel already dark");
+        assert!(suspends(&[("eDP-1", true), ("DP-1", false)]), "a screen plugged but off is none");
+        assert!(!lid_suspends(false, &of(&[("eDP-1", true)]), None));
+        // no screen known as the panel: the one lit screen may be it
+        assert!(suspends(&[("Virtual-1", true)]));
+        assert!(!suspends(&[("Virtual-1", true), ("Virtual-2", true)]));
+        assert!(!lid_suspends(true, &of(&[("Virtual-1", false), ("Virtual-2", true)]), Some("Virtual-1")));
     }
 
     #[test]
@@ -331,6 +427,10 @@ mod tests {
             }
             fn suspend(&self, interactive: bool) {
                 self.1.send(interactive).unwrap();
+            }
+            #[zbus(property)]
+            fn lid_closed(&self) -> bool {
+                true
             }
             #[zbus(property)]
             fn block_inhibited(&self) -> String {
@@ -386,6 +486,7 @@ mod tests {
         assert!(matches!(next(), Event::Inhibitor(_)), "a new one for the next sleep");
         let proxy = manager(&connection).unwrap();
         assert!(!blocked(&proxy.get_property::<String>("BlockInhibited").unwrap()));
+        assert!(proxy.get_property::<bool>("LidClosed").unwrap());
         proxy.call::<_, _, ()>("Suspend", &(false,)).unwrap();
         assert_eq!(suspends.recv_timeout(secs(5)).unwrap(), false);
         daemon.kill().unwrap();
