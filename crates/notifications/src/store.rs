@@ -61,6 +61,8 @@ pub struct Notification {
     /// The bus name of the program that sent it; its signals go there.
     pub sender: String,
     pub app: String,
+    /// The `desktop-entry` hint, cleaned: the launcher name of the program (`org.gnome.Nautilus`), or empty.
+    pub desktop_entry: String,
     pub icon: Option<String>,
     pub summary: String,
     /// Without its styles.
@@ -187,6 +189,7 @@ impl Store {
             id,
             sender: sender.to_owned(),
             app: clean::line(request.app, clean::APP),
+            desktop_entry: clean::line(request.desktop_entry, clean::APP),
             icon: clean::icon_name(request.icon)
                 .or_else(|| clean::icon_name(request.desktop_entry)),
             summary: clean::line(request.summary, clean::SUMMARY),
@@ -732,6 +735,37 @@ mod tests {
         store.release(read, now);
         assert!(!store.expire(now + Duration::from_secs(19)).0);
         assert!(store.expire(now + Duration::from_secs(20)).0);
+    }
+
+    #[test]
+    fn a_hover_hold_restarts_the_full_time_and_a_gone_id_is_harmless() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        store.set_usual(Duration::from_secs(5));
+        let (id, _) = store.add(&request("looked at"), "", now);
+        // the pointer rests for 12 s: the time does not run
+        store.hold(id);
+        assert!(!store.expire(now + Duration::from_secs(12)).0);
+        assert_eq!(store.popups().count(), 1);
+        // it leaves at 12 s: the full five seconds again
+        let left = now + Duration::from_secs(12);
+        store.release(id, left);
+        assert!(!store.expire(left + Duration::from_millis(4_999)).0);
+        assert!(store.expire(left + Duration::from_secs(5)).0);
+        // a release for one that is gone (or never held) changes nothing
+        store.release(id, left);
+        store.release(id + 99, left);
+        assert_eq!(store.popups().count(), 0);
+    }
+
+    #[test]
+    fn the_desktop_entry_is_kept_on_the_notification() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let (id, _) = store.add(&Request { desktop_entry: "org.gnome.Nautilus", ..request("x") }, "", now);
+        assert_eq!(store.get(id).map(|n| n.desktop_entry.as_str()), Some("org.gnome.Nautilus"));
+        let (plain, _) = store.add(&request("y"), "", now);
+        assert_eq!(store.get(plain).map(|n| n.desktop_entry.is_empty()), Some(true));
     }
 
     #[test]
