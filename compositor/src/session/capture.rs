@@ -57,6 +57,13 @@ pub struct Capture {
     recent: Vec<(String, Instant)>,
 }
 
+impl Capture {
+    /// Whether a program takes pictures of a window or the screen now: a window it may be reading is not slowed down.
+    pub fn busy(&self) -> bool {
+        !self.wanted.is_empty() || !self.sessions.is_empty()
+    }
+}
+
 fn may_capture(client: &Client) -> bool {
     crate::x11::may_use(client)
         && (std::env::var_os("ZOHARA_ALLOW_CAPTURE").is_some_and(|v| v == "1")
@@ -221,10 +228,11 @@ impl State {
         }
     }
 
-    /// Whether a picture of this screen can be taken now: a real screen, with its console in front.
+    /// Whether a picture of this screen can be taken now: a real screen, with its console in front, and never while the
+    /// screen is locked (a password shown with the eye must not be captured).
     fn can_picture(&self, output: &WeakOutput) -> bool {
         #[cfg(feature = "drm")]
-        return output.upgrade().is_some_and(|o| self.screen_is_drawn(&o));
+        return !self.lock.locked && output.upgrade().is_some_and(|o| self.screen_is_drawn(&o));
         // inside a window on another desktop that desktop takes the pictures
         #[cfg(not(feature = "drm"))]
         {
