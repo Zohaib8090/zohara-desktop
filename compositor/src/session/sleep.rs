@@ -61,7 +61,9 @@ fn idle_after(power: &Power, on_battery: bool) -> u64 {
     if on_battery { power.suspend_after_on_battery } else { power.suspend_after }
 }
 
-fn due(after: u64, idle: Duration, kept_awake: bool, since_asked: Option<Duration>) -> bool {
+/// Whether something that waits for nobody to be there is to be asked for now: `after` seconds (0 never), and again
+/// only after a while when it did not happen.
+pub fn due(after: u64, idle: Duration, kept_awake: bool, since_asked: Option<Duration>) -> bool {
     after > 0 && !kept_awake && idle >= Duration::from_secs(after) && since_asked.is_none_or(|t| t >= ASK_AGAIN)
 }
 

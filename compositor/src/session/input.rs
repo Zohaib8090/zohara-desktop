@@ -1018,6 +1018,7 @@ impl State {
             | Action::ScreenLeft
             | Action::ScreenRight
             | Action::KeepAbove
+            | Action::KeepBelow
             | Action::AllDesktops
             | Action::MoveWindow
             | Action::ResizeWindow
@@ -1047,6 +1048,7 @@ impl State {
     fn window_action(&mut self, window: &Window, action: Action) {
         match (action, windows::mode(window)) {
             (Action::KeepAbove, _) => self.set_above(window, !windows::is_above(window)),
+            (Action::KeepBelow, _) => self.set_below(window, !windows::is_below(window)),
             (Action::AllDesktops, _) => self.set_on_all_desktops(window, !windows::is_sticky(window)),
             (Action::MoveWindow, _) => self.start_key_move(window, keymove::Kind::Move),
             (Action::ResizeWindow, _) => self.start_key_move(window, keymove::Kind::Resize),

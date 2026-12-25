@@ -178,6 +178,8 @@ struct Placement {
     desktop: usize,
     /// Drawn and clicked before the other windows.
     above: bool,
+    /// Drawn and clicked behind the other windows.
+    below: bool,
     /// On every virtual desktop.
     sticky: bool,
     /// Whether the window has been moved fully onto the screen once its size was known.
@@ -212,6 +214,8 @@ struct RuleLook {
     opacity: Option<f32>,
     still: bool,
     corner_radius: Option<u8>,
+    /// Whether our frame throws a shadow; `None`: as the settings say.
+    shadow: Option<bool>,
     awake_fullscreen: bool,
     /// Resized in its proportions, always (`keep_aspect`).
     keep_aspect: bool,
@@ -259,6 +263,11 @@ pub fn no_border(window: &Window) -> bool {
 
 pub fn corner_radius_of(window: &Window) -> Option<u8> {
     placement(window).look.corner_radius
+}
+
+/// What a rule says about the shadow of the window's frame.
+pub fn shadow_of(window: &Window) -> Option<bool> {
+    placement(window).look.shadow
 }
 
 pub fn keeps_awake_fullscreen(window: &Window) -> bool {
@@ -379,6 +388,39 @@ pub fn set_desktop(window: &Window, desktop: usize) {
 
 pub fn is_above(window: &Window) -> bool {
     placement(window).above
+}
+
+pub fn is_below(window: &Window) -> bool {
+    placement(window).below
+}
+
+/// Where a window is among the layers of windows: the higher, the further in front. One kept below is no longer below
+/// while it is full screen, or it could never cover its screen.
+fn layer_of(above: bool, below: bool, mode: Mode) -> u8 {
+    let shell = RenderZindex::Shell as u8;
+    match (above, below) {
+        (true, _) => shell + 5,
+        (false, true) if mode != Mode::Fullscreen => shell - 5,
+        _ => shell,
+    }
+}
+
+/// Which window "next window" goes to: the backmost of the usual ones (`plain`, by when it was last in use), or the
+/// longest unused of those kept below (`kept`, from the back) when that has been left alone for longer still. Those
+/// are always at the back, so the backmost alone would be one of them for ever.
+fn next_of(plain: Option<u64>, kept: &[u64]) -> Option<Next> {
+    let oldest = (0..kept.len()).min_by_key(|&i| kept[i]);
+    match (plain, oldest) {
+        (Some(plain), Some(i)) if kept[i] < plain => Some(Next::Kept(i)),
+        (Some(_), _) => Some(Next::Plain),
+        (None, i) => i.map(Next::Kept),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Plain,
+    Kept(usize),
 }
 
 pub fn is_sticky(window: &Window) -> bool {
@@ -1030,7 +1072,15 @@ impl State {
     /// Shows the next window: minimised ones first, then the one longest left alone.
     pub fn next_window(&mut self) {
         let minimised = self.minimized.iter().find(|w| desktop_of(w) == self.desktop).cloned();
-        let next = minimised.or_else(|| self.space.elements().next().cloned());
+        let next = minimised.or_else(|| {
+            let (kept, plain): (Vec<&Window>, Vec<&Window>) = self.space.elements().partition(|w| is_below(w));
+            let used = |w: &Window| placement(w).used;
+            let stamps: Vec<u64> = kept.iter().map(|w| used(w)).collect();
+            match next_of(plain.first().map(|w| used(w)), &stamps)? {
+                Next::Plain => plain.first().map(|w| (*w).clone()),
+                Next::Kept(i) => kept.get(i).map(|w| (*w).clone()),
+            }
+        });
         if let Some(next) = next {
             self.focus_window(&next);
         }
@@ -1038,9 +1088,31 @@ impl State {
 
     /// Keeps a window before the others, or stops doing so.
     pub fn set_above(&mut self, window: &Window, above: bool) {
-        placement(window).above = above;
-        let shell = RenderZindex::Shell as u8;
-        window.override_z_index(if above { shell + 5 } else { shell });
+        {
+            let mut p = placement(window);
+            p.above = above;
+            p.below &= !above;
+        }
+        self.restack(window);
+    }
+
+    /// Keeps a window behind the others, or stops doing so. Its dialogs stay before it, where they can be answered.
+    pub fn set_below(&mut self, window: &Window, below: bool) {
+        {
+            let mut p = placement(window);
+            p.below = below;
+            p.above &= !below;
+        }
+        self.restack(window);
+    }
+
+    /// Puts a window in front in the layer it belongs to now.
+    fn restack(&mut self, window: &Window) {
+        let layer = {
+            let p = placement(window);
+            layer_of(p.above, p.below, p.mode)
+        };
+        window.override_z_index(layer);
         if self.space.element_location(window).is_some() {
             self.space.raise_element(window, false);
         }
@@ -1427,6 +1499,10 @@ impl State {
                 p.mode = Mode::Fullscreen;
             }
         }
+        // one kept below comes before the others for as long as it is full screen
+        if is_below(window) {
+            self.restack(window);
+        }
         if !self.shown(window) {
             return;
         }
@@ -1448,6 +1524,9 @@ impl State {
                 (Some(p.mode), restore)
             }
         };
+        if was.is_some() && is_below(window) {
+            self.restack(window);
+        }
         match was {
             Some(Mode::Normal) => self.go_back(window, restore),
             Some(_) => {
@@ -1575,6 +1654,7 @@ impl State {
             opacity: rule.opacity,
             still: rule.animation == Some(false),
             corner_radius: rule.corner_radius,
+            shadow: rule.shadow,
             awake_fullscreen: rule.awake_fullscreen,
             keep_aspect: rule.keep_aspect,
             no_border: rule.no_border,
@@ -1630,6 +1710,9 @@ impl State {
         }
         if rule.above {
             self.set_above(window, true);
+        }
+        if rule.below {
+            self.set_below(window, true);
         }
         if rule.on_all_desktops {
             set_sticky(window, true);
@@ -2047,6 +2130,40 @@ mod tests {
     fn the_most_recently_used_come_first_and_ties_keep_their_order() {
         assert_eq!(most_recent_first(&[0, 5, 0, 9, 5]), vec![3, 1, 4, 0, 2]);
         assert_eq!(most_recent_first(&[]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_window_kept_below_is_behind_until_it_is_full_screen() {
+        let usual = layer_of(false, false, Mode::Normal);
+        assert!(layer_of(false, true, Mode::Normal) < usual && usual < layer_of(true, false, Mode::Normal));
+        assert!(layer_of(false, true, Mode::Maximized) < usual, "a maximised one stays behind");
+        assert_eq!(layer_of(false, true, Mode::Fullscreen), usual);
+        assert!(layer_of(true, false, Mode::Fullscreen) > usual);
+        // and still in front of the desktop's own surfaces
+        assert!(layer_of(false, true, Mode::Normal) > RenderZindex::Bottom as u8);
+    }
+
+    #[test]
+    fn the_next_window_is_not_always_the_one_kept_below() {
+        assert_eq!(next_of(Some(3), &[]), Some(Next::Plain));
+        assert_eq!(next_of(Some(3), &[7, 5]), Some(Next::Plain), "those kept below were used later");
+        assert_eq!(next_of(Some(6), &[7, 5]), Some(Next::Kept(1)), "the longest unused of them");
+        assert_eq!(next_of(None, &[7, 5]), Some(Next::Kept(1)));
+        assert_eq!(next_of(None, &[]), None);
+        // three windows, one of them kept below: all come round
+        let (mut used, mut back, mut seen) = ([1, 2, 3], vec![0, 1], Vec::new());
+        for now in 4..10 {
+            let chosen = match next_of(back.first().map(|&w| used[w]), &[used[2]]) {
+                Some(Next::Plain) => back.remove(0),
+                _ => 2,
+            };
+            if chosen != 2 {
+                back.push(chosen);
+            }
+            used[chosen] = now;
+            seen.push(chosen);
+        }
+        assert_eq!(seen, vec![0, 1, 2, 0, 1, 2]);
     }
 
     #[test]

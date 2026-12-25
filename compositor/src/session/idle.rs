@@ -1,5 +1,6 @@
 //! Nobody is there: programs that asked are told (`ext-idle-notify`), and after a while the screens are switched off,
 //! unless a visible program asks for them to stay on (a film, `idle-inhibit`). Any key, movement or touch wakes them.
+//! After a time of its own the screen is locked too, unless it is kept on.
 
 use std::{collections::HashSet, time::{Duration, Instant}};
 
@@ -16,7 +17,7 @@ use smithay::{
     },
 };
 
-use crate::{state::State, windows};
+use crate::{sleep, state::State, windows};
 
 const LOOK: Duration = Duration::from_secs(1);
 
@@ -28,6 +29,8 @@ pub struct Idle {
     held_by: Option<u32>,
     last_input: Instant,
     pub screens_off: bool,
+    /// When the lock program was last started because nobody was there.
+    lock_asked: Option<Instant>,
     /// When the pointer last moved, was clicked or scrolled.
     pointer_seen: Instant,
     /// Not drawn for now (the settings hide it). Where it is and what is under it are not changed.
@@ -48,6 +51,7 @@ impl Idle {
             held_by: None,
             last_input: Instant::now(),
             screens_off: false,
+            lock_asked: None,
             pointer_seen: Instant::now(),
             pointer_hidden: false,
         }
@@ -91,6 +95,7 @@ impl State {
     /// A key, movement or touch.
     pub fn someone_is_here(&mut self) {
         self.idle.last_input = Instant::now();
+        self.idle.lock_asked = None;
         self.forget_idle_suspend();
         let seat = self.seat.clone();
         self.idle.notifier.notify_activity(&seat);
@@ -179,9 +184,31 @@ impl State {
         }
     }
 
+    /// Called every second: locks the screen once nobody has been there for `[lock] after` seconds. If the lock program
+    /// does not manage it is started again a minute later, and the screen stays as it is: without a lock program there
+    /// would be no way back in.
+    fn lock_when_idle(&mut self) {
+        // in a window on another desktop that desktop does the locking
+        if self.lock.locked || !self.on_real_screen() {
+            return;
+        }
+        // with another console in front no input arrives here: somebody may well be working there
+        if !self.console_in_front() {
+            self.not_idle();
+            return;
+        }
+        if sleep::due(self.config.lock.after, self.idle_for(), self.kept_awake(), self.idle.lock_asked.map(|t| t.elapsed())) {
+            eprintln!("zohara-session: nobody is there, locking the screen");
+            self.idle.lock_asked = Some(Instant::now());
+            self.start_locker();
+        }
+    }
+
     pub fn watch_idle(&mut self) {
         let added = self.handle.insert_source(Timer::from_duration(LOOK), |_, _, state| {
             state.reap_children();
+            // before the screens go off, so that they come back locked
+            state.lock_when_idle();
             let after = state.config.power.screen_off_after;
             if after > 0 && !state.idle.screens_off && state.idle.last_input.elapsed() >= Duration::from_secs(after) && !state.kept_awake() {
                 state.idle.screens_off = true;
@@ -212,6 +239,18 @@ mod tests {
         assert!(!may_hold(None, Some(7)));
         assert!(running(std::process::id()));
         assert!(!running(u32::MAX));
+    }
+
+    #[test]
+    fn the_screen_locks_once_the_time_is_up_and_not_while_it_is_kept_on() {
+        let secs = Duration::from_secs;
+        let after = crate::config::Config::default().lock.after;
+        assert!(!sleep::due(after, secs(after - 1), false, None));
+        assert!(sleep::due(after, secs(after), false, None));
+        assert!(!sleep::due(after, secs(after), true, None), "a film keeps the screen open");
+        assert!(!sleep::due(after, secs(after + 1), false, Some(secs(1))), "the lock program gets its time");
+        assert!(sleep::due(after, secs(after + 60), false, Some(secs(60))), "and is started again if it did not lock");
+        assert!(!sleep::due(0, secs(1_000_000), false, None), "0 is never");
     }
 
     #[test]

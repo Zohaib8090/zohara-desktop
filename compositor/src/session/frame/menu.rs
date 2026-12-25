@@ -32,7 +32,7 @@ use crate::{
 pub(super) const EDGE: i32 = 6;
 
 /// What the menu offers, top to bottom: entries of the button table.
-const ENTRIES: [&str; 10] = ["minimise", "maximise", "fullscreen", "snap-left", "snap-right", "move", "resize", "above", "all-desktops", "close"];
+const ENTRIES: [&str; 11] = ["minimise", "maximise", "fullscreen", "snap-left", "snap-right", "move", "resize", "above", "below", "all-desktops", "close"];
 
 /// Offered before "close" only while its window is not responding (see `unresponsive`).
 const FORCE_QUIT: &str = "force-quit";
@@ -161,6 +161,8 @@ impl WindowMenu {
             ("resize", _) => "Resize",
             ("above", _) if windows::is_above(&self.window) => "Stop keeping above",
             ("above", _) => "Keep above others",
+            ("below", _) if windows::is_below(&self.window) => "Stop keeping below",
+            ("below", _) => "Keep below others",
             ("all-desktops", _) if windows::is_sticky(&self.window) => "Only this desktop",
             ("all-desktops", _) => "On all desktops",
             (FORCE_QUIT, _) => "Force quit",
@@ -288,6 +290,7 @@ impl State {
             "move" => self.start_key_move(&window, keymove::Kind::Move),
             "resize" => self.start_key_move(&window, keymove::Kind::Resize),
             "above" => self.set_above(&window, !windows::is_above(&window)),
+            "below" => self.set_below(&window, !windows::is_below(&window)),
             "all-desktops" => self.set_on_all_desktops(&window, !windows::is_sticky(&window)),
             _ => {}
         }
@@ -468,7 +471,7 @@ mod tests {
         assert_eq!(MenuKey::of(Keysym::Escape), Some(MenuKey::Close));
         assert_eq!(MenuKey::of(Keysym::a), None);
         // every entry is a button there is, or one only the menu has
-        assert!(ENTRIES.iter().all(|n| buttons::named(n).is_some() || ["move", "resize", "above", "all-desktops"].contains(n)));
+        assert!(ENTRIES.iter().all(|n| buttons::named(n).is_some() || ["move", "resize", "above", "below", "all-desktops"].contains(n)));
         assert!(buttons::named(FORCE_QUIT).is_none(), "Force quit is the menu's own entry");
     }
 

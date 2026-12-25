@@ -19,7 +19,7 @@ use smithay::{
     wayland::shell::wlr_layer::Layer,
 };
 
-use super::{Drawn, Elements, Screen, closing::Closing, rounded};
+use super::{Drawn, Elements, Screen, closing::Closing, rounded, shadow};
 use crate::{animation, frame, state::State, windows};
 
 /// The plain bar left of a title bar whose window has closed, moved by `by`.
@@ -116,15 +116,21 @@ where
         let first = out.len();
         push_window(renderer, state, window, screen, state.frame_of(window).as_ref(), parts, out);
         frame::elements(renderer, state, window, screen, under_pointer.as_ref(), look, out);
-        if let Some(seen) = seen {
+        let stretch = |out: &mut Drawn<R>, first: usize| {
+            let Some(seen) = seen else { return };
             let by = Scale::from((f64::from(seen.size.w) / f64::from(size.w), f64::from(seen.size.h) / f64::from(size.h)));
             let origin = (seen.loc - screen.area.loc).to_f64().to_physical(scale).to_i32_round();
             let parts: Vec<_> = out.drain(first..).collect();
             out.extend(parts.into_iter().map(|part| stretched(part, origin, by)));
-        }
+        };
+        stretch(out, first);
         if screen.capture && windows::hidden_from_capture(window) {
             super::blank(out, first, screen.scale);
         }
+        // behind the window and its frame; after the blanking, which would make it a block larger than the window
+        let first = out.len();
+        shadow::draw(renderer, state, window, screen, state.frame_of(window).as_ref(), look, out);
+        stretch(out, first);
         // behind the window being dragged, over all the others
         if from_front == 0 {
             if let Some(rect) = state.snap_hint.rect {
@@ -150,12 +156,13 @@ where
     let parts: Vec<WaylandSurfaceRenderElement<R>> = window.render_elements(renderer, drawn.to_physical_precise_round(scale), scale, look.alpha);
     let layout = state.frame_at_place(window, at);
     push_window(renderer, state, window, screen, layout.as_ref(), parts, out);
-    if let Some(layout) = layout {
+    if let Some(layout) = layout.clone() {
         frame::elements_of(renderer, state, window, screen, layout, None, look, out);
     }
     if screen.capture && windows::hidden_from_capture(window) {
         super::blank(out, first, screen.scale);
     }
+    shadow::draw(renderer, state, window, screen, layout.as_ref(), look, out);
 }
 
 /// How dark a parent is behind its modal dialog: black this solid.
@@ -266,6 +273,7 @@ where
         Elements::Solid(e) => Elements::StretchedSolid(RescaleRenderElement::from_element(e, origin, by)),
         Elements::Surface(e) => Elements::StretchedSurface(RescaleRenderElement::from_element(e, origin, by)),
         Elements::Rounded(e) => Elements::StretchedRounded(RescaleRenderElement::from_element(e, origin, by)),
+        Elements::Shadow(e) => Elements::StretchedShadow(RescaleRenderElement::from_element(e, origin, by)),
         other => other,
     }
 }
