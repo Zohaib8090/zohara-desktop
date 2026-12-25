@@ -8,7 +8,7 @@ use std::time::Duration;
 use smithay::{
     desktop::Window,
     reexports::calloop::timer::{TimeoutAction, Timer},
-    utils::{IsAlive},
+    utils::{IsAlive, Logical, Point},
 };
 
 use crate::{config::Focus, protocols, state::State, windows};
@@ -74,7 +74,12 @@ impl State {
 
     /// The window whose surface is under the pointer, if it is a window (not a bar, a menu or the wallpaper).
     fn window_under_pointer(&self) -> Option<Window> {
-        let hit = self.hit(self.pointer_location)?;
+        self.window_at(self.pointer_location)
+    }
+
+    /// The same at any point (a finger, say).
+    pub(crate) fn window_at(&self, at: Point<f64, Logical>) -> Option<Window> {
+        let hit = self.hit(at)?;
         self.window_of(&protocols::root_of(&hit.surface))
     }
 
@@ -84,7 +89,7 @@ impl State {
         let grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
         !(self.lock.locked
             || self.overview.is_some()
-            || self.pick.is_some()
+            || self.choosing()
             || self.close_pick
             || self.switcher.is_some()
             || self.key_move.is_some()
