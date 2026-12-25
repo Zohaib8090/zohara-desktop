@@ -60,7 +60,7 @@ try:
           events()[mark:][-6:])
     shot('1232-camera')
     # the line in quick settings, only to look at: a click on the status button, a picture, Escape
-    click(1145, 776); nap(1)
+    click(1125, 776); nap(1)
     shot('1234-quick')
     key('esc'); nap(1)
 
@@ -92,7 +92,7 @@ try:
 
     nap(4)
     mark = len(events())
-    vm.move(90, 776)
+    vm.move(132, 776)
     named, pictured, end = [], False, time.time() + 6
     while time.time() < end:
         now = readers()
