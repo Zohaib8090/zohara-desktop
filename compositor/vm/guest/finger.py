@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Runs as root INSIDE the test VM: a virtual touchscreen (1280x800) driven by lines read from a FIFO.
-   tap X Y | drag X1 Y1 X2 Y2 STEPS | hold X Y | move X Y | up | quit"""
+   tap X Y | drag X1 Y1 X2 Y2 STEPS | flick X1 Y1 X2 Y2 STEPS (moves at once) | hold X Y | move X Y | up | quit"""
 import fcntl, os, struct, sys, time
 EV_SYN, EV_KEY, EV_ABS, BTN_TOUCH = 0, 1, 3, 0x14a
 ABS = {0x00: 1279, 0x01: 799, 0x2f: 9, 0x35: 1279, 0x36: 799, 0x39: 65535}
@@ -29,6 +29,10 @@ while True:
         elif op == "hold": down(*a)
         elif op == "move": move(*a)
         elif op == "up": up()
+        elif op == "flick":
+            x1, y1, x2, y2, n = a; down(x1, y1); time.sleep(0.02)
+            for i in range(1, n + 1): move(x1 + (x2 - x1) * i // n, y1 + (y2 - y1) * i // n); time.sleep(0.01)
+            up()
         elif op == "drag":
             x1, y1, x2, y2, n = a; down(x1, y1); time.sleep(0.15)
             for i in range(1, n + 1): move(x1 + (x2 - x1) * i // n, y1 + (y2 - y1) * i // n); time.sleep(0.03)
