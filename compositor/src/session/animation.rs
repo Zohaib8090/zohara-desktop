@@ -239,7 +239,7 @@ pub fn settle(window: &Window) {
 
 impl State {
     pub fn animations_on(&self) -> bool {
-        self.config.appearance.animations != Some(false)
+        self.animations_hand.unwrap_or(self.config.appearance.animations != Some(false))
     }
 
     /// A window that will appear once it has a picture.
