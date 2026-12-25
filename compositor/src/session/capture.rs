@@ -1,6 +1,6 @@
 //! Screenshots (`ext-image-copy-capture`). Only programs the compositor itself starts for this (the Print Screen key)
 //! may read the screen: they get a private connection. `ZOHARA_ALLOW_CAPTURE=1` opens it to every program, for testing
-//! or for a screen-sharing portal the person chose to run.
+//! or for a screen-sharing portal the person chose to run. Screen sharing itself is in `share.rs`.
 
 use std::{os::fd::OwnedFd, os::unix::net::UnixStream, process::Stdio, sync::{Arc, atomic::Ordering}};
 
@@ -41,7 +41,7 @@ pub struct Wanted {
 }
 
 /// The identifier (`ext-foreign-toplevel-list`) of the window a capture source was made for, kept in the source.
-struct Ident(String);
+pub struct Ident(pub String);
 
 pub struct Capture {
     sources: OutputCaptureSourceState,
@@ -55,7 +55,7 @@ pub struct Capture {
 fn may_capture(client: &Client) -> bool {
     crate::x11::may_use(client)
         && (std::env::var_os("ZOHARA_ALLOW_CAPTURE").is_some_and(|v| v == "1")
-            || client.get_data::<ClientState>().is_some_and(|c| c.privileged))
+            || client.get_data::<ClientState>().is_some_and(|c| c.privileged || c.sharer))
 }
 
 /// Windows' pictures (thumbnails) go to the shell, and to the programs that may read the screen anyway. Never to anything
@@ -156,11 +156,25 @@ impl State {
     /// command does that itself.
     pub fn spawn_on_own_connection(
         &mut self,
-        mut command: std::process::Command,
+        command: std::process::Command,
         data: ClientState,
         names_socket: bool,
         job: &str,
     ) -> Option<std::process::ChildStdout> {
+        let mut child = self.start_on_own_connection(command, data, names_socket, job)?;
+        let said = child.stdout.take();
+        self.children.push(child);
+        said
+    }
+
+    /// The same, for a program that is looked after: the caller keeps it.
+    pub fn start_on_own_connection(
+        &mut self,
+        mut command: std::process::Command,
+        data: ClientState,
+        names_socket: bool,
+        job: &str,
+    ) -> Option<std::process::Child> {
         let (ours, theirs) = match UnixStream::pair() {
             Ok(pair) => pair,
             Err(e) => {
@@ -178,11 +192,7 @@ impl State {
         command.env("XCURSOR_SIZE", self.cursors.borrow().size().to_string());
         let started = command.stdin(Stdio::from(OwnedFd::from(theirs))).env_remove("WAYLAND_DISPLAY").env_remove("DISPLAY").spawn();
         match started {
-            Ok(mut child) => {
-                let said = child.stdout.take();
-                self.children.push(child);
-                said
-            }
+            Ok(child) => Some(child),
             Err(e) => {
                 eprintln!("zohara-session: could not {job}: {e}");
                 None
@@ -237,10 +247,13 @@ impl ImageCopyCaptureHandler for State {
     }
 
     fn new_session(&mut self, session: Session) {
-        self.capture.sessions.push(session);
+        if let Some(session) = self.begin_share(session) {
+            self.capture.sessions.push(session);
+        }
     }
 
     fn frame(&mut self, session: &SessionRef, frame: Frame) {
+        let Some(frame) = self.share_frame(session, frame) else { return };
         if let Some(ident) = session.source().user_data().get::<Ident>().map(|i| i.0.clone()) {
             self.wanted_window(&ident, frame);
             return;
@@ -256,12 +269,14 @@ impl ImageCopyCaptureHandler for State {
     }
 
     fn session_destroyed(&mut self, session: SessionRef) {
+        self.end_share(&session);
         self.capture.sessions.retain(|s| **s != session);
         self.capture.copy.cleanup();
     }
 
     /// The program dropped a request before the picture was taken.
     fn frame_aborted(&mut self, frame: FrameRef) {
+        self.forget_share_frame(&frame);
         self.capture.wanted.retain(|w| w.frame != frame);
     }
 }

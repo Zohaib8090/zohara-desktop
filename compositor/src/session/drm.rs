@@ -1418,7 +1418,7 @@ fn take_pictures(b: &mut DrmBackend, state: &mut State, node: DrmNode, crtc: crt
     let output = output.clone();
     let shown = picture_of(state, &b.mirrors, &output);
     let wanted = state.capture.take_for(&output);
-    if wanted.is_empty() {
+    if wanted.is_empty() && !state.share_waits(&output) {
         return;
     }
     // the picture is made in memory, so the main card, which holds the programs' pictures, draws it for any screen
@@ -1467,6 +1467,7 @@ fn take_pictures(b: &mut DrmBackend, state: &mut State, node: DrmNode, crtc: crt
             }
         }
     }
+    state.serve_shares(renderer.as_mut(), &output, &shown);
 }
 
 /// A window's content (its surfaces and pop-ups, without the title bar) drawn alone into memory, for a thumbnail. What

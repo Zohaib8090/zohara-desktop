@@ -68,7 +68,7 @@ _prepared = os.environ.get('ZVM_PREPARED') == '1'
 # the arguments the compositor gives its own shell (`--shell`, see shell_proc.rs) in the tests that take it
 SHELL_ARGS = '--config-dir /tmp/wmtest/conf --event-log /tmp/wmtest/events.log --apps-dir /tmp/wmtest/apps --ctl-fifo /tmp/wmtest/ctl'
 
-def session(run, env=(), shell=False, keep_choices=False):
+def session(run, env=(), shell=False, keep_choices=False, sharing=False):
     """A fresh compositor on console 3, running `run`; returns once its programs are on the screen. With `shell`, the
     compositor starts zohara-shell itself (test 99 and 102), with the test's config and control pipe made here first."""
     global _prepared
@@ -88,6 +88,18 @@ def session(run, env=(), shell=False, keep_choices=False):
         sh('cd /tmp/wmtest && rm -f ctl && mkfifo ctl && rm -rf conf && mkdir -p conf && cp session.toml conf/desktop.toml')
         flags = ' --shell' + ''.join(f' --shell-arg {a}' for a in SHELL_ARGS.split())
         env = list(env) + ['GSK_RENDERER=cairo', 'GDK_BACKEND=wayland', 'NO_AT_BRIDGE=1']
+    if sharing:
+        # what the package installs, and what zohara-session-start tells the services
+        for name, place in (('share-portal.conf', '/usr/share/zohara/'), ('zohara-portals.conf', '/usr/share/xdg-desktop-portal/'),
+                            ('zohara-session.target', '/usr/lib/systemd/user/')):
+            sh(f'sudo mkdir -p {place} && sudo tee {place}{name} >/dev/null', open(os.path.join(HERE, '../../packaging', name), 'rb').read())
+        flags += ' --sharing'
+        env = list(env) + ['XDG_CURRENT_DESKTOP=Zohara']
+        tell = ('export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; systemctl --user daemon-reload; '
+                'systemctl --user stop zohara-session.target xdg-desktop-portal; dbus-update-activation-environment --systemd '
+                'WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE; systemctl --user start zohara-session.target')
+        sh('cat > /tmp/wmtest/tell.sh', tell.encode())
+        flags += ' --run "sh /tmp/wmtest/tell.sh"'
     sh("sudo chvt 1; sleep 1; sudo systemctl reset-failed zt 2>/dev/null; rm -f /tmp/wmtest/*.log; "
        "sudo systemd-run --unit=zt --collect -p User=tester -p PAMName=zohara-test -p TTYPath=/dev/tty3 -p TTYReset=yes "
        "-p TTYVHangup=yes -p TTYVTDisallocate=yes -p StandardInput=tty-fail -p StandardOutput=journal -p StandardError=journal "

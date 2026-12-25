@@ -3,6 +3,8 @@
 //!   zohara-session --nested [--run COMMAND]...   in a window on the desktop you are in (to try it)
 //!   zohara-session --drm    [--run COMMAND]...   on the screen itself, started from a text console (to use it)
 //!
+//! `--sharing` (with `--drm`) lets programs ask to show the screen (`share.rs`).
+//!
 //! Every `--run` command is started inside the compositor once it is ready.
 
 mod access;
@@ -52,6 +54,9 @@ mod screen_memory;
 mod screens;
 mod settings;
 mod shake;
+mod share;
+#[cfg(feature = "drm")]
+mod share_draw;
 mod shell_proc;
 mod shots;
 mod sizes;
@@ -91,12 +96,15 @@ struct Args {
     run: Vec<String>,
     /// Set by `--shell`: the compositor starts zohara-shell itself, with these arguments (`--shell-arg`).
     shell: Option<Vec<String>>,
+    /// Set by `--sharing`: programs may ask to show the screen.
+    sharing: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut backend = None;
     let mut run = Vec::new();
     let mut shell: Option<Vec<String>> = None;
+    let mut sharing = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -104,13 +112,14 @@ fn parse_args() -> Result<Args, String> {
             "--drm" => backend = Some(Backend::Drm),
             "--run" => run.push(it.next().ok_or("--run needs a command")?),
             "--shell" => shell = Some(Vec::new()),
+            "--sharing" => sharing = true,
             "--shell-arg" => shell.get_or_insert_with(Vec::new).push(it.next().ok_or("--shell-arg needs an argument")?),
-            "-h" | "--help" => return Err("use: zohara-session --nested|--drm [--shell] [--run COMMAND]...".into()),
+            "-h" | "--help" => return Err("use: zohara-session --nested|--drm [--shell] [--sharing] [--run COMMAND]...".into()),
             other => return Err(format!("unknown argument {other}")),
         }
     }
     let backend = backend.ok_or("choose --nested or --drm")?;
-    Ok(Args { backend, run, shell })
+    Ok(Args { backend, run, shell, sharing })
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -123,6 +132,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let program = shell_proc::find_program(std::env::var_os("PATH").as_deref(), |p| p.is_file());
         state.shell = shell_proc::ShellRun::new(program, shell_args);
     }
+
+    // the picker is the shell's, and only a real screen is copied
+    let sharing = args.sharing && args.shell.is_some() && args.backend == Backend::Drm;
+    state.share = share::Share::new(sharing, share::installed());
 
     match args.backend {
         #[cfg(feature = "nested")]
@@ -166,6 +179,11 @@ fn drop_inherited_capabilities() {
 }
 
 fn main() {
+    // the screen sharing program asks what to share: this one only asks the session that runs
+    if std::env::args().nth(1).as_deref() == Some("--choose-share") {
+        share::choose();
+        return;
+    }
     drop_inherited_capabilities();
     if let Err(e) = run() {
         eprintln!("zohara-session: {e}");

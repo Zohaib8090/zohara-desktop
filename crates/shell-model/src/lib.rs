@@ -15,6 +15,7 @@ pub mod preset;
 pub mod quick_tiles;
 pub mod quiet;
 pub mod screenshot;
+pub mod share;
 pub mod taskbar;
 pub mod thumbs;
 pub mod tray;

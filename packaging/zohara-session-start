@@ -78,6 +78,8 @@ SHARE="dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_
 [ -n "${QT_QPA_PLATFORMTHEME:-}" ] && SHARE="$SHARE QT_QPA_PLATFORMTHEME"
 # DISPLAY exists only when the compositor runs an X server (expanded inside the session, not here)
 SHARE="$SHARE; if [ -n \"\$DISPLAY\" ]; then dbus-update-activation-environment --systemd DISPLAY; fi"
+# the portal service starts only while a graphical session is up, and only now is the display known
+SHARE="$SHARE; systemctl --user start zohara-session.target"
 
 LOG="${XDG_STATE_HOME:-$HOME/.local/state}/zohara"
 mkdir -p "$LOG" 2>/dev/null
@@ -106,7 +108,8 @@ if [ "$own" -eq 0 ]; then
     done
     # the compositor starts the shell itself, on the connection that may ask for window pictures (`--shell`)
     if command -v zohara-shell >/dev/null 2>&1; then
-        set -- "$@" --shell
+        # with its picker programs may ask to show the screen
+        set -- "$@" --shell --sharing
     fi
     if [ -n "$terminal" ]; then
         export ZOHARA_TERMINAL="$terminal"
@@ -146,6 +149,8 @@ fi
 began=$(date +%s)
 zohara-session --drm "$@" >"$LOG/session.log" 2>&1
 status=$?
+# also before Plasma takes over: it brings the graphical session up itself
+systemctl --user stop zohara-session.target 2>/dev/null
 [ "$status" -eq 0 ] && exit 0
 
 # It failed as it started: the person gets Plasma, not a black screen or the sign-in screen again.

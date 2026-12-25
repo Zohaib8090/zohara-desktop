@@ -72,6 +72,8 @@ pub struct ClientState {
     pub compositor_state: CompositorClientState,
     /// Started by the compositor itself for a job other programs may not do (reading the screen).
     pub privileged: bool,
+    /// The screen sharing program the compositor started: it may read what the person chose, and nothing else (`share`).
+    pub sharer: bool,
     /// Started by the compositor to arrange the screens (`ZOHARA_SCREEN_PROGRAM`): it may, and nothing more.
     pub screen_program: bool,
     /// The lock program the compositor started itself: only such a one may take over a lock whose program died.
@@ -239,6 +241,8 @@ pub struct State {
     pub config_source: config::Source,
     /// Screenshots being asked for.
     pub capture: Capture,
+    /// Screen sharing: the program that does it, the picker and the running shares.
+    pub share: crate::share::Share,
     /// The window list for taskbars.
     pub foreign: Foreign,
     pub workspaces: Workspaces,
@@ -435,6 +439,7 @@ impl State {
             config: Config::default(),
             config_source: config::Source::new(),
             capture: Capture::new(&dh),
+            share: Default::default(),
             foreign: Foreign::new(&dh),
             workspaces: Workspaces::new(&dh),
             shown_layers: Default::default(),
@@ -510,6 +515,7 @@ impl State {
         if self.typing.to_start && self.space.outputs().next().is_some() {
             self.start_input_method();
         }
+        self.tend_share_portal(std::time::Instant::now());
         self.tend_shell(std::time::Instant::now());
         self.space.refresh();
         self.popups.cleanup();
@@ -567,6 +573,7 @@ impl State {
         self.check_key_move();
         self.sync_scales();
         self.sync_window_list();
+        self.sync_shares(std::time::Instant::now());
         self.sync_workspaces();
         self.sync_idle();
         self.sync_wallpaper();

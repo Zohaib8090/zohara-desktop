@@ -29,11 +29,15 @@ pub struct Listed {
 
 /// Pairs each window of the bar with the capture identifier of the same window. Only a window whose program and title
 /// are each unique in both lists is paired: two windows that look alike are left without a picture, and show the
-/// program's icon, rather than one showing the other's content.
+/// program's icon, rather than one showing the other's content. A window named by its capture identifier (the picker for
+/// screen sharing) is that toplevel, whatever its title.
 pub fn pair(windows: &[Listed], toplevels: &[(String, Listed)]) -> Vec<(String, String)> {
     windows
         .iter()
         .filter_map(|w| {
+            if toplevels.iter().any(|(ident, _)| *ident == w.id) {
+                return Some((w.id.clone(), w.id.clone()));
+            }
             let same_bar = windows.iter().filter(|o| o.app_id == w.app_id && o.title == w.title).count();
             let mut same = toplevels.iter().filter(|(_, t)| t.app_id == w.app_id && t.title == w.title);
             let (ident, _) = same.next()?;
@@ -140,6 +144,13 @@ mod tests {
         assert!(pair(&bar, &tops).is_empty(), "a wrong picture is worse than the icon");
         let one = [("x-1".to_owned(), listed("", "term", "same"))];
         assert_eq!(pair(&bar[..1], &one).len(), 1, "one window and one toplevel alike: paired");
+    }
+
+    #[test]
+    fn a_window_named_by_its_identifier_is_that_toplevel_even_among_look_alikes() {
+        let picker = [listed("x-1", "term", "same"), listed("x-2", "term", "old title")];
+        let tops = [("x-1".to_owned(), listed("", "term", "same")), ("x-2".to_owned(), listed("", "term", "same"))];
+        assert_eq!(pair(&picker, &tops), vec![("x-1".to_owned(), "x-1".to_owned()), ("x-2".to_owned(), "x-2".to_owned())]);
     }
 
     #[test]
