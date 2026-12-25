@@ -11,5 +11,5 @@ echo "Server = https://archive.archlinux.org/repos/$D/\$repo/os/\$arch" > /etc/p
 retry() { n=0; until "$@"; do n=$((n + 1)); [ "$n" -ge 5 ] && return 1; echo "::warning::download failed, trying again ($n/5)"; sleep 20; done; }
 retry pacman -Syyuu --noconfirm
 retry pacman -S --noconfirm --needed base-devel git rust pkgconf gtk4 gtk4-layer-shell libinput libxkbcommon libglvnd mesa pam \
-    seatd systemd-libs wayland libpulse
+    seatd systemd-libs wayland libpulse kconfig glib2 dbus wl-clipboard python
 id builder >/dev/null 2>&1 || useradd -m builder
