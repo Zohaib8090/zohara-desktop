@@ -3,11 +3,13 @@
 //! Where another program already answers `org.freedesktop.Notifications` (Plasma does), it is left to that one.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gio::prelude::*;
 
+use crate::sound;
 use crate::store::{Notification, Request, Store};
 
 pub const NAME: &str = "org.freedesktop.Notifications";
@@ -36,6 +38,10 @@ const INTERFACE: &str = r#"<node><interface name="org.freedesktop.Notifications"
 </interface></node>"#;
 
 type Hook = Rc<dyn Fn()>;
+/// What the shell does when an action of one of its own notifications is used: it is told the action's key.
+pub type OwnAction = Rc<dyn Fn(u32, &str)>;
+/// Called with the sound of each notification that has one.
+type SoundHook = Rc<dyn Fn(&sound::Cue)>;
 
 /// The notifications and the service that takes them in.
 #[derive(Default)]
@@ -45,11 +51,41 @@ pub struct Center {
     /// The name is ours: notifications come here.
     owned: Cell<bool>,
     changed: RefCell<Option<Hook>>,
+    sound: RefCell<Option<SoundHook>>,
+    /// The notifications the shell made itself and what their actions do. No other program hears of them.
+    own: RefCell<HashMap<u32, OwnAction>>,
 }
 
 impl Center {
     pub fn new() -> Rc<Self> {
-        Rc::new(Self::default())
+        let center = Self::default();
+        // a test cannot wait an hour
+        if let Some(seconds) = std::env::var("ZOHARA_SNOOZE_SECONDS").ok().and_then(|s| s.parse().ok()) {
+            center.store.borrow_mut().set_snooze(Duration::from_secs(seconds));
+        }
+        Rc::new(center)
+    }
+
+    /// How long a popup stays when its program does not say.
+    pub fn set_usual(&self, stays: Duration) {
+        self.store.borrow_mut().set_usual(stays);
+    }
+
+    /// The person put it away for an hour.
+    pub fn snooze(&self, id: u32) {
+        let done = self.store.borrow_mut().snooze(id, SystemTime::now());
+        if done {
+            self.changed();
+        }
+    }
+
+    /// The person opened a long one: it stays while they read. Nothing to draw again.
+    pub fn hold(&self, id: u32) {
+        self.store.borrow_mut().hold(id);
+    }
+
+    pub fn release(&self, id: u32) {
+        self.store.borrow_mut().release(id, Instant::now());
     }
 
     /// Takes popups down when their time is up, from the program's main loop.
@@ -62,6 +98,11 @@ impl Center {
             center.expire(Instant::now());
             glib::ControlFlow::Continue
         });
+    }
+
+    /// Called with the sound each new notification asks for; whether it plays is for the hook to decide.
+    pub fn set_sound(&self, hook: SoundHook) {
+        *self.sound.borrow_mut() = Some(hook);
     }
 
     /// Called after every change to the list or to who owns the name.
@@ -116,12 +157,41 @@ impl Center {
         );
     }
 
+    /// A notification of the shell's own, silent: in the list, and a popup only when `popup`. `action` is called for
+    /// its buttons.
+    pub fn post_own(&self, request: &Request<'_>, popup: bool, action: OwnAction) -> u32 {
+        let (id, evicted) = self.store.borrow_mut().add(request, "", Instant::now());
+        if !popup {
+            self.store.borrow_mut().without_popup(id);
+        }
+        self.own.borrow_mut().insert(id, action);
+        if let Some(old) = evicted {
+            self.tell_closed(&old, UNDEFINED);
+        }
+        self.changed();
+        id
+    }
+
     fn notify(&self, request: &Request<'_>, sender: &str) -> u32 {
+        // a program cannot take over one of the shell's own: its labels would stand on the shell's buttons
+        let mut request = request.clone();
+        if self.own.borrow().contains_key(&request.replaces) {
+            request.replaces = 0;
+        }
+        let request = &request;
         let (id, evicted) = self.store.borrow_mut().add(request, sender, Instant::now());
         if let Some(old) = evicted {
             self.tell_closed(&old, UNDEFINED);
         }
         self.changed();
+        // what was put away makes no sound either
+        let away = self.store.borrow().is_snoozed(id);
+        if let Some(cue) = sound::cue_for(request).filter(|_| !away) {
+            let hook = self.sound.borrow().clone();
+            if let Some(hook) = hook {
+                hook(&cue);
+            }
+        }
         id
     }
 
@@ -158,6 +228,11 @@ impl Center {
         let Some((sender, resident)) = found else {
             return;
         };
+        let own = self.own.borrow().get(&id).cloned();
+        if let Some(own) = own {
+            own(id, key);
+            return;
+        }
         self.emit(&sender, "ActionInvoked", &(id, key).to_variant());
         if !resident {
             self.dismiss(id);
@@ -165,16 +240,21 @@ impl Center {
     }
 
     pub fn expire(&self, now: Instant) {
+        let woken = self.store.borrow_mut().wake(now, SystemTime::now());
         let (changed, gone) = self.store.borrow_mut().expire(now);
         for n in &gone {
             self.tell_closed(n, EXPIRED);
         }
-        if changed {
+        if changed || woken {
             self.changed();
         }
     }
 
     fn tell_closed(&self, n: &Notification, reason: u32) {
+        // the shell's own has no program to tell, and an empty name would tell everyone
+        if self.own.borrow_mut().remove(&n.id).is_some() {
+            return;
+        }
         self.emit(
             &n.sender,
             "NotificationClosed",
@@ -208,9 +288,9 @@ impl Center {
                 }
                 reply.return_value(None);
             }
-            // no "body-markup": text is shown as it is written
+            // of the markup only bold, italic and web links are read (`markup`)
             "GetCapabilities" => {
-                let can = vec!["actions", "body", "persistence"];
+                let can = vec!["actions", "body", "body-hyperlinks", "body-markup", "persistence"];
                 reply.return_value(Some(&(can,).to_variant()));
             }
             "GetServerInformation" => {
@@ -253,6 +333,12 @@ impl Center {
         }
         let entry = hints.lookup::<String>("desktop-entry").ok().flatten();
         request.desktop_entry = entry.as_deref().unwrap_or_default();
+        request.suppress_sound = flag("suppress-sound");
+        request.progress = hints.lookup::<i32>("value").ok().flatten().is_some();
+        let name = hints.lookup::<String>("sound-name").ok().flatten();
+        request.sound_name = name.as_deref().unwrap_or_default();
+        let file = hints.lookup::<String>("sound-file").ok().flatten();
+        request.sound_file = file.as_deref().unwrap_or_default();
         self.notify(&request, sender)
     }
 }

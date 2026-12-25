@@ -9,7 +9,7 @@ pub const LABEL: usize = 32;
 pub const KEY: usize = 64;
 pub const ICON_NAME: usize = 128;
 
-fn turns_direction(c: char) -> bool {
+pub(crate) fn turns_direction(c: char) -> bool {
     matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
@@ -90,7 +90,7 @@ mod tests {
     }
 
     #[test]
-    fn markup_stays_as_written_and_lines_are_limited() {
+    fn a_block_keeps_its_characters_and_its_lines_are_limited() {
         assert_eq!(
             block("<b>x</b> <a href=\"file:///\">y</a>", 90),
             "<b>x</b> <a href=\"file:///\">y</a>"

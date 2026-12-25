@@ -1,8 +1,8 @@
 //! The notifications that are kept, and which of them are popups. Time is passed in, so it can be tested.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use crate::clean;
+use crate::{clean, markup};
 
 /// How many are kept; the oldest goes when one more comes.
 pub const MOST_KEPT: usize = 50;
@@ -12,6 +12,8 @@ pub const MOST_POPUPS: usize = 4;
 pub const MOST_ACTIONS: usize = 4;
 
 const USUAL: Duration = Duration::from_secs(5);
+/// How long "Snooze" puts a notification away.
+pub const SNOOZE: Duration = Duration::from_secs(3600);
 const SHORTEST: i32 = 1_000;
 const LONGEST: i32 = 60_000;
 
@@ -35,6 +37,14 @@ pub struct Request<'a> {
     pub resident: bool,
     /// Milliseconds; 0 = never, below 0 = as usual.
     pub timeout: i32,
+    /// There is a `value` hint: the notification is a progress bar.
+    pub progress: bool,
+    /// The `suppress-sound` hint: no sound.
+    pub suppress_sound: bool,
+    /// The `sound-name` hint: a name in the sound theme.
+    pub sound_name: &'a str,
+    /// The `sound-file` hint: a path to a sound file.
+    pub sound_file: &'a str,
 }
 
 /// One notification, cleaned.
@@ -46,7 +56,12 @@ pub struct Notification {
     pub app: String,
     pub icon: Option<String>,
     pub summary: String,
+    /// Without its styles.
     pub body: String,
+    /// The same text with bold, italic and links.
+    pub runs: Vec<markup::Run>,
+    /// When it came, or was last replaced.
+    pub at: SystemTime,
     /// (key, label)
     pub actions: Vec<(String, String)>,
     /// A click on the notification itself does something.
@@ -57,6 +72,12 @@ pub struct Notification {
     /// Still on the screen as a popup.
     pub popup: bool,
     deadline: Option<Instant>,
+    /// How long its popup stays; None: until it is dealt with.
+    stays: Option<Duration>,
+    /// The person is reading it: its time does not run.
+    held: bool,
+    /// Put away until then.
+    snoozed: Option<SystemTime>,
 }
 
 impl Notification {
@@ -70,6 +91,10 @@ pub struct Store {
     /// Oldest first.
     items: Vec<Notification>,
     last_id: u32,
+    /// How long a popup stays when its program does not say; None: 5 seconds.
+    usual: Option<Duration>,
+    /// Another length of snooze, for tests.
+    snooze: Option<Duration>,
 }
 
 impl Store {
@@ -81,6 +106,12 @@ impl Store {
         now: Instant,
     ) -> (u32, Option<Notification>) {
         let replaced = self.close(request.replaces);
+        let held = replaced.as_ref().is_some_and(|old| old.held);
+        // a program that updates what was put away does not bring it back, unless it has become critical
+        let snoozed = replaced
+            .as_ref()
+            .and_then(|old| old.snoozed)
+            .filter(|_| request.urgency < 2);
         let id = match &replaced {
             Some(old) => old.id,
             None => self.next_id(),
@@ -100,11 +131,12 @@ impl Store {
         let critical = request.urgency >= 2;
         let stays = match request.timeout {
             0 => None,
-            t if t < 0 => (!critical).then_some(USUAL),
+            t if t < 0 => (!critical).then_some(self.usual.unwrap_or(USUAL)),
             t => Some(Duration::from_millis(
                 t.clamp(SHORTEST, LONGEST).unsigned_abs().into(),
             )),
         };
+        let runs = markup::body(request.body, clean::BODY);
         self.items.push(Notification {
             id,
             sender: sender.to_owned(),
@@ -112,17 +144,34 @@ impl Store {
             icon: clean::icon_name(request.icon)
                 .or_else(|| clean::icon_name(request.desktop_entry)),
             summary: clean::line(request.summary, clean::SUMMARY),
-            body: clean::block(request.body, clean::BODY),
+            body: markup::plain(&runs),
+            runs,
+            at: SystemTime::now(),
             actions,
             has_default,
             critical,
             transient: request.transient,
             resident: request.resident,
-            popup: true,
-            deadline: stays.map(|d| now + d),
+            popup: snoozed.is_none(),
+            deadline: stays.filter(|_| !held && snoozed.is_none()).map(|d| now + d),
+            stays,
+            held,
+            snoozed,
         });
-        let evicted = (self.items.len() > MOST_KEPT).then(|| self.items.remove(0));
+        let evicted = (self.items.len() > MOST_KEPT).then(|| {
+            // one that was put away to be seen again goes last
+            let at = self.items.iter().position(|n| n.snoozed.is_none() && n.id != id);
+            self.items.remove(at.unwrap_or(0))
+        });
         (id, evicted)
+    }
+
+    /// Kept in the list without a popup: one of the shell's own.
+    pub fn without_popup(&mut self, id: u32) {
+        if let Some(n) = self.find(id) {
+            n.popup = false;
+            n.deadline = None;
+        }
     }
 
     /// The next free id; 0 means "none" and is never used.
@@ -144,8 +193,74 @@ impl Store {
         Some(self.items.remove(at))
     }
 
+    /// All that are in the list. Those put away stay: they were asked to come back.
     pub fn clear(&mut self) -> Vec<Notification> {
-        std::mem::take(&mut self.items)
+        let (kept, gone) = std::mem::take(&mut self.items)
+            .into_iter()
+            .partition(|n| n.snoozed.is_some());
+        self.items = kept;
+        gone
+    }
+
+    pub fn set_usual(&mut self, stays: Duration) {
+        self.usual = Some(stays);
+    }
+
+    pub fn set_snooze(&mut self, length: Duration) {
+        self.snooze = Some(length);
+    }
+
+    fn find(&mut self, id: u32) -> Option<&mut Notification> {
+        self.items.iter_mut().find(|n| n.id == id)
+    }
+
+    /// The popup stays while it is read.
+    pub fn hold(&mut self, id: u32) {
+        if let Some(n) = self.find(id) {
+            n.held = true;
+            n.deadline = None;
+        }
+    }
+
+    /// Its time runs again, from the start.
+    pub fn release(&mut self, id: u32, now: Instant) {
+        if let Some(n) = self.find(id).filter(|n| n.held) {
+            n.held = false;
+            n.deadline = n.stays.filter(|_| n.popup).map(|d| now + d);
+        }
+    }
+
+    /// Puts one away for an hour. `wall` is the clock: a sleeping machine's hour goes on.
+    pub fn snooze(&mut self, id: u32, wall: SystemTime) -> bool {
+        let length = self.snooze.unwrap_or(SNOOZE);
+        let Some(n) = self.find(id) else {
+            return false;
+        };
+        n.snoozed = Some(wall + length);
+        n.popup = false;
+        n.held = false;
+        n.deadline = None;
+        true
+    }
+
+    /// Brings back those whose time away is over, newest among the popups. A clock set back does not keep them away
+    /// longer than a snooze.
+    pub fn wake(&mut self, now: Instant, wall: SystemTime) -> bool {
+        let length = self.snooze.unwrap_or(SNOOZE);
+        let due = |n: &Notification| {
+            n.snoozed
+                .is_some_and(|until| until.duration_since(wall).map_or(true, |left| left.is_zero() || left > length))
+        };
+        let mut woken = false;
+        while let Some(at) = self.items.iter().position(due) {
+            let mut n = self.items.remove(at);
+            n.snoozed = None;
+            n.popup = true;
+            n.deadline = n.stays.map(|d| now + d);
+            self.items.push(n);
+            woken = true;
+        }
+        woken
     }
 
     /// Takes down the popups whose time is up. Returns whether anything changed, and those that are gone altogether
@@ -167,9 +282,17 @@ impl Store {
         (changed, gone)
     }
 
-    /// All of them, newest first.
+    /// Those in the list, newest first: not the ones put away.
     pub fn list(&self) -> impl Iterator<Item = &Notification> {
-        self.items.iter().rev()
+        self.items.iter().rev().filter(|n| n.snoozed.is_none())
+    }
+
+    pub fn is_snoozed(&self, id: u32) -> bool {
+        self.get(id).is_some_and(|n| n.snoozed.is_some())
+    }
+
+    pub fn snoozed(&self) -> usize {
+        self.items.iter().filter(|n| n.snoozed.is_some()).count()
     }
 
     /// Those to show on the screen, newest first.
@@ -177,12 +300,13 @@ impl Store {
         self.list().filter(|n| n.popup).take(MOST_POPUPS)
     }
 
+    /// How many are in the list.
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.list().count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.len() == 0
     }
 }
 
@@ -196,6 +320,14 @@ mod tests {
             timeout: -1,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn one_without_a_popup_is_kept_in_the_list() {
+        let mut store = Store::default();
+        let (id, _) = store.add(&request("x"), "", Instant::now());
+        store.without_popup(id);
+        assert_eq!((store.len(), store.popups().count()), (1, 0));
     }
 
     #[test]
@@ -284,6 +416,65 @@ mod tests {
         assert!(n.has_default && n.has_action("default") && n.has_action("d"));
         assert_eq!(n.actions.len(), MOST_ACTIONS);
         assert!(!n.has_action("e") && !n.has_action("odd") && !n.has_action("rm -rf /"));
+    }
+
+    #[test]
+    fn a_snoozed_one_is_away_for_an_hour_and_then_pops_up_again() {
+        let mut store = Store::default();
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let (first, _) = store.add(&request("first"), "", now);
+        store.add(&request("second"), "", now);
+        assert!(store.snooze(first, wall));
+        assert!(!store.snooze(999, wall));
+        assert_eq!((store.len(), store.snoozed()), (1, 1));
+        assert!(store.popups().all(|n| n.id != first));
+        // an update from its program does not bring it back
+        let again = Request { replaces: first, ..request("updated") };
+        store.add(&again, "", now);
+        assert_eq!(store.snoozed(), 1);
+        assert!(store.is_snoozed(first) && !store.is_snoozed(first + 1));
+        // clearing the list leaves it
+        assert_eq!(store.clear().len(), 1);
+        assert!(!store.wake(now, wall + SNOOZE - Duration::from_secs(1)));
+        assert!(store.wake(now, wall + SNOOZE));
+        assert_eq!(store.popups().next().map(|n| n.summary.as_str()), Some("updated"));
+        // the clock set back a day
+        store.snooze(first, wall);
+        assert!(store.wake(now, wall - Duration::from_secs(86_400)));
+        // a critical update comes through
+        store.snooze(first, wall);
+        store.add(&Request { replaces: first, urgency: 2, ..request("now") }, "", now);
+        assert_eq!(store.snoozed(), 0);
+    }
+
+    #[test]
+    fn the_usual_time_is_as_set_and_a_read_popup_stays() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        store.set_usual(Duration::from_secs(20));
+        let (read, _) = store.add(&request("read"), "", now);
+        let own = Request { timeout: 2000, ..request("its own") };
+        store.add(&own, "", now);
+        store.hold(read);
+        store.expire(now + Duration::from_secs(19));
+        let left: Vec<u32> = store.popups().map(|n| n.id).collect();
+        assert_eq!(left, [read], "the program's own time is kept to");
+        store.expire(now + Duration::from_secs(3600));
+        assert_eq!(store.popups().count(), 1);
+        store.release(read, now);
+        assert!(!store.expire(now + Duration::from_secs(19)).0);
+        assert!(store.expire(now + Duration::from_secs(20)).0);
+    }
+
+    #[test]
+    fn a_full_store_gives_up_others_before_a_snoozed_one() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let (first, _) = store.add(&request("x"), "", now);
+        store.snooze(first, SystemTime::now());
+        let evicted = (0..MOST_KEPT).filter_map(|_| store.add(&request("x"), "", now).1).map(|n| n.id).last();
+        assert_eq!(evicted, Some(first + 1));
+        assert!(store.get(first).is_some());
     }
 
     #[test]

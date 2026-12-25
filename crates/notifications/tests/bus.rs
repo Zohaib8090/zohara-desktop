@@ -122,7 +122,7 @@ fn programs_are_answered_and_told_what_happened() {
 
             let can = call(&context, &client, "GetCapabilities", None);
             let can: Vec<String> = can.child_value(0).get().unwrap();
-            assert!(can.contains(&"body".to_owned()) && !can.contains(&"body-markup".to_owned()));
+            assert!(can.contains(&"body".to_owned()) && can.contains(&"body-markup".to_owned()));
             let info = call(&context, &client, "GetServerInformation", None);
             assert_eq!(info.child_value(3).str(), Some("1.2"));
 
@@ -136,7 +136,8 @@ fn programs_are_answered_and_told_what_happened() {
             center.with_store(|s| {
                 let n = s.get(id).unwrap();
                 assert_eq!(n.summary.chars().count(), 200);
-                assert_eq!(n.body, "<b>body</b>");
+                assert_eq!(n.body, "body");
+                assert!(n.runs.iter().all(|r| r.bold && r.link.is_none()));
                 assert_eq!(n.icon, None);
             });
 
