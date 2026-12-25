@@ -945,7 +945,7 @@ emoji chooser is not used because it keeps its recent list on disk. Nothing of t
 
 A call or OBS asks to show the screen; a picker comes up with the screens and the windows (with small pictures), and the
 program gets the one that is chosen. Nothing is chosen beforehand, Share works a moment after the picker shows, and Escape,
-Cancel or a click beside it is a no. It asks every time: "remember this choice" of a program is not kept.
+Cancel, a click beside it or two minutes without an answer is a no. It asks every time: "remember this choice" of a program is not kept.
 
 * **Path:** program, `xdg-desktop-portal` (D-Bus), `xdg-desktop-portal-wlr`, compositor (`ext-image-copy-capture`), and the
   pictures go to the program through PipeWire. The compositor starts `xdg-desktop-portal-wlr` itself (`--sharing`, given by
