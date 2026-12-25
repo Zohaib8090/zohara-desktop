@@ -79,7 +79,12 @@ pub fn attach(button: &Button, app: Rc<RefCell<String>>, windows: Rc<RefCell<Vec
 
     let hold = GestureLongPress::new();
     let pop = popover.downgrade();
-    hold.connect_pressed(move |_, _, _| {
+    hold.connect_pressed(move |gesture, _, _| {
+        // a held finger does what a right click does, and lifting it is not a click as well
+        gesture.set_state(EventSequenceState::Claimed);
+        if let Some(widget) = gesture.widget() {
+            forget_clicks(&widget, None);
+        }
         if let Some(p) = pop.upgrade() {
             p.popup();
         }
@@ -118,10 +123,15 @@ fn forget_own_click(ours: &GestureClick) {
     let Some(widget) = ours.widget() else {
         return;
     };
+    forget_clicks(&widget, Some(ours));
+}
+
+/// The same for every click gesture of `widget` but `except`.
+pub(crate) fn forget_clicks(widget: &gtk4::Widget, except: Option<&GestureClick>) {
     let controllers = widget.observe_controllers();
     for at in 0..controllers.n_items() {
         if let Some(other) = controllers.item(at).and_downcast::<GestureClick>()
-            && other != *ours
+            && Some(&other) != except
             && other.propagation_phase() == PropagationPhase::Capture
         {
             other.reset();
