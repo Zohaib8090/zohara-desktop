@@ -52,7 +52,13 @@ impl State {
                 if self.layout.source.as_ref() != Some(&config.desktops) {
                     self.apply_desktops(&config.desktops);
                 }
-                self.config = config;
+                // the filter follows the file when the file's choice changes; a shortcut's choice stays until then
+                if config.accessibility.colour_filter != self.config.accessibility.colour_filter {
+                    self.colour_filter.set(config.accessibility.colour_filter);
+                }
+                let before = std::mem::replace(&mut self.config, config);
+                self.access.follow(&before.accessibility, &self.config.accessibility);
+                self.access_switched();
                 // open windows that a rule now hides are hidden at once
                 self.mark_hidden_from_capture();
                 self.apply_settings();

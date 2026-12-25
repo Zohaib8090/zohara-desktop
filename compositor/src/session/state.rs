@@ -129,6 +129,8 @@ pub struct State {
     pub flights: Vec<crate::animation::Flight>,
     /// Windows of the desktop shown that are still sliding in from the side.
     pub sliding: Vec<(Window, crate::animation::Sideways)>,
+    /// The swipe or edge touch in hand, and the desktops following the fingers.
+    pub gesture: crate::gesture_hands::Hands,
     /// Night light switched by its shortcut, over what the settings file says.
     pub night_switched: Option<bool>,
     /// What the night light file last said (see `control`).
@@ -142,6 +144,8 @@ pub struct State {
     pub attention_written: Option<String>,
     /// What the lock file last said.
     pub locked_written: Option<bool>,
+    /// What the stay-awake file last said.
+    pub awake_written: Option<bool>,
     /// What the schedule said when it was last looked at: `None` with no schedule (see `night`).
     pub night_sched: Option<bool>,
     /// When the schedule was last looked at.
@@ -179,6 +183,22 @@ pub struct State {
     pub idle: Idle,
     /// The system bell of programs: rings let through and the title bar flashed.
     pub bell: crate::bell::BellState,
+    /// The rings that find the pointer (Ctrl let go alone, a shake of the pointer), and the shake's own movement.
+    pub locate: crate::locate::Locate,
+    pub pointer_shake: crate::shake::Shake,
+    /// The colour filter of the whole screen (`colour.rs`), read when each picture is drawn.
+    pub colour_filter: std::cell::Cell<crate::colour::Filter>,
+    /// The magnifier (Super+equal and Super+minus): its zoom and where the view is.
+    pub magnifier: crate::magnify::Magnifier,
+    /// What `[accessibility]` says now, with what the control socket switched since (`access.rs`).
+    pub access: crate::access::Access,
+    /// The filters on the keys of real keyboards, and mouse keys.
+    pub keys: crate::access::Gate,
+    pub mouse_keys: crate::access::MouseKeys,
+    pub mouse_timer: bool,
+    /// The held modifiers the shell was last told of, and the accessibility state file as last written.
+    pub held_said: crate::access::Held,
+    pub access_written: Option<String>,
     /// Frame pacing barriers (wp-fifo and commit timing) and the sweep that lets them go.
     pub barriers: crate::barriers::Barriers,
     /// Screens a program turned off with the power protocol (`wlopm`), and the programs that hold them.
@@ -332,6 +352,7 @@ impl State {
             closed: Vec::new(),
             flights: Vec::new(),
             sliding: Vec::new(),
+            gesture: Default::default(),
             night_switched: None,
             night_written: None,
             layout_written: None,
@@ -339,6 +360,7 @@ impl State {
             text_written: None,
             attention_written: None,
             locked_written: None,
+            awake_written: None,
             night_sched: None,
             night_checked: None,
             night_checked_at: None,
@@ -360,6 +382,16 @@ impl State {
             lock: Lock::new(&dh),
             idle: Idle::new(&dh, handle),
             bell: Default::default(),
+            magnifier: Default::default(),
+            colour_filter: Default::default(),
+            locate: Default::default(),
+            pointer_shake: Default::default(),
+            access: Default::default(),
+            keys: Default::default(),
+            mouse_keys: Default::default(),
+            mouse_timer: false,
+            held_said: Default::default(),
+            access_written: None,
             barriers: Default::default(),
             power: crate::output_power::Power::new(&dh),
             #[cfg(feature = "drm")]
@@ -487,12 +519,15 @@ impl State {
         self.sync_night(std::time::Instant::now());
         self.sync_night_file();
         self.sync_lock_file();
+        self.sync_awake_file();
         self.sync_layout_file();
         self.sync_text_file();
+        self.sync_access_file();
         self.sync_attention_file();
         // `focus_changed` is not told when the keyboard goes to nobody
         self.refresh_shortcut_inhibitors_now();
         self.check_switcher();
+        self.check_gesture();
         self.check_overview();
         self.check_displays();
         self.check_layouts();
@@ -758,6 +793,14 @@ impl SeatHandler for State {
         protocols::selection_follows_focus(&self.display_handle, seat, focused);
         // the keyboard is locked here: it must not be asked where it is
         self.refresh_shortcut_inhibitors(focused);
+        // the magnifier looks at the middle of a window that got the keyboard, or back at the pointer when it is on that
+        // window. Not when the person gave it the keyboard by hand (a click, a finger): the view would leave the place
+        // they are working at
+        if let Some(window) = focused.and_then(|s| self.window_of(s)).filter(|_| self.buttons_down == 0 && self.fingers.is_empty()) {
+            if let Some(g) = self.space.element_geometry(&window) {
+                self.magnifier.aim(crate::magnify::look_at(g.to_f64(), self.pointer_location));
+            }
+        }
     }
 }
 

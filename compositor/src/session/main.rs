@@ -5,10 +5,17 @@
 //!
 //! Every `--run` command is started inside the compositor once it is ready.
 
+mod access;
+mod keys_help;
+mod locate;
+mod magnify;
 mod animation;
 mod barriers;
 mod bell;
+mod colour;
 mod close_pick;
+mod gesture_hands;
+mod gestures;
 mod night;
 mod capture;
 mod config;

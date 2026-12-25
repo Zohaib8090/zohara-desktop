@@ -29,6 +29,31 @@
 //! bottom_left = "none"
 //! bottom_right = "none"
 //!
+//! [gestures]                     # touchpad swipes (3 and 4 fingers) and swipes in from the edges of a touchscreen
+//! enabled = true
+//! natural = true                 # the desktops move with the fingers
+//! swipe_3_left_right = "desktops" # "desktops" (follow the fingers), "none" or the name of a shortcut's action
+//! swipe_3_up = "overview"        # "none", "start-menu" or the name of an action
+//! swipe_3_down = "show-desktop"  # down also closes an open overview
+//! # swipe_4_left_right, swipe_4_up, swipe_4_down: as three fingers unless set
+//! edge_bottom = "start-menu"
+//! edge_right = "notifications"
+//! edge_left = "overview"
+//! edge_top = "none"
+//!
+//! [accessibility]                # keys for people who find the usual ones hard; all off by default
+//! sticky_keys = false            # Shift, Ctrl, Alt, Super one at a time; twice locks; two keys together switch it off
+//! slow_keys = false              # a key counts only when held
+//! slow_delay_ms = 300
+//! bounce_keys = false            # the same key again too soon is ignored
+//! bounce_delay_ms = 500
+//! mouse_keys = false             # the number pad moves and clicks the pointer
+//! mouse_speed = 6                # pixels per press at the start
+//! magnifier_smooth = true        # its steps and jumps glide; false: at once (also with [appearance] animations = false)
+//! locate_pointer = false         # Ctrl pressed and let go alone rings the pointer
+//! shake_pointer = false          # a shaken pointer grows
+//! colour_filter = "off"         # off, invert, grey, protanopia, deuteranopia or tritanopia (Super+Alt+c goes through them)
+//!
 //! [keyboard]
 //! layout = "us,pk"               # xkb layouts
 //! variant = ""
@@ -106,6 +131,8 @@ use serde::Deserialize;
 use smithay::input::keyboard::{Keysym, ModifiersState, xkb};
 
 use crate::screens::{Rules, Wish, parse_mode};
+use crate::access::Access;
+use crate::gestures::Gestures;
 use crate::window_rule;
 
 /// More than any hand-written settings file needs.
@@ -185,12 +212,26 @@ pub enum Action {
     Overview,
     /// Pick a window with the cross pointer and force it to close (Super+Shift+Escape by default).
     ForceClose,
+    /// The magnifier one step bigger (Super+equal by default), up to its last step.
+    MagnifyIn,
+    /// The magnifier one step smaller (Super+minus by default); at the bottom it is off.
+    MagnifyOut,
+    /// The magnifier off (Super+0 by default).
+    MagnifyReset,
+    /// The colour filter of the whole screen goes to the next one (Super+Alt+c by default); after the last, none.
+    ColourFilter,
 }
 
 impl Action {
     /// The sound and screen-light keys: they change nothing that can be read, so they work on the lock screen too.
     pub fn works_locked(self) -> bool {
-        self.media().is_some()
+        // the magnifier and the colour filter change only how the lock screen looks, and help people who need them to unlock
+        self.media().is_some() || self.view_only()
+    }
+
+    /// Changes only how the picture looks: it closes no menu or overview, which the person may want to read.
+    pub fn view_only(self) -> bool {
+        matches!(self, Self::MagnifyIn | Self::MagnifyOut | Self::MagnifyReset | Self::ColourFilter)
     }
 
     /// What `zohara-shell --media` is told for this action.
@@ -206,7 +247,7 @@ impl Action {
         })
     }
 
-    fn named(name: &str) -> Option<Self> {
+    pub(crate) fn named(name: &str) -> Option<Self> {
         Some(match name {
             "terminal" => Self::Terminal,
             "close" => Self::Close,
@@ -264,6 +305,10 @@ impl Action {
             "snap-layouts" => Self::SnapLayouts,
             "overview" => Self::Overview,
             "force-close" => Self::ForceClose,
+            "magnify-in" => Self::MagnifyIn,
+            "magnify-out" => Self::MagnifyOut,
+            "magnify-reset" => Self::MagnifyReset,
+            "colour-filter" => Self::ColourFilter,
             _ => return taskbar_named(name),
         })
     }
@@ -342,6 +387,15 @@ const USUAL: &[(Action, &str)] = &[
     (Action::SnapLayouts, "Super+Z"),
     (Action::Overview, "Super+W"),
     (Action::ForceClose, "Super+Shift+Escape"),
+    (Action::MagnifyIn, "Super+equal"),
+    // "plus" is Shift and "equal" on some layouts and a key of its own on others
+    (Action::MagnifyIn, "Super+Shift+equal"),
+    (Action::MagnifyIn, "Super+plus"),
+    (Action::MagnifyIn, "Super+KP_Add"),
+    (Action::MagnifyOut, "Super+minus"),
+    (Action::MagnifyOut, "Super+KP_Subtract"),
+    (Action::MagnifyReset, "Super+0"),
+    (Action::ColourFilter, "Super+Alt+c"),
 ];
 
 /// A key with the modifiers that go with it.
@@ -835,6 +889,8 @@ struct File {
     screenshots: Screenshots,
     desktops: Desktops,
     corners: Corners,
+    gestures: BTreeMap<String, toml::Value>,
+    accessibility: BTreeMap<String, toml::Value>,
     screens: BTreeMap<String, ScreenEntry>,
     window_rules: BTreeMap<String, toml::Value>,
     shortcuts: BTreeMap<String, Keys>,
@@ -855,6 +911,8 @@ pub struct Config {
     pub screenshots: Screenshots,
     pub desktops: Desktops,
     pub corners: Corners,
+    pub gestures: Gestures,
+    pub accessibility: Access,
     pub screens: Rules,
     /// Exact app ids before patterns, then in the order of the file's keys; the first rule that matches a window is used.
     pub window_rules: Vec<window_rule::Rule>,
@@ -955,7 +1013,17 @@ impl Config {
                 shortcuts.push((chord, *action));
             }
         }
+        let (gestures, wrong) = Gestures::read(&file.gestures);
+        for why in wrong {
+            eprintln!("{why}");
+        }
+        let (accessibility, wrong) = Access::read(&file.accessibility);
+        for why in wrong {
+            eprintln!("{why}");
+        }
         Ok(Self {
+            gestures,
+            accessibility,
             display: file.display,
             appearance: file.appearance,
             night_light: file.night_light,
@@ -1025,6 +1093,23 @@ mod tests {
 
     fn mods(ctrl: bool, alt: bool, shift: bool, logo: bool) -> ModifiersState {
         ModifiersState { ctrl, alt, shift, logo, ..Default::default() }
+    }
+
+    #[test]
+    fn the_magnifier_and_the_filter_work_on_the_lock_screen() {
+        assert!(Action::MagnifyIn.works_locked() && Action::ColourFilter.works_locked());
+        assert!(!Action::Terminal.works_locked());
+    }
+
+    #[test]
+    fn the_magnifier_keys_are_on_super_equal_minus_and_zero() {
+        let c = Config::default();
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::equal), Some(Action::MagnifyIn));
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::plus), Some(Action::MagnifyIn));
+        assert_eq!(c.action_for(&mods(false, false, true, true), Keysym::equal), Some(Action::MagnifyIn), "Super+Shift+equal");
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::minus), Some(Action::MagnifyOut));
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::_0), Some(Action::MagnifyReset));
+        assert_eq!(c.action_for(&mods(false, false, false, false), Keysym::equal), None);
     }
 
     #[test]

@@ -40,7 +40,12 @@ pub fn init(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> Re
             let age = backend.buffer_age().unwrap_or(0);
             let damage = {
                 let Ok((renderer, mut framebuffer)) = backend.bind() else { return };
-                let elements = render::elements(renderer, state, &output, true);
+                let filter = state.colour_filter.get();
+                let elements = if filter == crate::colour::Filter::Off {
+                    render::elements(renderer, state, &output, true)
+                } else {
+                    render::filter::or_plain(renderer, state, &output, filter)
+                };
                 match damage_tracker.render_output(renderer, &mut framebuffer, age, &elements, render::background(state)) {
                     Ok(result) => result.damage.cloned(),
                     Err(e) => {
