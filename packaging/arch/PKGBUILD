@@ -23,6 +23,7 @@ optdepends=(
     'grim: Print Screen saves a picture (1.5 or later for Alt+Print, one window)'
     'xdg-utils: Open on the screenshot card'
     'xwayland-satellite: X11 programs'
+    'udisks2: USB drives and cards, opened and ejected from the shell'
     'xdg-desktop-portal-kde: file dialogs and the dark colour setting for programs'
 )
 backup=('etc/pam.d/zohara-lock')

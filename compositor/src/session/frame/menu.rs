@@ -1,4 +1,5 @@
-//! The menu of one window: right button or a held finger on its title bar, or Alt+Space. It is drawn by the compositor
+//! The menu of one window: right button or a held finger on its title bar, or Alt+Space; and the menu of the empty
+//! desktop (`ground_menu.rs`), which has no window. It is drawn by the compositor
 //! and takes no grab: while it is open no program gets the pointer (`surface_under`) and `input` brings it the keys, and
 //! it goes as soon as its window is no longer the one in use.
 
@@ -132,7 +133,8 @@ struct PictureKey {
 }
 
 pub struct WindowMenu {
-    window: Window,
+    /// None: the menu of the empty desktop.
+    window: Option<Window>,
     area: Rectangle<i32, Logical>,
     /// What the rows are, top to bottom.
     entries: Vec<&'static str>,
@@ -145,8 +147,17 @@ pub struct WindowMenu {
 }
 
 impl WindowMenu {
+    /// The empty desktop's menu at `at`, kept on `screen`.
+    pub(super) fn on_ground(entries: Vec<&'static str>, at: (i32, i32), metrics: &MenuMetrics, screen: Rectangle<i32, Logical>) -> Self {
+        let area = placed(at, metrics, entries.len() as i32, screen);
+        Self { window: None, area, entries, stuck: false, selected: None, pressed: None, picture: RefCell::default() }
+    }
+
     fn labels(&self) -> Vec<&'static str> {
-        let mode = windows::mode(&self.window);
+        let Some(window) = &self.window else {
+            return self.entries.iter().map(|name| super::ground_menu::label(name)).collect();
+        };
+        let mode = windows::mode(window);
         self.entries.iter().copied().map(|name| match (name, mode) {
             ("minimise", _) => "Minimise",
             ("maximise", Mode::Maximized) => "Restore",
@@ -159,9 +170,9 @@ impl WindowMenu {
             ("snap-right", _) => "Snap right",
             ("move", _) => "Move",
             ("resize", _) => "Resize",
-            ("above", _) if windows::is_above(&self.window) => "Stop keeping above",
+            ("above", _) if windows::is_above(window) => "Stop keeping above",
             ("above", _) => "Keep above others",
-            ("all-desktops", _) if windows::is_sticky(&self.window) => "Only this desktop",
+            ("all-desktops", _) if windows::is_sticky(window) => "Only this desktop",
             ("all-desktops", _) => "On all desktops",
             (FORCE_QUIT, _) => "Force quit",
             _ => "Close",
@@ -186,7 +197,7 @@ impl State {
         let stuck = windows::is_not_responding(&window);
         let entries = rows(stuck && self.force_quit_target(&window).is_some());
         let area = placed((at.x.floor() as i32, at.y.floor() as i32), &self.frames.metrics.menu, entries.len() as i32, screen);
-        self.window_menu = Some(WindowMenu { window, area, entries, stuck, selected: None, pressed: None, picture: RefCell::default() });
+        self.window_menu = Some(WindowMenu { window: Some(window), area, entries, stuck, selected: None, pressed: None, picture: RefCell::default() });
         self.cursor_status = CursorImageStatus::default_named();
         // the program under the pointer loses it
         self.pointer_to(self.pointer_location, smithay::backend::input::InputTime::now());
@@ -206,10 +217,11 @@ impl State {
     /// Called every round: the menu goes with its window.
     pub fn check_window_menu(&mut self) {
         let Some(menu) = &self.window_menu else { return };
+        let window_gone = menu.window.as_ref().is_some_and(|w| {
+            !w.alive() || self.focused_window().as_ref() != Some(w) || windows::is_not_responding(w) != menu.stuck
+        });
         let gone = self.lock.locked
-            || !menu.window.alive()
-            || self.focused_window().as_ref() != Some(&menu.window)
-            || windows::is_not_responding(&menu.window) != menu.stuck
+            || window_gone
             || !self.space.outputs().any(|o| self.space.output_geometry(o).is_some_and(|g| g.overlaps(menu.area)));
         if gone {
             self.close_window_menu();
@@ -282,6 +294,10 @@ impl State {
         let (window, name) = (menu.window.clone(), menu.entries.get(entry).copied());
         self.close_window_menu();
         let Some(name) = name else { return };
+        let Some(window) = window else {
+            self.choose_on_ground(name);
+            return;
+        };
         // these have no button on a title bar
         match name {
             FORCE_QUIT => self.force_quit(&window),

@@ -4,7 +4,8 @@
 //! `screenshot 0`, `3` or `10` (our own shell alone, known by its process),
 //! `layout next`, `stay-awake on` or `off` (our own shell alone when we started one; held while the asker runs),
 //! `text-scale 1.25` (the text size of quick settings), or an accessibility switch (`sticky-keys on`, `magnifier in`,
-//! `colour-filter next`, see `access::Change`), `tablet on`, `off`, `auto` or `toggle`. Those change what the keys and
+//! `colour-filter next`, see `access::Change`), `tablet on`, `off`, `auto` or `toggle`, or a wallpaper (`wallpaper * fit
+//! /a/picture.png`, `wallpaper reset`, see `wallpaper_choice::Ask`). Those change what the keys and
 //! the settings change, nothing else. The
 //! compositor writes the night light state and whether
 //! the screen is locked back to files there (`on` or `off`), and the keyboard layout in use (`layout_text`), which the
@@ -71,6 +72,8 @@ pub enum Request {
     StayAwake(bool),
     /// Animations on or off, as the accessibility page has them (kept for the next start).
     Animations(bool),
+    /// Another wallpaper, or another place for it (the shell's wallpaper window). Kept for the next start.
+    Wallpaper(crate::wallpaper_choice::Ask),
     /// Tablet mode on, off, the other way, or as the settings and the lid switch say.
     Tablet(tablet::Ask),
 }
@@ -79,6 +82,9 @@ pub enum Request {
 pub fn parse(line: &str) -> Option<Request> {
     if let Some(rest) = line.trim_start().strip_prefix("peek ") {
         return thumbs::parse_peek(rest).map(Request::Peek);
+    }
+    if let Some(rest) = line.trim_start().strip_prefix("wallpaper ") {
+        return crate::wallpaper_choice::Ask::parse(rest).map(Request::Wallpaper);
     }
     if let Some(change) = access::Change::parse(line) {
         return Some(Request::Access(change));
@@ -165,7 +171,8 @@ impl State {
         }
         let source = Generic::new(socket, Interest::READ, Mode::Level);
         let _ = self.handle.insert_source(source, |_, socket, state| {
-            let mut buffer = [0u8; 256];
+            // room for the path of a wallpaper
+            let mut buffer = [0u8; 5 * 1024];
             // what is left wakes the loop again
             for _ in 0..MOST_AT_ONCE {
                 let Some((n, sender)) = receive(&**socket, &mut buffer) else { break };
@@ -216,6 +223,7 @@ impl State {
                 self.animations_hand = Some(on);
                 self.remember_access(crate::access_memory::Pick::Animations);
             }
+            Request::Wallpaper(ask) => self.choose_wallpaper(ask),
             Request::Tablet(ask) => self.tablet.ask(ask),
             // taken where the sender is known (`listen_control`)
             Request::StayAwake(_) => {}

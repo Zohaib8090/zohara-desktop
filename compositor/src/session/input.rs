@@ -780,7 +780,8 @@ impl State {
             if !in_menu && self.menu_is_left(at) {
                 self.dismiss_popups();
             }
-            if !in_menu && !pointer.is_grabbed() {
+            // the right button on empty ground only opens the desktop's menu: it brings no minimised window back
+            if !in_menu && !pointer.is_grabbed() && !(code == BTN_RIGHT && self.ground_at(at)) {
                 self.focus_at(at);
                 let logo = self.seat.get_keyboard().is_some_and(|k| k.modifier_state().logo);
                 if code == BTN_LEFT && !logo {
@@ -801,11 +802,15 @@ impl State {
             .then(|| self.title_at(self.pointer_location))
             .flatten()
             .filter(|_| stretch.is_none());
+        // and on empty ground the desktop's
+        let ground = button_state == ButtonState::Pressed && code == BTN_RIGHT && !held && !in_menu && !pointer.is_grabbed() && self.ground_at(self.pointer_location);
         self.tell_modifiers();
         pointer.button(self, &ButtonEvent { button: code, state: button_state, serial, time: time });
         pointer.frame(self);
         if let Some(window) = open {
             self.open_window_menu(window, self.pointer_location);
+        } else if ground {
+            self.open_ground_menu(self.pointer_location);
         }
         if let Some(window) = stretch {
             let axis = if code == BTN_MIDDLE { Stretch::Vertical } else { Stretch::Horizontal };
@@ -879,6 +884,8 @@ impl State {
         if first && !in_menu {
             if let Some((window, part)) = self.frame_at(location) {
                 self.frame_press(window, part, location, Some(slot));
+            } else if self.ground_at(location) {
+                self.wait_for_ground_menu(slot, location);
             }
         }
     }
@@ -967,6 +974,9 @@ impl State {
             Action::Notifications => self.spawn("exec zohara-shell --toggle notifications"),
             Action::Clipboard => self.spawn("exec zohara-shell --toggle clipboard"),
             Action::Emoji => self.spawn("exec zohara-shell --toggle emoji"),
+            Action::Shortcuts => self.spawn("exec zohara-shell --toggle shortcuts"),
+            Action::Drives => self.spawn("exec zohara-shell --toggle drives"),
+            Action::Wallpaper => self.spawn("exec zohara-shell --wallpaper"),
             Action::Displays => self.open_displays(),
             Action::SnapLayouts => self.snap_layouts_by_key(),
             Action::Overview => self.toggle_overview(),

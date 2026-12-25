@@ -7,6 +7,7 @@
 
 mod access;
 mod access_memory;
+mod autostart;
 mod keys_help;
 mod locate;
 mod magnify;
@@ -51,8 +52,10 @@ mod render;
 mod screen_memory;
 mod screens;
 mod settings;
+mod settings_notice;
 mod shake;
 mod shell_proc;
+mod shortcut_sheet;
 mod shots;
 mod sizes;
 mod tablet;
@@ -63,6 +66,8 @@ mod sleep;
 mod state;
 mod unresponsive;
 mod wallpaper;
+mod wallpaper_choice;
+mod wallpaper_fit;
 mod window_memory;
 mod window_rule;
 mod windows;
@@ -91,12 +96,15 @@ struct Args {
     run: Vec<String>,
     /// Set by `--shell`: the compositor starts zohara-shell itself, with these arguments (`--shell-arg`).
     shell: Option<Vec<String>>,
+    /// Set by `--autostart`: the programs of the usual autostart folders are started too (see `autostart`).
+    autostart: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut backend = None;
     let mut run = Vec::new();
     let mut shell: Option<Vec<String>> = None;
+    let mut autostart = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -105,12 +113,13 @@ fn parse_args() -> Result<Args, String> {
             "--run" => run.push(it.next().ok_or("--run needs a command")?),
             "--shell" => shell = Some(Vec::new()),
             "--shell-arg" => shell.get_or_insert_with(Vec::new).push(it.next().ok_or("--shell-arg needs an argument")?),
-            "-h" | "--help" => return Err("use: zohara-session --nested|--drm [--shell] [--run COMMAND]...".into()),
+            "--autostart" => autostart = true,
+            "-h" | "--help" => return Err("use: zohara-session --nested|--drm [--shell] [--autostart] [--run COMMAND]...".into()),
             other => return Err(format!("unknown argument {other}")),
         }
     }
     let backend = backend.ok_or("choose --nested or --drm")?;
-    Ok(Args { backend, run, shell })
+    Ok(Args { backend, run, shell, autostart })
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -146,6 +155,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("zohara-session: ready on {}", state.socket_name.to_string_lossy());
     // started once there is a screen: a program that finds none may give up
     state.pending_run = args.run.clone();
+    if args.autostart {
+        state.watch_autostart();
+    }
     event_loop.run(None, &mut state, |state| state.tick())?;
     #[cfg(feature = "drm")]
     state.colours_back();
