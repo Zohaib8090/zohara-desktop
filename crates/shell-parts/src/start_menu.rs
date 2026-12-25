@@ -10,8 +10,7 @@ use std::rc::{Rc, Weak};
 use gtk4::prelude::*;
 use gtk4::{
     Box as GtkBox, Button, FlowBox, GestureClick, Label, Orientation, Popover, ScrolledWindow,
-    SearchEntry, SelectionMode, Widget,
-};
+    SearchEntry, SelectionMode, Widget, EventSequenceState, GestureLongPress};
 use shell_adapter::{AppEntry, AppsService};
 use shell_model::AppId;
 use shell_model::preset::LauncherConfig;
@@ -808,15 +807,13 @@ fn make_app_button(
         });
     }
 
-    // Right-click pins/unpins
-    let right_click = GestureClick::new();
-    right_click.set_button(3);
-    {
+    // Right-click pins/unpins, and so does a finger held on the entry
+    let pin: Rc<dyn Fn()> = {
         let id = app.id.clone();
         let pinned_ref = Rc::clone(pinned);
         let ev = on_event.clone();
         let rs = refresh_slot.clone();
-        right_click.connect_pressed(move |_, _, _, _| {
+        Rc::new(move || {
             let mut p = pinned_ref.borrow_mut();
             if let Some(pos) = p.iter().position(|x| x == &id) {
                 p.remove(pos);
@@ -831,9 +828,25 @@ fn make_app_button(
             }
             drop(p);
             redraw(&rs);
-        });
+        })
+    };
+    let right_click = GestureClick::new();
+    right_click.set_button(3);
+    {
+        let pin = Rc::clone(&pin);
+        right_click.connect_pressed(move |_, _, _, _| pin());
     }
     btn.add_controller(right_click);
+    let hold = GestureLongPress::new();
+    hold.set_touch_only(true);
+    hold.connect_pressed(move |gesture, _, _| {
+        gesture.set_state(EventSequenceState::Claimed);
+        if let Some(widget) = gesture.widget() {
+            crate::task_menu::forget_clicks(&widget, None);
+        }
+        pin();
+    });
+    btn.add_controller(hold);
     btn
 }
 
