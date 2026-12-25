@@ -19,9 +19,15 @@ fn named(dir: &Path, name: &str, display: &str) -> Option<PathBuf> {
     Some(dir.join(format!("{name}-{display}")))
 }
 
-fn runtime_file(name: &str) -> Option<PathBuf> {
+pub(crate) fn runtime_file(name: &str) -> Option<PathBuf> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")?;
     named(Path::new(&dir), name, &std::env::var("WAYLAND_DISPLAY").ok()?)
+}
+
+/// The programs reading the screen, one name a line, as the compositor last wrote them. None when there is no compositor
+/// to say so.
+pub fn screen_readers() -> Option<String> {
+    std::fs::read_to_string(runtime_file("zohara-screen-readers")?).ok()
 }
 
 /// Whether the night light is on, as the compositor last wrote it. None when there is no compositor to say so.
@@ -214,6 +220,11 @@ pub fn next_keyboard_layout() -> bool {
 /// Asks the compositor to start the area pick of Super+Shift+S: the screenshot button. False when it cannot be told.
 pub fn screenshot_area() -> bool {
     send("screenshot-area")
+}
+
+/// Asks the compositor to open the colour picker (`zohara-shell --pick-colour`). False when it cannot be told.
+pub fn pick_colour() -> bool {
+    send("pick-colour")
 }
 
 /// Asks the compositor for a picture of the screen after this many seconds (0, 3 or 10). It takes this from the shell it
