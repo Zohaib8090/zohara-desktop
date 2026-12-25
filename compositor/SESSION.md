@@ -2,7 +2,8 @@
 
 `zohara-session --drm` runs on the screen itself; `--nested` runs in a window on another desktop. The login screen entry is
 `packaging/zohara.desktop`, which starts `packaging/zohara-session-start`. That script starts the commands in
-`~/.config/zohara/autostart` (one per line), or else the shell and a terminal. If the compositor fails within 30 seconds of
+`~/.config/zohara/autostart` (one per line), or else the shell and a terminal; the programs of the usual autostart
+folders follow (see "Autostart folders"). If the compositor fails within 30 seconds of
 starting (or has no screen or terminal), the script starts Plasma instead, so nobody is left without a desktop.
 
 ## Shortcuts
@@ -31,6 +32,7 @@ starting (or has no screen or terminal), the script starts Plasma instead, so no
 | Super+Shift+N | Opens or closes the list of notifications (`zohara-shell --toggle notifications`); Super+N stays night light |
 | Super+V | Opens or closes the clipboard history (`zohara-shell --toggle clipboard`); a shortcut you can move with `clipboard` |
 | Super+period | Opens or closes the emoji picker (`zohara-shell --toggle emoji`); a shortcut you can move with `emoji` |
+| Super+/, Super+F1 | Opens or closes the list of the shortcuts, as they are now (`shortcuts` in `[shortcuts]`); see "Shortcut list" |
 | Super+P | Opens or closes the displays panel: This screen only, Mirror, Extend, Second screen only (see "Displays panel"); a shortcut you can move with `displays` |
 | Super+E | Your home folder, in the file manager |
 | Super+R | A box to type a command in (Enter runs it, Escape closes) |
@@ -425,6 +427,55 @@ to the next. The five also take shortcuts in `compositor.toml` (`move-window`, `
 `keep-below`, `all-desktops`); none has one by default. VM test 131 (`vm/tests/131-keep-below.py`) is written and has not
 been run.
 
+## Desktop menu
+
+The right button, or a finger held for 0.6 seconds, on the empty desktop opens a menu: Open terminal, Files, USB drives,
+Overview, Change wallpaper, Displays, Keyboard shortcuts, and Settings where `zohara-settings` is installed. It is the window
+menu's panel, worked and closed the same way. It does not open over a window, a bar, a full-screen window or a program
+that draws the desktop itself. Logged as `ground menu: opened` and `ground menu: NAME`. Not run yet: VM test 145.
+
+## Wallpaper
+
+`wallpaper_fit` is `fill` (covers the screen, the edges cut away), `fit` (all of it, a colour beside it), `stretch`,
+`center` (its own size) or `tile`. `[wallpapers."SCREEN"]` says it for one screen. A picture that cannot be used leaves
+the old one on that screen.
+
+"Change wallpaper" in the desktop's menu (`zohara-shell --wallpaper`) chooses the picture, the placement and the screen by
+hand. The choice is kept in `~/.local/state/zohara/wallpaper.toml` until the wallpaper part of the settings file changes,
+which then wins; the settings file is never written. On the control socket: `wallpaper SCREEN|* FIT|- PATH` (`-`: as it
+is) and `wallpaper reset`. What each screen shows is in `$XDG_RUNTIME_DIR/zohara-wallpaper-$WAYLAND_DISPLAY`. Not run yet:
+VM tests 146, 147 (the second screen needs `ZVM_GPUS=2`) and 152.
+
+## Autostart folders
+
+`zohara-session --autostart` (given by `zohara-session-start`) starts the entries of `~/.config/autostart` and of `autostart`
+in each folder of `XDG_CONFIG_DIRS` (`/etc/xdg`), once, 3 seconds after the session's own programs. The person's file takes
+the place of the system's of the same name. `Hidden`, `X-GNOME-Autostart-enabled`, `OnlyShowIn`, `NotShowIn`, `TryExec`,
+`Path` and `Terminal` are read. A program that is also in `~/.config/zohara/autostart` starts twice: keep it in one of them.
+Not run yet: VM test 148.
+
+## Shortcut list
+
+Super+/ or Super+F1 shows every shortcut in groups, with the keys as the settings file has them now
+(`zohara-shell --toggle shortcuts`; the compositor writes `zohara-shortcuts-$WAYLAND_DISPLAY`). A new action with usual keys
+needs its line in `shortcut_sheet.rs`; a unit test names the one that is missing. Not run yet: VM test 149.
+
+## Settings file notice
+
+When `compositor.toml` cannot be used, or entries were left out, or the shell's `desktop.toml` cannot be used, a
+notification says which file and why, with "Open the file". It goes by itself once the file is right. The compositor writes
+`zohara-settings-notice-$WAYLAND_DISPLAY`. Not run yet: VM test 150.
+
+## USB drives
+
+A drive or memory card that is plugged in gets a notification with Open and Eject. The same is in a panel, from the desktop's
+menu or from quick settings while a drive is in (`zohara-shell --toggle drives`; `drives` in `[shortcuts]`). Eject closes
+every volume first, then switches the drive off, and says when it can be pulled out. Needs `udisks2`. Not run yet: VM
+test 151; not tried with a real drive.
+
+Limits: nothing is opened by itself; an encrypted volume must be unlocked in the file manager; a drive pulled out without
+Eject brings no warning.
+
 ## Screens
 
 Screens may be plugged and unplugged while running. Without anything asked they stand side by side, left to right in
@@ -538,7 +589,7 @@ panel is named for tests by `ZOHARA_TEST_PANEL` (for example `Virtual-1` in the 
 ## Settings
 
 `~/.config/zohara/compositor.toml` is read at the start and again within a second of being changed. Everything in it is
-optional. A file with a mistake is reported in the log and the settings in use stay.
+optional. A file with a mistake is reported in the log and on the screen, and the settings in use stay (see "Settings file notice").
 
 ```toml
 [display]
@@ -546,6 +597,13 @@ scale = 1.25                   # 1 to 3 in steps of 0.25
 
 [appearance]
 wallpaper = "/home/me/Pictures/sea.jpg"   # PNG, JPEG or a Plasma wallpaper folder
+wallpaper_fit = "fill"         # or "fit", "stretch", "center", "tile"
+wallpaper_colour = "#102030"   # where the picture does not reach
+
+[wallpapers."HDMI-A-1"]        # for one screen, by connector or "Make Model Serial"; what is left out is as above
+picture = "/home/me/Pictures/hills.png"
+fit = "fit"
+colour = "#000000"
 
 [keyboard]
 layout = "us,pk"
@@ -605,7 +663,7 @@ terminal = "Super+T"
 close = ["Alt+F4", "Super+Q"]
 ```
 
-Actions: `terminal`, `close`, `maximise`, `lower`, `minimise`, `fullscreen`, `next-window`, `next-program-window` (Alt+`), `screenshot`, `snap-left`, `snap-right`, `lock`, `window-menu`, `keep-above`, `keep-below`, `next-layout`, `volume-up`, `volume-down`, `volume-mute`, `mic-mute`, `brightness-up`, `brightness-down`, `quick-settings`, `notifications`, `clipboard`, `emoji`, `power-menu`, `last-desktop` (Super+BackSpace), `maximise-vertical` (Super+Alt+Up), `maximise-horizontal` (Super+Alt+Right), `snap-layouts` (Super+Z).
+Actions: `terminal`, `close`, `maximise`, `lower`, `minimise`, `fullscreen`, `next-window`, `next-program-window` (Alt+`), `screenshot`, `snap-left`, `snap-right`, `lock`, `window-menu`, `keep-above`, `keep-below`, `next-layout`, `volume-up`, `volume-down`, `volume-mute`, `mic-mute`, `brightness-up`, `brightness-down`, `quick-settings`, `notifications`, `clipboard`, `emoji`, `power-menu`, `last-desktop` (Super+BackSpace), `maximise-vertical` (Super+Alt+Up), `maximise-horizontal` (Super+Alt+Right), `snap-layouts` (Super+Z), `shortcuts` (Super+/), `drives` and `wallpaper` (these two have no keys of their own).
 Hiding the pointer is a `[mouse]` setting only (`touchpad` refuses it): `hide_after = 30` hides it after that many seconds
 without a movement (1 to 86400; 0, the default, never), `hide_while_typing = true` hides it while keys are pressed. It comes
 back at the first movement, click or scroll; a touch does not bring it back. Hiding only changes the drawing: the pointer

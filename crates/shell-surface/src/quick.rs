@@ -266,6 +266,9 @@ fn airplane_on(began: bool, wifi: Option<bool>, bluetooth: Option<bool>) -> Opti
     (wifi.is_some() || bluetooth.is_some()).then(|| began && wifi != Some(true) && bluetooth != Some(true))
 }
 
+/// Whether there is a drive, and what the button does.
+type Drives = (Rc<dyn Fn() -> bool>, Rc<dyn Fn()>);
+
 pub struct QuickSettings {
     win: ApplicationWindow,
     card: GtkBox,
@@ -294,6 +297,8 @@ pub struct QuickSettings {
     /// The camera button was pressed: its choices are shown.
     shot_choices: Cell<bool>,
     on_delay: RefCell<Option<Rc<dyn Fn(u8)>>>,
+    /// Whether a USB drive is plugged in, and what shows them: the button at the foot.
+    drives: RefCell<Option<Drives>>,
     /// What the sound page showed last (see `sound_key`): it is drawn again only when that changes.
     sound_key: RefCell<String>,
     /// The network page shows the hotspot's password: the person asked for it.
@@ -399,6 +404,7 @@ impl QuickSettings {
             drawn: RefCell::default(),
             shot_choices: Cell::new(false),
             on_delay: RefCell::default(),
+            drives: RefCell::default(),
             sound_key: RefCell::default(),
             access_key: RefCell::default(),
             reveal: Cell::new(false),
@@ -1026,6 +1032,21 @@ impl QuickSettings {
         });
         foot.append(&edit);
         foot.append(&battery);
+        // there only while a drive is plugged in
+        let drives = Button::from_icon_name("drive-removable-media-symbolic");
+        drives.set_tooltip_text(Some("USB drives"));
+        drives.set_widget_name("qs-drives");
+        drives.set_visible(false);
+        let weak = Rc::downgrade(self);
+        drives.connect_clicked(move |_| {
+            let Some(this) = weak.upgrade() else { return };
+            this.close();
+            let show = this.drives.borrow().as_ref().map(|(_, show)| Rc::clone(show));
+            if let Some(show) = show {
+                show();
+            }
+        });
+        foot.append(&drives);
         let shot = Button::from_icon_name("camera-photo-symbolic");
         shot.set_tooltip_text(Some("Screenshot"));
         let weak = Rc::downgrade(self);
@@ -1058,11 +1079,14 @@ impl QuickSettings {
             }
         });
         foot.append(&settings);
+        let weak = Rc::downgrade(self);
         let update: sheet::Update = Box::new(move |now: &Now| {
             let text = now.battery.map(|b| {
                 format!("Battery {}%{}", b.percent, if b.charging { ", charging" } else { "" })
             });
             battery.set_text(text.as_deref().unwrap_or_default());
+            let any = weak.upgrade().is_some_and(|this| this.drives.borrow().as_ref().is_some_and(|(any, _)| any()));
+            drives.set_visible(any);
         });
         (foot.upcast(), update)
     }
@@ -1117,6 +1141,11 @@ impl QuickSettings {
     /// Called with the seconds when a delayed screenshot is asked for: the count on the screen.
     pub fn set_on_delay(&self, count: Rc<dyn Fn(u8)>) {
         *self.on_delay.borrow_mut() = Some(count);
+    }
+
+    /// The button for the USB drives: whether there is one, and what it opens.
+    pub fn set_drives(&self, any: Rc<dyn Fn() -> bool>, show: Rc<dyn Fn()>) {
+        *self.drives.borrow_mut() = Some((any, show));
     }
 
     fn tile(

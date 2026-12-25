@@ -351,6 +351,79 @@ pub fn set_animations(on: bool) -> bool {
     send(if on { "animations on" } else { "animations off" })
 }
 
+/// What the compositor says about its settings file; empty while all of it is used
+/// (`shell_model::settings_notice::parse` reads it). None when there is no compositor to say so.
+pub fn settings_notice() -> Option<String> {
+    fs::read_to_string(runtime_file("zohara-settings-notice")?).ok()
+}
+
+/// The shortcuts in use, as the compositor lists them (`shell_model::shortcuts::parse` reads it).
+pub fn shortcuts() -> Option<String> {
+    fs::read_to_string(runtime_file("zohara-shortcuts")?).ok()
+}
+
+/// The ways a wallpaper can lie on the screen: the compositor's word, and what the wallpaper window says.
+pub const WALLPAPER_FITS: [(&str, &str); 5] = [
+    ("fill", "Fill the screen"),
+    ("fit", "Fit inside the screen"),
+    ("stretch", "Stretch"),
+    ("center", "Center"),
+    ("tile", "Tile"),
+];
+
+/// What one screen shows now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wallpaper {
+    /// Its connector.
+    pub screen: String,
+    /// The place of its way to lie in `WALLPAPER_FITS`.
+    pub fit: usize,
+    pub picture: String,
+}
+
+/// What the screens show, as the compositor last wrote it. Empty when there is no wallpaper, or no compositor.
+pub fn wallpapers() -> Vec<Wallpaper> {
+    runtime_file("zohara-wallpaper").and_then(|file| fs::read_to_string(file).ok()).map(|text| parse_wallpapers(&text)).unwrap_or_default()
+}
+
+/// The file's text: a line a screen, its connector, the word for how it lies and the picture, with a tab between.
+fn parse_wallpapers(text: &str) -> Vec<Wallpaper> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let (screen, fit, picture) = (parts.next()?, parts.next()?, parts.next()?);
+            let fit = WALLPAPER_FITS.iter().position(|(word, _)| *word == fit)?;
+            (!screen.is_empty() && !picture.is_empty()).then(|| Wallpaper { screen: screen.to_owned(), fit, picture: picture.to_owned() })
+        })
+        .collect()
+}
+
+/// Asks the compositor for another wallpaper on one screen (its connector) or on every one (`None`). What is left out
+/// stays as it is. False when it cannot be told.
+pub fn set_wallpaper(screen: Option<&str>, fit: Option<&str>, picture: Option<&Path>) -> bool {
+    wallpaper_line(screen, fit, picture).is_some_and(|line| send(&line))
+}
+
+/// Takes the wallpaper of the settings file again. False when it cannot be told.
+pub fn reset_wallpaper() -> bool {
+    send("wallpaper reset")
+}
+
+/// `wallpaper SCREEN FIT PATH`, as the compositor's `wallpaper_choice::Ask` reads it. None for what cannot be said in
+/// one line.
+fn wallpaper_line(screen: Option<&str>, fit: Option<&str>, picture: Option<&Path>) -> Option<String> {
+    let screen = screen.unwrap_or("*");
+    let fit = fit.unwrap_or("-");
+    let picture = match picture {
+        Some(path) => path.to_str()?,
+        None => "",
+    };
+    let odd = |text: &str| text.chars().any(char::is_control);
+    let known = fit == "-" || WALLPAPER_FITS.iter().any(|(word, _)| *word == fit);
+    let bad = screen.is_empty() || screen.contains(' ') || odd(screen) || odd(picture) || !(picture.is_empty() || picture.starts_with('/'));
+    (known && !bad).then(|| format!("wallpaper {screen} {fit} {picture}"))
+}
+
 /// The keyboard layouts in use: how many there are, the mark for the one in use (two letters) and its full name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyboardLayout {
@@ -394,6 +467,23 @@ mod tests {
         assert_eq!(named(dir, "zohara-control", "wayland-1"), want);
         assert_eq!(named(dir, "zohara-control", "/run/user/1000/wayland-1"), want);
         assert_eq!(named(dir, "zohara-control", ""), None);
+    }
+
+    #[test]
+    fn what_the_screens_show_is_read() {
+        let got = parse_wallpapers("DP-1\ttile\t/a b.png\nbad line\nDP-2\tsideways\t/a.png\n");
+        assert_eq!(got, [Wallpaper { screen: "DP-1".into(), fit: 4, picture: "/a b.png".into() }]);
+    }
+
+    #[test]
+    fn a_wallpaper_is_asked_for_in_one_line() {
+        let sea = Path::new("/home/a/My Pictures/sea.jpg");
+        assert_eq!(wallpaper_line(None, None, Some(sea)).as_deref(), Some("wallpaper * - /home/a/My Pictures/sea.jpg"));
+        assert_eq!(wallpaper_line(Some("DP-1"), Some("tile"), None).as_deref(), Some("wallpaper DP-1 tile "));
+        assert_eq!(wallpaper_line(Some("D P"), None, Some(sea)), None);
+        assert_eq!(wallpaper_line(None, Some("sideways"), None), None);
+        assert_eq!(wallpaper_line(None, None, Some(Path::new("sea.jpg"))), None);
+        assert_eq!(wallpaper_line(None, None, Some(Path::new("/a\nb.jpg"))), None);
     }
 
     #[test]
