@@ -10,12 +10,17 @@ use std::{
 use shell_services::system::{self, SINK, SOURCE};
 
 /// What to show on the screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Level {
     pub kind: Kind,
     pub percent: u8,
     pub muted: bool,
+    /// The output the volume is of, as a person calls it: the notice says which one is meant.
+    pub output: Option<String>,
 }
+
+/// Longest output name the notice shows; a name from a device is cut, never drawn whole.
+const OUTPUT_CHARS: usize = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -28,7 +33,7 @@ pub enum Kind {
 
 impl Level {
     /// The picture that goes with it, by its name in the icon theme.
-    pub fn icon(self) -> &'static str {
+    pub fn icon(&self) -> &'static str {
         match self.kind {
             Kind::Brightness => "display-brightness-symbolic",
             Kind::Desktop => "view-grid-symbolic",
@@ -41,14 +46,18 @@ impl Level {
         }
     }
 
-    pub fn to_line(self) -> String {
+    pub fn to_line(&self) -> String {
         let kind = match self.kind {
             Kind::Volume => "volume",
             Kind::Mic => "mic",
             Kind::Brightness => "brightness",
             Kind::Desktop => "desktop",
         };
-        format!("osd {kind} {} {}", self.percent, u8::from(self.muted))
+        let line = format!("osd {kind} {} {}", self.percent, u8::from(self.muted));
+        match self.output.as_deref().map(output_text).filter(|t| !t.is_empty()) {
+            Some(name) => format!("{line} {name}"),
+            None => line,
+        }
     }
 
     pub fn from_line(line: &str) -> Option<Self> {
@@ -65,12 +74,29 @@ impl Level {
         };
         let percent: u8 = words.next()?.parse().ok()?;
         let muted = words.next()? == "1";
+        // what is left is the output's name, for the volume only
+        let rest = words.collect::<Vec<_>>().join(" ");
+        let output = (kind == Kind::Volume)
+            .then(|| output_text(&rest))
+            .filter(|t| !t.is_empty());
         (percent <= 100).then_some(Self {
             kind,
             percent,
             muted,
+            output,
         })
     }
+}
+
+/// An output's name made safe for the line and the notice: no control characters, at most `OUTPUT_CHARS`.
+fn output_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(OUTPUT_CHARS)
+        .collect()
 }
 
 fn change(what: &str) -> Option<Level> {
@@ -79,6 +105,7 @@ fn change(what: &str) -> Option<Level> {
             kind,
             percent,
             muted,
+            output: None,
         })
     };
     if let Some(number) = what.strip_prefix("desktop-") {
@@ -87,6 +114,7 @@ fn change(what: &str) -> Option<Level> {
             kind: Kind::Desktop,
             percent: number.parse().ok().filter(|n| (1..=9).contains(n))?,
             muted: false,
+            output: None,
         });
     }
     let done = match what {
@@ -100,6 +128,7 @@ fn change(what: &str) -> Option<Level> {
                 kind: Kind::Brightness,
                 percent: system::step_brightness(what == "brightness-up")?,
                 muted: false,
+                output: None,
             });
         }
         _ => false,
@@ -110,7 +139,11 @@ fn change(what: &str) -> Option<Level> {
     if what == "mic-mute" {
         sound(Kind::Mic, SOURCE)
     } else {
-        sound(Kind::Volume, SINK)
+        // the notice names the output the volume is of
+        sound(Kind::Volume, SINK).map(|level| Level {
+            output: system::default_output_name(),
+            ..level
+        })
     }
 }
 
@@ -243,15 +276,52 @@ pub enum Notice {
     Layout(String),
     /// The desktop now shown, by its name.
     Desktop(String),
+    /// The modifiers sticky keys holds, in the order of `HELD`: for each, None when it does not, else whether it is
+    /// locked. All None takes the notice away.
+    Held([Option<bool>; 4]),
+}
+
+/// The words the compositor uses for the modifiers sticky keys holds, and the names shown.
+const HELD: [(&str, &str); 4] = [("shift", "Shift"), ("ctrl", "Ctrl"), ("alt", "Alt"), ("super", "Super")];
+
+/// `shift ctrl-locked`, or `none`. Anything else is not a notice.
+fn held_from(words: &[&str]) -> Option<[Option<bool>; 4]> {
+    let mut held = [None; 4];
+    if words == ["none"] {
+        return Some(held);
+    }
+    if words.is_empty() {
+        return None;
+    }
+    for word in words {
+        let (name, locked) = word.strip_suffix("-locked").map_or((*word, false), |name| (name, true));
+        held[HELD.iter().position(|(w, _)| *w == name)?] = Some(locked);
+    }
+    Some(held)
+}
+
+fn held_words(held: [Option<bool>; 4]) -> String {
+    let words: Vec<String> = held
+        .iter()
+        .zip(HELD)
+        .filter_map(|(state, (word, _))| state.map(|locked| format!("{word}{}", if locked { "-locked" } else { "" })))
+        .collect();
+    if words.is_empty() { "none".to_owned() } else { words.join(" ") }
 }
 
 impl Notice {
-    /// From the words after `--notice`: `caps on`, `num off`, `layout English (US)`, `desktop Work`.
+    /// From the words after `--notice`: `caps on`, `num off`, `layout English (US)`, `desktop Work`,
+    /// `held shift ctrl-locked`.
     pub fn from_args(words: &[String]) -> Option<Self> {
         if let Some(kind @ ("layout" | "desktop")) = words.first().map(String::as_str) {
             let name = words[1..].join(" ");
             let name = name.trim().to_owned();
             return (!name.is_empty()).then(|| if kind == "layout" { Self::Layout(name) } else { Self::Desktop(name) });
+        }
+        if let Some((first, rest)) = words.split_first()
+            && first == "held"
+        {
+            return held_from(&rest.iter().map(String::as_str).collect::<Vec<_>>()).map(Self::Held);
         }
         let [kind, state] = words else { return None };
         let on = match state.as_str() {
@@ -272,6 +342,7 @@ impl Notice {
             Self::NumLock(on) => format!("notice num {}", u8::from(*on)),
             Self::Layout(name) => format!("notice layout {name}"),
             Self::Desktop(name) => format!("notice desktop {name}"),
+            Self::Held(held) => format!("notice held {}", held_words(*held)),
         }
     }
 
@@ -285,6 +356,9 @@ impl Notice {
         let mut words = line.split_whitespace();
         if words.next()? != "notice" {
             return None;
+        }
+        if let Some(rest) = line.strip_prefix("notice held ") {
+            return held_from(&rest.split_whitespace().collect::<Vec<_>>()).map(Self::Held);
         }
         let kind = words.next()?;
         let on = match words.next()? {
@@ -317,6 +391,14 @@ impl Notice {
             Self::NumLock(on) => format!("Num Lock {}", state(*on)),
             Self::Layout(name) => format!("Keyboard: {name}"),
             Self::Desktop(name) => name.clone(),
+            Self::Held(held) => {
+                let names: Vec<String> = held
+                    .iter()
+                    .zip(HELD)
+                    .filter_map(|(state, (_, name))| state.map(|locked| format!("{name}{}", if locked { " (locked)" } else { "" })))
+                    .collect();
+                format!("Held: {}", names.join(", "))
+            }
         }
     }
 }
@@ -420,10 +502,28 @@ mod tests {
             kind: Kind::Mic,
             percent: 30,
             muted: true,
+            output: None,
         };
         assert_eq!(Level::from_line(&level.to_line()), Some(level));
         assert_eq!(Level::from_line("osd volume 200 0"), None);
         assert_eq!(Level::from_line("quit"), None);
+    }
+
+    #[test]
+    fn a_volume_notice_names_its_output_and_a_hostile_name_is_cut() {
+        let speakers = Level {
+            kind: Kind::Volume,
+            percent: 40,
+            muted: false,
+            output: Some("Built-in Audio, Speakers".to_owned()),
+        };
+        assert_eq!(speakers.to_line(), "osd volume 40 0 Built-in Audio, Speakers");
+        assert_eq!(Level::from_line(&speakers.to_line()), Some(speakers));
+        let long = format!("osd volume 10 1 {}\u{7}", "n".repeat(300));
+        let cut = Level::from_line(&long).expect("a level");
+        assert_eq!(cut.output.as_ref().map(|s| s.chars().count()), Some(OUTPUT_CHARS));
+        let mic = Level::from_line("osd mic 10 0 Some Mic").expect("a level");
+        assert!(mic.output.is_none(), "only the volume has a name");
     }
 
     #[test]
@@ -492,6 +592,13 @@ mod tests {
         assert_eq!(Notice::from_args(&words("desktop")), None);
         assert_eq!(Notice::from_line(&work.to_line()), Some(work.clone()));
         assert_eq!(Notice::from_line("notice desktop "), None);
+        let held = Notice::Held([Some(false), Some(true), None, None]);
+        assert_eq!(Notice::from_args(&words("held shift ctrl-locked")), Some(held.clone()));
+        assert_eq!(Notice::from_line(&held.to_line()), Some(held.clone()));
+        assert_eq!(held.text(), "Held: Shift, Ctrl (locked)");
+        assert_eq!(Notice::from_line("notice held none"), Some(Notice::Held([None; 4])));
+        assert_eq!(Notice::from_args(&words("held")), None);
+        assert_eq!(Notice::from_args(&words("held shift password")), None);
         assert_eq!(work.text(), "Work");
         assert_eq!(work.icon(), "view-grid-symbolic");
     }

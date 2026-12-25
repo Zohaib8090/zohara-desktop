@@ -7,6 +7,8 @@ pub mod clipboard;
 pub mod emoji;
 pub mod marks;
 pub mod preset;
+pub mod quick_tiles;
+pub mod quiet;
 pub mod screenshot;
 pub mod taskbar;
 pub mod thumbs;
@@ -95,6 +97,9 @@ pub struct WindowInfo {
     pub active: bool,
     pub minimized: bool,
     pub maximized: bool,
+    /// Fills its whole screen, over the bars. False where the compositor does not say.
+    #[serde(default)]
+    pub fullscreen: bool,
 }
 
 /// Workspace / virtual desktop state.

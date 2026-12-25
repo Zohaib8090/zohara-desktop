@@ -6,5 +6,7 @@ pub mod control;
 pub mod gpu;
 pub mod launcher;
 pub mod media;
+pub mod network;
 pub mod shot;
 pub mod system;
+pub mod tiles;

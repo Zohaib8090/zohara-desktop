@@ -418,17 +418,22 @@ fn main() {
             let on = Rc::clone(&sounds_on);
             let pacer = RefCell::new(notifications::sound::Pacer::default());
             center.set_sound(Rc::new(move |cue| {
+                // do not disturb is already looked at: critical ones and priority programs come through it
                 if on.get()
-                    && !shell_services::system::quiet()
                     && pacer.borrow_mut().allow(std::time::Instant::now())
                 {
                     sound_player::play(cue);
                 }
             }));
         }
+        center.set_quiet_source(Rc::new(shell_services::system::quiet));
+        // the schedule of do not disturb, and whether a full-screen window turns it on
+        let quiet_rules = Rc::new(std::cell::Cell::new((Default::default(), true)));
         let notice_settings = {
             let (center, ui) = (Rc::clone(&center), Rc::clone(&notices));
+            let rules = Rc::clone(&quiet_rules);
             move |set: &shell_model::preset::NoticeConfig| {
+                rules.set((set.schedule(), set.quiet_fullscreen));
                 center.set_usual(Duration::from_secs(set.popup_seconds.into()));
                 ui.set_hide_when_locked(set.hide_when_locked);
             }
@@ -562,11 +567,20 @@ fn main() {
             let mgr_poll = Rc::clone(&mgr);
             type WinSig = Vec<(String, String)>;
             let last_sig: Rc<RefCell<WinSig>> = Rc::new(RefCell::new(Vec::new()));
+            let quiet_rules = Rc::clone(&quiet_rules);
             glib::timeout_add_local(Duration::from_millis(100), move || {
                 while rx_events.try_recv().is_ok() {}
                 let now = ad_poll.borrow().snapshot();
                 mgr_poll.borrow().set_desktops(now.workspaces);
                 let wins = now.windows;
+                // full screen on the screen in use: the window that is in use fills its screen
+                let fullscreen = wins.iter().any(|w| w.active && w.fullscreen && !w.minimized);
+                let (schedule, quiet_fullscreen): (shell_model::quiet::Schedule, bool) = quiet_rules.get();
+                let minute = glib::DateTime::now_local()
+                    .map_or(0, |t| (t.hour() * 60 + t.minute()).unsigned_abs() as u16);
+                shell_services::system::set_quiet_automatic(shell_model::quiet::automatic(
+                    schedule, minute, fullscreen, quiet_fullscreen,
+                ));
                 let sig: WinSig = wins
                     .iter()
                     .map(|w| (w.id.0.clone(), w.title.clone()))
@@ -764,7 +778,11 @@ fn main() {
                     }
                     // Caps Lock and Num Lock named on the screen
                     if let Some(notice) = system::Notice::from_line(line) {
-                        osd.show_text(notice.icon(), &notice.text());
+                        match notice {
+                            system::Notice::Held(held) if held == [None; 4] => osd.hide_held(),
+                            system::Notice::Held(_) => osd.show_held(notice.icon(), &notice.text()),
+                            _ => osd.show_text(notice.icon(), &notice.text()),
+                        }
                         if let Some(log) = &log {
                             log(&notice.to_line());
                         }
@@ -813,7 +831,7 @@ fn main() {
                     if level.kind == system::Kind::Desktop {
                         osd.show_text(level.icon(), &format!("Desktop {}", level.percent));
                     } else {
-                        osd.show(level.icon(), level.percent);
+                        osd.show_with_output(level.icon(), level.percent, level.output.as_deref());
                     }
                     if let Some(log) = &log {
                         log(&level.to_line());
