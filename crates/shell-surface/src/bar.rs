@@ -14,7 +14,7 @@ use gtk4_layer_shell::{Edge as LayerEdge, Layer, LayerShell};
 use shell_adapter::AppsService;
 use shell_model::marks::TaskMarks;
 use shell_model::preset::{
-    BarAlign, BarConfig, BarLength, BarScreen, BarVisibility, Edge, LookConfig, PART_NAMES,
+    BarAlign, BarConfig, BarLength, BarScreen, BarVisibility, Edge, LookConfig, PART_NAMES, with_drive_button,
 };
 
 use crate::apply_kwin_blur;
@@ -88,6 +88,8 @@ pub struct SurfaceManager {
     notifications: Option<NotificationsHook>,
     /// What the Wi-Fi, sound and battery button does.
     quick_settings: Option<Rc<dyn Fn()>>,
+    /// What a click on the clock does: the card with the month and the focus timer.
+    clock_card: Option<Rc<dyn Fn()>>,
     /// Set while something (the Start menu) needs the hiding bars to stay.
     held: Rc<Cell<bool>>,
     /// The size of all text, as a factor of the usual one.
@@ -145,6 +147,7 @@ impl SurfaceManager {
             apps: None,
             notifications: None,
             quick_settings: None,
+            clock_card: None,
             held: Rc::new(Cell::new(false)),
             text: 1.0,
         }));
@@ -224,6 +227,12 @@ impl SurfaceManager {
     /// Wire the Wi-Fi, sound and battery button.
     pub fn set_quick_settings(&mut self, click: Rc<dyn Fn()>) {
         self.quick_settings = Some(click);
+        self.rebuild();
+    }
+
+    /// Wire the clock: a click opens its card.
+    pub fn set_clock_card(&mut self, click: Rc<dyn Fn()>) {
+        self.clock_card = Some(click);
         self.rebuild();
     }
 
@@ -356,11 +365,12 @@ impl SurfaceManager {
             on_notifications_click: self.notifications.as_ref().map(|n| Rc::clone(&n.0)),
             notification_count: self.notifications.as_ref().map(|n| Rc::clone(&n.1)),
             on_quick_settings_click: self.quick_settings.clone(),
+            on_clock_click: self.clock_card.clone(),
             ..Default::default()
         };
 
         let mut new_active = Vec::new();
-        for cfg in &self.bars {
+        for cfg in &with_drive_button(&self.bars) {
             let cfg = &grown_bar(cfg, self.text);
             match cfg.screen {
                 BarScreen::Primary => {
@@ -484,12 +494,11 @@ fn bar_css(look: &LookConfig, bars: &[BarConfig]) -> String {
          window.zohara-bar button:hover {{ background: rgba(127, 127, 127, 0.28); }} \
          window.zohara-bar button.zohara-launcher-btn {{ padding: 2px 15px; }} \
          window.zohara-bar .zohara-part-launcher-button {{ font-size: 15pt; }} \
+         window.zohara-bar .zohara-part-clock {{ padding: 0 10px; }} \
+         window.vertical.zohara-bar .zohara-part-clock {{ padding: 0; }} \
          window.vertical button {{ padding: 2px; }} \
          window.vertical button.zohara-launcher-btn {{ padding: 2px; }} \
          window.zohara-autohide-trigger {{ background-color: rgba(0, 0, 0, 0.01); }} \
-         popover.zohara-calendar > contents, popover.zohara-calendar > arrow, \
-         popover.zohara-calendar calendar {{ background-color: rgb({r}, {g}, {b}); color: {text}; \
-           border-color: rgba(127, 127, 127, 0.35); }} \
          popover.zohara-task-popover > contents, popover.zohara-task-popover > arrow {{ \
            background-color: rgb({r}, {g}, {b}); color: {text}; border-color: rgba(127, 127, 127, 0.35); }}"
     );

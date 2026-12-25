@@ -3,10 +3,12 @@
 pub mod apps;
 pub mod child_env;
 pub mod control;
+pub mod focus;
 pub mod gpu;
 pub mod launcher;
 pub mod media;
 pub mod network;
+pub mod privacy;
 pub mod osk_shape;
 pub mod shot;
 pub mod system;

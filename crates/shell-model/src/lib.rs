@@ -3,17 +3,23 @@
 
 pub mod bluez;
 pub mod calc;
+pub mod calendar;
+pub mod colour_pick;
 pub mod lock_notes;
 pub mod clipboard;
 pub mod emoji;
+pub mod focus;
 pub mod marks;
+pub mod markup;
 pub mod osk;
 pub mod osk_auto;
 pub mod osk_shape;
 pub mod polkit;
 pub mod preset;
+pub mod privacy;
 pub mod quick_tiles;
 pub mod quiet;
+pub mod removable;
 pub mod screenshot;
 pub mod taskbar;
 pub mod thumbs;
@@ -253,6 +259,7 @@ mod tests {
             },
             PartSpec::Media { show_art: true },
             PartSpec::Notifications { show_count: true },
+            PartSpec::Drives,
             PartSpec::Workspaces { show_names: true },
             PartSpec::WindowTitle {
                 max_chars: Some(40),
@@ -278,7 +285,7 @@ mod tests {
                 show_memory: true,
             },
         ];
-        assert_eq!(all_parts.len(), 24);
+        assert_eq!(all_parts.len(), 25);
 
         let preset = Preset {
             schema: 1,
@@ -339,6 +346,6 @@ mod tests {
 
         assert_eq!(preset.schema, 1);
         assert_eq!(preset.bar.len(), 1);
-        assert_eq!(preset.bar[0].part.len(), 24);
+        assert_eq!(preset.bar[0].part.len(), 25);
     }
 }

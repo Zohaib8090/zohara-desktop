@@ -20,6 +20,8 @@ pub mod guard;
 pub mod nm_bus;
 pub mod polkit_bus;
 pub mod thumbs_bus;
+pub mod udisks_bus;
+mod drives;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -66,6 +68,8 @@ pub struct PartContext {
     pub on_notifications_click: Option<Rc<dyn Fn()>>,
     /// Opens or closes quick settings.
     pub on_quick_settings_click: Option<Rc<dyn Fn()>>,
+    /// Opens or closes the clock's card (the month and the focus timer).
+    pub on_clock_click: Option<Rc<dyn Fn()>>,
     /// How many notifications are kept.
     pub notification_count: Option<Rc<Cell<usize>>>,
     /// The room across the bar, in points; icons are never larger, so the bar keeps its thickness. 0 = unknown.
@@ -136,9 +140,13 @@ pub fn build_part_full(
 /// Build a GTK4 widget for `spec` using a full `PartContext`.
 pub fn build_part_with_context(spec: &PartSpec, ctx: &PartContext) -> Widget {
     let widget = match spec {
-        PartSpec::Clock { use_24h, zones, .. } => {
-            build_clock(*use_24h, zones, ctx.fixed_clock.as_deref(), ctx.vertical)
-        }
+        PartSpec::Clock { use_24h, zones, .. } => build_clock(
+            *use_24h,
+            zones,
+            ctx.fixed_clock.as_deref(),
+            ctx.vertical,
+            ctx.on_clock_click.clone(),
+        ),
         PartSpec::LauncherButton { icon } => build_launcher_button(icon.as_deref(), ctx),
         PartSpec::Tasks { group, pinned, thumbnails } => build_task_list(ctx, *group, pinned, *thumbnails),
         PartSpec::Workspaces { .. } => build_workspaces(ctx),
@@ -149,6 +157,7 @@ pub fn build_part_with_context(spec: &PartSpec, ctx: &PartContext) -> Widget {
         PartSpec::Tray { max_visible } => tray::build(*max_visible, ctx),
         PartSpec::Island { .. } => build_island(ctx),
         PartSpec::Notifications { show_count } => build_notifications(*show_count, ctx),
+        PartSpec::Drives => drives::build(ctx),
         PartSpec::QuickSettings { .. } => status::build(status::Shown::all(), ctx),
         PartSpec::Volume { .. } => status::build(status::Shown::volume(), ctx),
         PartSpec::Network { .. } => status::build(status::Shown::network(), ctx),
@@ -196,7 +205,13 @@ fn trigger_animation_burst(widget: &impl IsA<Widget>, tag: &'static str, on_even
 }
 
 /// Clock: label showing current time (or fixed test string in `--test-mode`).
-fn build_clock(use_24h: bool, zones: &[String], fixed: Option<&str>, vertical: bool) -> Widget {
+fn build_clock(
+    use_24h: bool,
+    zones: &[String],
+    fixed: Option<&str>,
+    vertical: bool,
+    on_click: Option<Rc<dyn Fn()>>,
+) -> Widget {
     let label = Label::new(None);
     label.add_css_class("zohara-clock");
     label.set_justify(gtk4::Justification::Center);
@@ -204,7 +219,11 @@ fn build_clock(use_24h: bool, zones: &[String], fixed: Option<&str>, vertical: b
     let even = gtk4::pango::AttrList::new();
     even.insert(gtk4::pango::AttrFontFeatures::new("tnum=1"));
     label.set_attributes(Some(&even));
-    calendar_on_click(&label);
+    if let Some(click) = on_click {
+        let gesture = gtk4::GestureClick::new();
+        gesture.connect_released(move |_, _, _, _| click());
+        label.add_controller(gesture);
+    }
     label.set_tooltip_text(Some(&clock_tip(zones, use_24h)));
 
     if let Some(fixed_text) = fixed {
@@ -224,7 +243,7 @@ fn build_clock(use_24h: bool, zones: &[String], fixed: Option<&str>, vertical: b
     let now = glib::DateTime::now_local()
         .unwrap_or_else(|_| glib::DateTime::from_unix_local(0).expect("epoch is valid"));
     if let Ok(text) = now.format(fmt) {
-        label.set_text(&text);
+        label.set_text(&clock_text(&text, vertical));
     }
 
     // Tick every second; the tooltip follows the date at midnight.
@@ -237,7 +256,7 @@ fn build_clock(use_24h: bool, zones: &[String], fixed: Option<&str>, vertical: b
         let now = glib::DateTime::now_local()
             .unwrap_or_else(|_| glib::DateTime::from_unix_local(0).expect("epoch is valid"));
         if let Ok(text) = now.format(fmt) {
-            lbl.set_text(&text);
+            lbl.set_text(&clock_text(&text, vertical));
         }
         let tip = clock_tip(&zones, use_24h);
         if lbl.tooltip_text().as_deref() != Some(tip.as_str()) {
@@ -295,31 +314,13 @@ fn zone_line(name: &str, use_24h: bool) -> Option<String> {
     Some(format!("{name}: {time}"))
 }
 
-/// A click on the clock opens this month, a second one (or a click elsewhere) closes it.
-fn calendar_on_click(label: &Label) {
-    let calendar = gtk4::Calendar::new();
-    let popover = gtk4::Popover::new();
-    popover.add_css_class("zohara-calendar");
-    popover.set_child(Some(&calendar));
-    popover.set_parent(label);
-    let click = gtk4::GestureClick::new();
-    {
-        let popover = popover.clone();
-        click.connect_released(move |_, _, _, _| {
-            if popover.is_visible() {
-                popover.popdown();
-                return;
-            }
-            // always today's month first, whatever was looked at before
-            if let Ok(now) = glib::DateTime::now_local() {
-                calendar.select_day(&now);
-            }
-            popover.popup();
-        });
+/// The clock's text: the time, and the minutes left of a focus run beside it (under it, shorter, on a side bar).
+fn clock_text(time: &str, vertical: bool) -> String {
+    match shell_services::focus::seconds_left() {
+        Some(left) if vertical => format!("{time}\n{}m", left.div_ceil(60)),
+        Some(left) => format!("{time}  {}", shell_model::focus::minutes_text(left)),
+        None => time.to_string(),
     }
-    label.add_controller(click);
-    // the popover is not the label's child to GTK, so it is let go of here
-    label.connect_destroy(move |_| popover.unparent());
 }
 
 /// Launcher button: a button that toggles the Start menu. Shows the preset's icon, else a grid sign.

@@ -16,6 +16,7 @@
 //!                            quick settings' accessibility page), notifications, clipboard, emoji, power-menu or
 //!                            keyboard (the compositor's keys use it), then leaves. close-pickers closes the pickers
 //!                            when the screen locks.
+//!   --pick-colour            Asks the compositor to open the colour picker (Super+Shift+C does the same), then leaves.
 //!   --notice <caps|num> <on|off>
 //!                            Names Caps Lock or Num Lock on the screen (the compositor uses it), then leaves.
 //!   --ctl-fifo <path>        Named pipe accepting: apply <file>, undo, dump-geometry <file>, open, close, toggle,
@@ -130,6 +131,7 @@ fn fallback_preset() -> Preset {
                 PartSpec::Tray { max_visible: None },
                 PartSpec::QuickSettings { compact: false },
                 PartSpec::Notifications { show_count: true },
+                PartSpec::Drives,
                 PartSpec::KeyboardLayout,
                 PartSpec::Clock {
                     show_date: false,
@@ -259,6 +261,10 @@ fn main() {
             .filter(|n| (1..=9).contains(n))
             .is_some_and(system::taskbar_key);
         std::process::exit(i32::from(!done));
+    }
+    // the colour picker is the compositor's: it is asked for it, and tells the running shell what was picked
+    if args.iter().any(|a| a == "--pick-colour") {
+        std::process::exit(i32::from(!shell_services::control::pick_colour()));
     }
     // a key that opens or closes a part of the running shell: start-menu, quick-settings, notifications
     if let Some(at) = args.iter().position(|a| a == "--toggle") {
@@ -465,6 +471,22 @@ fn main() {
                 .set_quick_settings(Rc::new(move || quick.toggle()));
         }
 
+        // a click on the clock: the month and the focus timer
+        let clock_card = shell_surface::ClockCard::new(
+            app,
+            &initial_preset.look,
+            first_edge(&initial_preset),
+            cb.clone(),
+        );
+        {
+            let clock_card = Rc::clone(&clock_card);
+            mgr.borrow_mut()
+                .set_clock_card(Rc::new(move || clock_card.toggle()));
+        }
+
+        // the microphone, camera and screen signs when the bar's own may be covered
+        let privacy_dot = shell_surface::PrivacyDot::new(app, &initial_preset.bar, cb.clone());
+
         // the card after a screenshot
         let shots = shell_surface::ShotCard::new(
             app,
@@ -585,6 +607,7 @@ fn main() {
             type WinSig = Vec<(String, String)>;
             let last_sig: Rc<RefCell<WinSig>> = Rc::new(RefCell::new(Vec::new()));
             let quiet_rules = Rc::clone(&quiet_rules);
+            let privacy_dot = Rc::clone(&privacy_dot);
             glib::timeout_add_local(Duration::from_millis(100), move || {
                 while rx_events.try_recv().is_ok() {}
                 let now = ad_poll.borrow().snapshot();
@@ -592,6 +615,8 @@ fn main() {
                 let wins = now.windows;
                 // full screen on the screen in use: the window that is in use fills its screen
                 let fullscreen = wins.iter().any(|w| w.active && w.fullscreen && !w.minimized);
+                // any full-screen window, in use or not, may cover a bar and its signs
+                privacy_dot.set_fullscreen(wins.iter().any(|w| w.fullscreen && !w.minimized));
                 let (schedule, quiet_fullscreen): (shell_model::quiet::Schedule, bool) = quiet_rules.get();
                 let minute = glib::DateTime::now_local()
                     .map_or(0, |t| (t.hour() * 60 + t.minute()).unsigned_abs() as u16);
@@ -659,6 +684,8 @@ fn main() {
             let quick_u = Rc::clone(&quick);
             let clips_u = Rc::clone(&clips);
             let emoji_u = Rc::clone(&emoji);
+            let clock_u = Rc::clone(&clock_card);
+            let privacy_u = Rc::clone(&privacy_dot);
             let power_u = Rc::clone(&power);
             let shots_u = Rc::clone(&shots);
             let sounds_u = Rc::clone(&sounds_on);
@@ -671,6 +698,8 @@ fn main() {
                 shots_u.apply(&p.look, first_edge(p));
                 clips_u.apply(&p.look, first_edge(p));
                 emoji_u.apply(&p.look);
+                clock_u.apply(&p.look, first_edge(p));
+                privacy_u.set_bars(&p.bar);
                 apps_u.set_gpu_preferences(p.gpu.apps.clone());
                 sounds_u.set(p.sounds.notifications);
                 mgr_u.borrow_mut().update(p.bar.clone(), p.look.clone());
@@ -787,6 +816,27 @@ fn main() {
                         } else if let Some(log) = &log {
                             log("shot:refused");
                         }
+                        continue;
+                    }
+                    // a colour picked on the screen: from the compositor alone too, as it goes on the clipboard
+                    if let Some((colour, form)) = shell_model::colour_pick::from_line(line) {
+                        if sender.is_none() || sender != compositor || shell_services::control::locked() {
+                            if let Some(log) = &log {
+                                log("colour:refused");
+                            }
+                            continue;
+                        }
+                        let text = colour.text(form);
+                        let notice = shell_model::colour_pick::notice(form, colour);
+                        let (osd, log) = (Rc::clone(&osd), log.clone());
+                        glib::spawn_future_local(async move {
+                            let done = gtk4::gio::spawn_blocking(move || shell_services::shot::copy_text(&text)).await.unwrap_or(false);
+                            let notice = if done { notice } else { "The colour could not be put on the clipboard.".to_owned() };
+                            osd.show_text("color-select-symbolic", &notice);
+                            if let Some(log) = &log {
+                                log(&format!("colour:{notice}"));
+                            }
+                        });
                         continue;
                     }
                     // a program of the taskbar, by its place (Super+Alt+N)
