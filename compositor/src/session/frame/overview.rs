@@ -776,7 +776,7 @@ pub fn miniature(tile: Rect, area: Rect, band: Band) -> (Point<i32, Logical>, f6
 
 /// A window drawn with its geometry's corner at `corner` and `by` times its size, at the end of `out`. It is dark in a
 /// capture when it is kept out of captures.
-fn small_window<R>(renderer: &mut R, screen: &Screen, window: &Window, corner: Point<f64, Logical>, from: Point<i32, Logical>, by: f64, out: &mut Drawn<R>)
+pub(super) fn small_window<R>(renderer: &mut R, screen: &Screen, window: &Window, corner: Point<f64, Logical>, from: Point<i32, Logical>, by: f64, out: &mut Drawn<R>)
 where
     R: crate::render::rounded::Shade + ImportAll + ImportMem,
     R::TextureId: Clone + Send + 'static,
