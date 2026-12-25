@@ -7,12 +7,13 @@ use smithay::{
     desktop::Window,
     wayland::shell::wlr_layer::Layer,
     backend::input::{
-        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyState,
+        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, InputTime, KeyState, TouchSlot,
         KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent, Switch, SwitchState, SwitchToggleEvent, TouchEvent,
         GestureBeginEvent, GestureEndEvent, GesturePinchUpdateEvent as _, GestureSwipeUpdateEvent as _,
+        Device as _, DeviceCapability,
     },
     input::{
-        keyboard::{FilterResult, Keysym, ModifiersState, keysyms as xkb},
+        keyboard::{FilterResult, Keycode, Keysym, ModifiersState, keysyms as xkb},
         pointer::{AxisFrame, ButtonEvent, GestureHoldBeginEvent as HoldBegin, GestureHoldEndEvent as HoldEnd,
             GesturePinchBeginEvent as PinchBegin, GesturePinchEndEvent as PinchEnd, GesturePinchUpdateEvent as PinchUpdate,
             GestureSwipeBeginEvent as SwipeBegin, GestureSwipeEndEvent as SwipeEnd, GestureSwipeUpdateEvent as SwipeUpdate,
@@ -43,6 +44,8 @@ enum Shortcut {
     Do(Action),
     /// The release of a key that was a shortcut.
     Nothing,
+    /// A number pad key with mouse keys on.
+    Pad(u32, crate::access::Mouse),
     /// A key for the open window menu.
     Menu(crate::frame::MenuKey),
     /// A key for the window being moved or resized.
@@ -89,21 +92,40 @@ impl State {
         crate::screens::desktop_point(turn, at, panel.to_f64()) + bounds.loc.to_f64()
     }
 
+    /// The corner of the view and the zoom, when `output` is the screen the magnifier magnifies: the one its view is
+    /// on, or nearest to.
+    pub fn magnified(&self, output: &smithay::output::Output) -> Option<(Point<f64, Logical>, f64)> {
+        let reduced = !self.access.magnifier_smooth || !self.animations_on();
+        let (centre, factor) = self.magnifier.view(std::time::Instant::now(), reduced)?;
+        let outputs: Vec<_> = self.space.outputs().filter_map(|o| Some((o, self.space.output_geometry(o)?.to_f64()))).collect();
+        let areas: Vec<_> = outputs.iter().map(|(_, a)| *a).collect();
+        let (on, area) = outputs.get(crate::magnify::nearest(&areas, centre)?)?;
+        (*on == output).then(|| (crate::magnify::view_loc(*area, centre, factor), factor))
+    }
+
+    /// Where a finger that touched `at` on the screen is on the desktop, when the magnifier shows that screen larger: the
+    /// finger is on the picture, which shows what lies `1 / zoom` as far from the view's corner. A mouse or a tablet
+    /// moves the pointer to the point itself, which the view keeps where it is (`magnify::view_loc`).
+    fn through_magnifier(&self, at: Point<f64, Logical>) -> Point<f64, Logical> {
+        let output = self.space.outputs().find(|o| self.space.output_geometry(o).is_some_and(|g| g.to_f64().contains(at)));
+        let Some((output, area)) = output.and_then(|o| Some((o, self.space.output_geometry(o)?.to_f64()))) else { return at };
+        self.magnified(output).map_or(at, |(view, factor)| crate::magnify::behind(view, at - area.loc, factor))
+    }
+
     /// Where a finger is on the desktop. A touch screen lies on one screen, when it can be told which: its points are
     /// taken onto that screen, through its turn. Otherwise it covers the whole desktop, as other absolute devices do.
     pub fn touch_location<B: InputBackend, E: AbsolutePositionEvent<B>>(&self, event: &E) -> Point<f64, Logical> {
         #[cfg(feature = "drm")]
         {
-            use smithay::backend::input::Device;
             let screen = self.touched_screen(&event.device().id());
             if let Some((output, geo)) = screen.and_then(|o| Some((o.clone(), self.space.output_geometry(&o)?))) {
                 let turn = output.current_transform();
                 let panel = turn.transform_size(geo.size);
                 let at = event.position_transformed(panel);
-                return crate::screens::desktop_point(turn, at, panel.to_f64()) + geo.loc.to_f64();
+                return self.through_magnifier(crate::screens::desktop_point(turn, at, panel.to_f64()) + geo.loc.to_f64());
             }
         }
-        self.absolute_location(event)
+        self.through_magnifier(self.absolute_location(event))
     }
 
     /// The pointer moved by the person or a device: at an edge shared with another screen it may be held back
@@ -143,13 +165,24 @@ impl State {
             pointer.frame(self);
             return;
         }
+        // only a real movement takes the magnifier's view: the pointer is also "moved" where it stands, after a panel closes
+        let moved = location != self.pointer_location;
         self.pointer_location = location;
+        if moved {
+            self.magnifier.follow(location);
+        }
         self.overview_motion(location);
         if let Some(icon) = self.drag_icon.as_mut().filter(|i| i.finger.is_none()) {
             icon.at = location;
         }
         let under = self.surface_under(location);
         let pointer = self.seat.get_pointer().unwrap();
+        // a shake of the pointer finds it; a drag (a window dragged, shaken by its own rule) is not counted
+        if !self.access.shake_pointer || pointer.is_grabbed() || self.buttons_down > 0 || self.lock.locked {
+            self.pointer_shake.clear();
+        } else if self.pointer_shake.push(std::time::Instant::now(), location.x) {
+            self.locate.shook(std::time::Instant::now());
+        }
         pointer.motion(self, under, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time });
         pointer.frame(self);
         self.start_pointer_hold();
@@ -197,266 +230,29 @@ impl State {
         ) {
             self.pointer_used();
         }
+        // a key, a click, a finger or an unplugged device ends a swipe of ours
+        if matches!(&event, InputEvent::Keyboard { event } if event.state() == KeyState::Pressed)
+            || matches!(&event, InputEvent::PointerButton { event } if event.state() == ButtonState::Pressed)
+            || matches!(event, InputEvent::TouchDown { .. } | InputEvent::DeviceRemoved { .. })
+        {
+            self.break_swipe();
+        }
+        if let InputEvent::DeviceRemoved { device } = &event {
+            self.forget_gesture_device(&device.id());
+            // a mouse unplugged has nothing to do with a finger on the screen
+            if device.has_capability(DeviceCapability::Touch) {
+                self.gesture.edge = None;
+            }
+        }
         match event {
             InputEvent::Keyboard { event } => {
-                let serial = SERIAL_COUNTER.next_serial();
-                let key_state = event.state();
-                if key_state == KeyState::Pressed {
+                if event.state() == KeyState::Pressed {
                     self.key_pressed_for_pointer();
                 }
-                let keyboard = self.seat.get_keyboard().unwrap();
-                let code = event.key_code();
-                self.restore_keymap();
-                // an input method may have taken hold of the keyboard again since the screen locked
-                if self.lock.locked && keyboard.is_grabbed() {
-                    keyboard.unset_grab(self);
-                }
-                // Super let go alone opens the start menu; the key itself still goes to the program as before
-                let mut super_alone = false;
-                // the switcher is switched to when the key that held it open is let go
-                let mut switched = false;
-                // a key that closes the snap layouts panel drops it inside the filter; the pointer is told after it
-                let layouts_open = self.layouts.is_some();
-                let shortcut = keyboard.input::<Shortcut, _>(self, code, key_state, serial, Event::time(&event), |state, mods, handle| {
-                    state.shift_held = mods.shift;
-                    let key = handle.modified_sym();
-                    if key.raw() == xkb::KEY_Super_L || key.raw() == xkb::KEY_Super_R {
-                        if key_state == KeyState::Pressed {
-                            state.super_alone.press();
-                        } else if state.super_alone.release() && !state.lock.locked && !state.shortcuts_inhibited() && state.overview.is_none() {
-                            super_alone = true;
-                        }
-                    } else if key_state == KeyState::Pressed {
-                        state.super_alone.spoil();
-                    }
-                    if key_state != KeyState::Pressed {
-                        // the key itself still goes to the program, which saw it go down
-                        if state.switcher.as_ref().is_some_and(|s| s.holds(key.raw())) {
-                            switched = true;
-                            return FilterResult::Forward;
-                        }
-                        return if state.suppressed_keys.remove(&code) { FilterResult::Intercept(Shortcut::Nothing) } else { FilterResult::Forward };
-                    }
-                    let sym = handle.modified_sym();
-                    // the letter on the key without Shift or Caps Lock
-                    let plain = handle.raw_latin_sym_or_raw_current_sym().unwrap_or(sym);
-                    // a window picked for force close: Escape gives the pick up, and that key goes no further
-                    if state.close_pick && !state.lock.locked && sym == Keysym::Escape {
-                        state.end_close_pick();
-                        state.suppressed_keys.insert(code);
-                        return FilterResult::Intercept(Shortcut::Nothing);
-                    }
-                    // these two are always there, whatever the settings say
-                    // while locked only the consoles stay: everything else is for the lock program
-                    // (ending the session shows nothing, and is the way out when no lock program is left)
-                    let locked = state.lock.locked;
-                    // a program with the shortcuts off gets every key, except the console keys, Ctrl+Alt (quit) and the
-                    // key that locks; Super+Escape gives them back
-                    let console_key = (xkb::KEY_XF86Switch_VT_1..=xkb::KEY_XF86Switch_VT_12).contains(&sym.raw());
-                    let kept = crate::protocols::always_ours(console_key, mods.ctrl && mods.alt, state.config.action_for(mods, plain));
-                    // not while the overview is open: nothing is typed into a program then
-                    if !kept && state.overview.is_none() && state.shortcuts_inhibited() {
-                        if crate::protocols::gives_back(sym == Keysym::Escape, mods.logo) {
-                            state.give_back_shortcuts();
-                            state.suppressed_keys.insert(code);
-                            return FilterResult::Intercept(Shortcut::Nothing);
-                        }
-                        return FilterResult::Forward;
-                    }
-                    // while a part of the screen is being chosen nothing is typed; Escape gives up
-                    if state.pick.is_some() && !sym.is_modifier_key() {
-                        if sym == Keysym::Escape {
-                            state.end_pick();
-                        }
-                        state.suppressed_keys.insert(code);
-                        return FilterResult::Intercept(Shortcut::Nothing);
-                    }
-                    // an open window menu takes the keys meant for programs
-                    if let Some(key) = state.window_menu.is_some().then(|| crate::frame::MenuKey::of(sym)).flatten() {
-                        if !mods.ctrl && !mods.alt && !mods.logo {
-                            state.suppressed_keys.insert(code);
-                            return FilterResult::Intercept(Shortcut::Menu(key));
-                        }
-                    }
-                    // the arrows, Enter and Escape of a window being moved or resized from the keyboard
-                    if let Some(key) = state.key_move.is_some().then(|| crate::keymove::Key::of(sym, mods.ctrl)).flatten() {
-                        if !mods.alt && !mods.logo {
-                            state.suppressed_keys.insert(code);
-                            return FilterResult::Intercept(Shortcut::Arrange(key));
-                        }
-                    }
-                    // the overview takes the keys: the arrows and Tab move the mark, Return and Delete act on it, and Escape or
-                    // Super+W leaves it. No other key goes to a program; a shortcut that is an action leaves it and goes on
-                    let pass = (xkb::KEY_XF86Switch_VT_1..=xkb::KEY_XF86Switch_VT_12).contains(&sym.raw()) || (mods.ctrl && mods.alt && sym == Keysym::BackSpace);
-                    if state.overview.is_some() && !pass && !sym.is_modifier_key() {
-                        state.suppressed_keys.insert(code);
-                        let action = state.config.action_for(mods, plain).or_else(|| state.config.action_for(mods, sym));
-                        if action == Some(Action::Overview) {
-                            return FilterResult::Intercept(Shortcut::Overview(OverviewKey::Cancel));
-                        }
-                        if let Some(key) = OverviewKey::of(sym.raw(), mods.shift).filter(|_| !mods.ctrl && !mods.alt && !mods.logo) {
-                            return FilterResult::Intercept(Shortcut::Overview(key));
-                        }
-                        // a desktop's name being typed takes the letters
-                        if let Some(c) = sym.key_char().filter(|_| !mods.ctrl && !mods.alt && !mods.logo) {
-                            if state.overview_renaming() {
-                                return FilterResult::Intercept(Shortcut::Overview(OverviewKey::Text(c)));
-                            }
-                        }
-                        return FilterResult::Intercept(action.map_or(Shortcut::Nothing, |a| match a {
-                            // the switcher as ever, held open by its key
-                            Action::NextWindow => Shortcut::Open(Held::of(mods.alt, mods.logo), mods.shift),
-                            Action::NextProgramWindow => Shortcut::OpenProgram(Held::of(mods.alt, mods.logo), mods.shift),
-                            a => Shortcut::Do(a),
-                        }));
-                    }
-                    // the displays panel takes the keys as the switcher does; Super+P again gives up
-                    let console_keys = (xkb::KEY_XF86Switch_VT_1..=xkb::KEY_XF86Switch_VT_12).contains(&sym.raw()) || (mods.ctrl && mods.alt);
-                    if state.displays.is_some() && !console_keys && !sym.is_modifier_key() {
-                        state.suppressed_keys.insert(code);
-                        let unshifted = ModifiersState { shift: false, ..*mods };
-                        let again = || state.config.action_for(&unshifted, plain).filter(|a| *a == Action::Displays).map(|_| SwitcherKey::Cancel);
-                        let key = SwitcherKey::of(sym.raw(), mods.shift).or_else(again);
-                        return FilterResult::Intercept(key.map_or(Shortcut::Nothing, Shortcut::Display));
-                    }
-                    // the snap layouts panel takes the arrows, Tab, Enter and Escape; Super+Z again closes it; any other key
-                    // closes it and goes on as usual. One opened by resting the pointer takes no key from the program
-                    if state.layouts.is_some() && !console_keys && !sym.is_modifier_key() {
-                        let unshifted = ModifiersState { shift: false, ..*mods };
-                        let again = state.config.action_for(&unshifted, plain) == Some(Action::SnapLayouts);
-                        let by_key = state.layouts.as_ref().is_some_and(|p| p.by_key);
-                        let key = match again {
-                            true => Some(SwitcherKey::Cancel),
-                            false if !by_key => None,
-                            false => SwitcherKey::of(sym.raw(), mods.shift).filter(|k| *k != SwitcherKey::Close).filter(|_| !mods.ctrl && !mods.alt && !mods.logo),
-                        };
-                        match key {
-                            Some(key) => {
-                                state.suppressed_keys.insert(code);
-                                return FilterResult::Intercept(Shortcut::Layout(key));
-                            }
-                            None => {
-                                state.layouts = None;
-                                eprintln!("layouts: closed");
-                            }
-                        }
-                    }
-                    // an open switcher takes the keys: Tab and the arrows choose, Escape gives up, and no program gets
-                    // them. Ctrl+Alt combinations and the console keys still work as they do.
-                    let console = (xkb::KEY_XF86Switch_VT_1..=xkb::KEY_XF86Switch_VT_12).contains(&sym.raw()) || (mods.ctrl && mods.alt);
-                    // snap assist takes only its own keys; any other key or shortcut closes it, and goes on as usual
-                    // (Ctrl+Alt shortcuts and the console keys are "any other": they close it too)
-                    if state.switcher.as_ref().is_some_and(|s| s.snap_offer().is_some()) && !sym.is_modifier_key() {
-                        // Delete closes a window in the panel only; snap assist leaves it to the program
-                        let own = SwitcherKey::of(sym.raw(), mods.shift).filter(|_| !mods.ctrl && !mods.alt && !mods.logo).filter(|k| *k != SwitcherKey::Close);
-                        match own {
-                            Some(key) => {
-                                state.suppressed_keys.insert(code);
-                                return FilterResult::Intercept(Shortcut::Switcher(key));
-                            }
-                            None => state.close_snap_assist(),
-                        }
-                    }
-                    if state.switcher.is_some() && !console && !sym.is_modifier_key() {
-                        state.suppressed_keys.insert(code);
-                        // Alt+` again steps on, as Tab does
-                        let unshifted = ModifiersState { shift: false, ..*mods };
-                        let again = || state.config.action_for(&unshifted, plain).and_then(|a| SwitcherKey::again(a, mods.shift));
-                        let key = SwitcherKey::of(sym.raw(), mods.shift).or_else(again);
-                        return FilterResult::Intercept(key.map_or(Shortcut::Nothing, Shortcut::Switcher));
-                    }
-                    let action = if mods.ctrl && mods.alt && sym == Keysym::BackSpace && (!locked || state.lock_is_orphaned()) {
-                        Some(Shortcut::Quit)
-                    } else if (xkb::KEY_XF86Switch_VT_1..=xkb::KEY_XF86Switch_VT_12).contains(&sym.raw()) {
-                        Some(Shortcut::SwitchVt((sym.raw() - xkb::KEY_XF86Switch_VT_1 + 1) as i32))
-                    } else {
-                        let action = state.config.action_for(mods, plain).or_else(|| state.config.action_for(mods, sym));
-                        let held = Held::of(mods.alt, mods.logo);
-                        action.filter(|a| !locked || a.works_locked()).map(|a| match a {
-                            Action::NextWindow => Shortcut::Open(held, mods.shift),
-                            Action::NextProgramWindow => Shortcut::OpenProgram(held, mods.shift),
-                            _ => Shortcut::Do(a),
-                        })
-                    };
-                    match action {
-                        Some(action) => {
-                            state.suppressed_keys.insert(code);
-                            FilterResult::Intercept(action)
-                        }
-                        // other keys are not typed into the window behind a menu (modifiers are no harm)
-                        None if (state.window_menu.is_some() || state.key_move.is_some()) && !sym.is_modifier_key() => {
-                            state.suppressed_keys.insert(code);
-                            FilterResult::Intercept(Shortcut::Nothing)
-                        }
-                        None => FilterResult::Forward,
-                    }
-                });
-                // also when a key is let go: that is when Caps Lock and Num Lock go off
-                self.name_lock_keys();
-                if layouts_open && self.layouts.is_none() && !self.lock.locked {
-                    self.pointer_to(self.pointer_location, smithay::backend::input::InputTime::now());
-                }
-                if super_alone {
-                    self.close_snap_assist();
-                    self.act(Action::StartMenu);
-                }
-                if switched {
-                    self.finish_switcher();
-                }
-                match shortcut {
-                    Some(Shortcut::Quit) => self.loop_signal.stop(),
-                    Some(Shortcut::SwitchVt(n)) => {
-                        // the held keys are let go on the other console and never here
-                        self.close_switcher();
-                        self.close_overview();
-                        self.super_alone = Default::default();
-                        if let Some(change) = self.change_vt.as_mut() {
-                            change(n);
-                        }
-                    }
-                    Some(Shortcut::Do(action)) => {
-                        // a shortcut that acts leaves the overview; the volume, screen and picture keys do not
-                        if action != Action::Overview && action != Action::Screenshot && action.media().is_none() {
-                            self.close_overview();
-                        }
-                        // any other shortcut closes the menu first; its own shortcut closes it and stops there
-                        self.end_key_move(true);
-                        let had_menu = self.close_window_menu();
-                        if !(had_menu && action == Action::WindowMenu) {
-                            self.act(action);
-                        }
-                    }
-                    Some(Shortcut::Menu(key)) => self.window_menu_key(key),
-                    Some(Shortcut::Arrange(key)) => self.key_move_key(key),
-                    Some(Shortcut::Open(held, backward)) => {
-                        self.close_overview();
-                        self.open_switcher(held, backward);
-                    }
-                    Some(Shortcut::OpenProgram(held, backward)) => {
-                        self.close_overview();
-                        self.open_program_switcher(held, backward);
-                    }
-                    Some(Shortcut::Switcher(key)) => self.switcher_key(key),
-                    Some(Shortcut::Display(key)) => self.display_key(key),
-                    Some(Shortcut::Layout(key)) => self.layout_key(key),
-                    Some(Shortcut::Overview(key)) => self.overview_key(key),
-                    Some(Shortcut::Nothing) | None => {}
-                }
+                // the accessibility filters first; what passes them comes to `keyboard_key`
+                self.physical_key(event.key_code(), event.state(), Event::time(&event));
             }
-            InputEvent::PointerMotion { event } => {
-                // how far the mouse moved, also for a program that holds the pointer still
-                let under = self.surface_under(self.pointer_location);
-                let pointer = self.seat.get_pointer().unwrap();
-                pointer.relative_motion(self, under, &RelativeMotionEvent { delta: event.delta(), delta_unaccel: event.delta_unaccel(), time: event.time() });
-                let to = self.pointer_location + event.delta();
-                self.pointer_moved_to(to, event.time());
-                self.corner_motion(self.pointer_location);
-                self.hover_motion();
-                if self.pick.is_some() {
-                    self.pick_move(self.pointer_location, None);
-                    self.cursor_status = CursorImageStatus::Named(CursorIcon::Crosshair);
-                }
-            }
+            InputEvent::PointerMotion { event } => self.mouse_moved_by(event.delta(), event.delta_unaccel(), event.time()),
             InputEvent::PointerMotionAbsolute { event } => {
                 let to = self.absolute_location(&event);
                 self.pointer_moved_to(to, event.time());
@@ -467,108 +263,11 @@ impl State {
                     self.cursor_status = CursorImageStatus::Named(CursorIcon::Crosshair);
                 }
             }
-            InputEvent::PointerButton { event } => {
-                self.super_alone.spoil();
-                self.end_key_move(true);
-                let pointer = self.seat.get_pointer().unwrap();
-                let serial = SERIAL_COUNTER.next_serial();
-                let button_state = event.state();
-                let code = event.button_code();
-                match button_state {
-                    ButtonState::Pressed => self.buttons_down += 1,
-                    ButtonState::Released => self.buttons_down = self.buttons_down.saturating_sub(1),
-                }
-                // the overview takes the buttons while it is open: a click chooses, closes or moves, and one on nothing leaves it
-                if self.overview_button(code, button_state == ButtonState::Pressed) {
-                    return;
-                }
-                // a window picked for force close takes the buttons: no program hears them
-                if self.close_pick_button(code, button_state == ButtonState::Pressed) {
-                    return;
-                }
-                // the window switcher takes the clicks while it is open
-                if self.switcher_button(code, button_state == ButtonState::Pressed) {
-                    return;
-                }
-                // the displays panel takes the clicks while it is open
-                if self.display_button(code, button_state == ButtonState::Pressed) {
-                    return;
-                }
-                // the snap layouts panel takes its clicks; a click elsewhere closes it and counts as usual
-                if self.layout_button(code, button_state == ButtonState::Pressed) {
-                    return;
-                }
-                // choosing a part of the screen: the buttons are for that and reach no program
-                if self.pick.is_some() {
-                    match (button_state, code) {
-                        (ButtonState::Pressed, BTN_LEFT) => self.pick_begin(self.pointer_location, None),
-                        (ButtonState::Pressed, _) => self.end_pick(),
-                        (ButtonState::Released, BTN_LEFT) => self.pick_done(None),
-                        _ => {}
-                    }
-                    return;
-                }
-                let mut in_menu = false;
-                if button_state == ButtonState::Pressed {
-                    // what is under the pointer may have appeared or moved since the mouse last did, or the mouse may
-                    // not have moved at all yet
-                    if !pointer.is_grabbed() {
-                        self.pointer_to(self.pointer_location, event.time());
-                    }
-                    let at = self.pointer_location;
-                    // a press on the window menu is for it; one anywhere else closes it and counts as usual
-                    if self.window_menu.is_some() {
-                        in_menu = self.window_menu_press(at, None);
-                        if !in_menu {
-                            self.close_window_menu();
-                        }
-                    }
-                    // a press on anything but the menu or the window it hangs from closes the menu and counts as a
-                    // normal click there
-                    if !in_menu && self.menu_is_left(at) {
-                        self.dismiss_popups();
-                    }
-                    if !in_menu && !pointer.is_grabbed() {
-                        self.focus_at(at);
-                        let logo = self.seat.get_keyboard().is_some_and(|k| k.modifier_state().logo);
-                        if code == BTN_LEFT && !logo {
-                            if let Some((window, part)) = self.frame_at(at) {
-                                self.frame_press(window, part, at, None);
-                            }
-                        }
-                    }
-                }
-                // with Super held the press takes hold of the window, and its release is the hold's
-                let held = button_state == ButtonState::Pressed && !in_menu && !pointer.is_grabbed() && self.super_drag(code);
-                // a middle click on a maximise button stretches its window up and down, a right click across
-                let stretch = (button_state == ButtonState::Pressed && !in_menu && !pointer.is_grabbed() && (code == BTN_MIDDLE || code == BTN_RIGHT))
-                    .then(|| self.maximise_at(self.pointer_location))
-                    .flatten();
-                // the right button on a title bar opens its menu, but not on a maximise button
-                let open = (button_state == ButtonState::Pressed && code == BTN_RIGHT && !held && !in_menu && !pointer.is_grabbed())
-                    .then(|| self.title_at(self.pointer_location))
-                    .flatten()
-                    .filter(|_| stretch.is_none());
-                self.tell_modifiers();
-                pointer.button(self, &ButtonEvent { button: code, state: button_state, serial, time: event.time() });
-                pointer.frame(self);
-                if let Some(window) = open {
-                    self.open_window_menu(window, self.pointer_location);
-                }
-                if let Some(window) = stretch {
-                    let axis = if code == BTN_MIDDLE { Stretch::Vertical } else { Stretch::Horizontal };
-                    self.stretch_window(&window, axis);
-                }
-                if button_state == ButtonState::Released {
-                    self.window_menu_release(self.pointer_location, None);
-                    if code == BTN_LEFT {
-                        self.frame_release(None, self.pointer_location);
-                        self.frame_cursor();
-                    }
-                }
-            }
+            InputEvent::PointerButton { event } => self.pointer_button(event.button_code(), event.state(), event.time()),
             InputEvent::PointerAxis { event } => {
                 self.super_alone.spoil();
+                self.locate.ctrl.spoil();
+                self.keys_used();
                 let source = event.source();
                 // a finger on a touchpad scrolls with the touchpad's speed, a wheel or a mouse with the mouse's
                 let speed = if source == AxisSource::Finger { self.config.touchpad.scroll_speed } else { self.config.mouse.scroll_speed };
@@ -593,67 +292,18 @@ impl State {
                 pointer.frame(self);
             }
             InputEvent::TouchDown { event } => {
-                self.end_key_move(true);
+                self.keys_used();
                 let location = self.touch_location(&event);
-                if std::env::var_os("ZOHARA_DEBUG").is_some() {
-                    eprintln!("zohara-session: touch down at {location:?} (desktop {:?})", self.bounds());
-                }
-                if self.pick.is_some() {
-                    self.pick_begin(location, Some(event.slot()));
-                    return;
-                }
-                // the overview takes every finger: a tap does what a click does
-                if self.overview_touch(location) {
-                    return;
-                }
-                // a window picked for force close takes the finger
-                if self.close_pick_touch(location) {
-                    return;
-                }
-                // snap assist takes a tap on its panel; the program never hears of that finger
-                if self.switcher_touch(location) {
-                    return;
-                }
-                // the displays panel takes a finger on it, and any other while it is open
-                if self.display_touch(location) {
-                    return;
-                }
-                // and a tap on its panel
-                if self.layout_touch(location) {
-                    return;
-                }
-                // what is under the finger now: a window that this very tap brings back must not receive it
-                let first = !self.seat.get_touch().unwrap().is_grabbed();
-                // the window menu takes the first finger on it; a finger elsewhere closes it and counts as usual
-                let mut in_menu = false;
-                if first && self.window_menu.is_some() {
-                    in_menu = self.window_menu_press(location, Some(event.slot()));
-                    if !in_menu {
-                        self.close_window_menu();
-                    }
-                }
-                // a finger outside an open menu closes it
-                if first && self.popup_grab.is_some() && !self.surface_under(location).is_some_and(|(s, _)| self.in_popup(&s)) {
-                    self.dismiss_popups();
-                }
-                let under = self.surface_under(location);
-                // only the first finger moves the focus: later ones belong to the same gesture
-                if first && !in_menu && !self.seat.get_keyboard().unwrap().is_grabbed() {
-                    self.focus_at(location);
-                }
-                self.fingers.retain(|(slot, _)| *slot != event.slot());
-                self.fingers.push((event.slot(), location));
-                let touch = self.seat.get_touch().unwrap();
-                touch.down(self, under, &DownEvent { slot: event.slot(), location, serial: SERIAL_COUNTER.next_serial(), time: Event::time(&event) });
-                touch.frame(self);
-                if first && !in_menu {
-                    if let Some((window, part)) = self.frame_at(location) {
-                        self.frame_press(window, part, location, Some(event.slot()));
-                    }
+                let time = Event::time(&event);
+                if !self.edge_touch_down(event.slot(), location, time) {
+                    self.touch_down(event.slot(), location, time);
                 }
             }
             InputEvent::TouchMotion { event } => {
                 let location = self.touch_location(&event);
+                if self.edge_touch_motion(event.slot(), location, Event::time(&event)) {
+                    return;
+                }
                 if self.pick.is_some() {
                     self.pick_move(location, Some(event.slot()));
                     return;
@@ -672,6 +322,9 @@ impl State {
                 self.window_menu_motion(location);
             }
             InputEvent::TouchUp { event } => {
+                if self.edge_touch_up(event.slot()) {
+                    return;
+                }
                 if self.pick.is_some() {
                     self.pick_done(Some(event.slot()));
                     return;
@@ -684,8 +337,15 @@ impl State {
                 let touch = self.seat.get_touch().unwrap();
                 touch.up(self, &UpEvent { slot: event.slot(), serial: SERIAL_COUNTER.next_serial(), time: Event::time(&event) });
                 touch.frame(self);
+                // a tap is a click: it takes the latched modifiers
+                if self.fingers.is_empty() {
+                    self.click_done(Event::time(&event));
+                }
             }
-            InputEvent::TouchCancel { .. } => self.cancel_touches(),
+            InputEvent::TouchCancel { .. } => {
+                self.gesture.edge = None;
+                self.cancel_touches();
+            }
             InputEvent::TouchFrame { .. } => {
                 let touch = self.seat.get_touch().unwrap();
                 touch.frame(self);
@@ -702,14 +362,24 @@ impl State {
                 }
             }
             InputEvent::GestureSwipeBegin { event } => {
+                if self.swipe_begin(event.device().id(), event.fingers()) {
+                    return;
+                }
                 let pointer = self.seat.get_pointer().unwrap();
                 pointer.gesture_swipe_begin(self, &SwipeBegin { serial: SERIAL_COUNTER.next_serial(), time: event.time(), fingers: event.fingers() });
             }
             InputEvent::GestureSwipeUpdate { event } => {
+                let delta = event.delta();
+                if self.swipe_update(&event.device().id(), event.time().millis(), delta.x, delta.y) {
+                    return;
+                }
                 let pointer = self.seat.get_pointer().unwrap();
                 pointer.gesture_swipe_update(self, &SwipeUpdate { time: event.time(), delta: event.delta() });
             }
             InputEvent::GestureSwipeEnd { event } => {
+                if self.swipe_end(&event.device().id(), event.time().millis(), event.cancelled()) {
+                    return;
+                }
                 let pointer = self.seat.get_pointer().unwrap();
                 pointer.gesture_swipe_end(self, &SwipeEnd { serial: SERIAL_COUNTER.next_serial(), time: event.time(), cancelled: event.cancelled() });
             }
@@ -735,6 +405,466 @@ impl State {
                 pointer.gesture_hold_end(self, &HoldEnd { serial: SERIAL_COUNTER.next_serial(), time: event.time(), cancelled: event.cancelled() });
             }
             _ => {}
+        }
+    }
+
+    /// A key that passed the accessibility filters: the shortcuts, then the programs.
+    pub(crate) fn keyboard_key(&mut self, code: Keycode, key_state: KeyState, time: InputTime) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let keyboard = self.seat.get_keyboard().unwrap();
+        self.restore_keymap();
+        // an input method may have taken hold of the keyboard again since the screen locked
+        if self.lock.locked && keyboard.is_grabbed() {
+            keyboard.unset_grab(self);
+        }
+        // Super let go alone opens the start menu; the key itself still goes to the program as before
+        let mut super_alone = false;
+        // Ctrl let go alone rings the pointer
+        let mut ctrl_alone = false;
+        // the switcher is switched to when the key that held it open is let go
+        let mut switched = false;
+        // a key that closes the snap layouts panel drops it inside the filter; the pointer is told after it
+        let layouts_open = self.layouts.is_some();
+        let shortcut = keyboard.input::<Shortcut, _>(self, code, key_state, serial, time, |state, mods, handle| {
+            state.shift_held = mods.shift;
+            let key = handle.modified_sym();
+            if key.raw() == xkb::KEY_Control_L || key.raw() == xkb::KEY_Control_R {
+                if key_state == KeyState::Pressed {
+                    state.locate.ctrl.press();
+                } else if state.locate.ctrl.release() && state.access.locate_pointer && !state.lock.locked && !state.shortcuts_inhibited() {
+                    ctrl_alone = true;
+                }
+            } else if key_state == KeyState::Pressed {
+                state.locate.ctrl.spoil();
+            }
+            if key.raw() == xkb::KEY_Super_L || key.raw() == xkb::KEY_Super_R {
+                if key_state == KeyState::Pressed {
+                    state.super_alone.press();
+                } else if state.super_alone.release() && !state.lock.locked && !state.shortcuts_inhibited() && state.overview.is_none() {
+                    super_alone = true;
+                }
+            } else if key_state == KeyState::Pressed {
+                state.super_alone.spoil();
+            }
+            if key_state != KeyState::Pressed {
+                // the key itself still goes to the program, which saw it go down
+                if state.switcher.as_ref().is_some_and(|s| s.holds(key.raw())) {
+                    switched = true;
+                    return FilterResult::Forward;
+                }
+                return if state.suppressed_keys.remove(&code) { FilterResult::Intercept(Shortcut::Nothing) } else { FilterResult::Forward };
+            }
+            let sym = handle.modified_sym();
+            // the letter on the key without Shift or Caps Lock
+            let plain = handle.raw_latin_sym_or_raw_current_sym().unwrap_or(sym);
+            // a window picked for force close: Escape gives the pick up, and that key goes no further
+            if state.close_pick && !state.lock.locked && sym == Keysym::Escape {
+                state.end_close_pick();
+                state.suppressed_keys.insert(code);
+                return FilterResult::Intercept(Shortcut::Nothing);
+            }
+            // mouse keys: the number pad moves and clicks, also on the lock screen and over our panels. A key that is a
+            // shortcut stays one
+            if state.access.mouse_keys && !(mods.ctrl && mods.alt) {
+                if let Some(pad) = crate::access::mouse_key(sym.raw()) {
+                    if state.config.action_for(mods, plain).or_else(|| state.config.action_for(mods, sym)).is_none() {
+                        state.suppressed_keys.insert(code);
+                        return FilterResult::Intercept(Shortcut::Pad(code.raw(), pad));
+                    }
+                }
+            }
+            // these two are always there, whatever the settings say
+            // while locked only the consoles stay: everything else is for the lock program
+            // (ending the session shows nothing, and is the way out when no lock program is left)
+            let locked = state.lock.locked;
+            // a program with the shortcuts off gets every key, except the console keys, Ctrl+Alt (quit) and the
+            // key that locks; Super+Escape gives them back
+            let console_key = (xkb::KEY_XF86Switch_VT_1..=xkb::KEY_XF86Switch_VT_12).contains(&sym.raw());
+            let kept = crate::protocols::always_ours(console_key, mods.ctrl && mods.alt, state.config.action_for(mods, plain));
+            // not while the overview is open: nothing is typed into a program then
+            if !kept && state.overview.is_none() && state.shortcuts_inhibited() {
+                if crate::protocols::gives_back(sym == Keysym::Escape, mods.logo) {
+                    state.give_back_shortcuts();
+                    state.suppressed_keys.insert(code);
+                    return FilterResult::Intercept(Shortcut::Nothing);
+                }
+                return FilterResult::Forward;
+            }
+            // while a part of the screen is being chosen nothing is typed; Escape gives up
+            if state.pick.is_some() && !sym.is_modifier_key() {
+                if sym == Keysym::Escape {
+                    state.end_pick();
+                }
+                state.suppressed_keys.insert(code);
+                return FilterResult::Intercept(Shortcut::Nothing);
+            }
+            // an open window menu takes the keys meant for programs
+            if let Some(key) = state.window_menu.is_some().then(|| crate::frame::MenuKey::of(sym)).flatten() {
+                if !mods.ctrl && !mods.alt && !mods.logo {
+                    state.suppressed_keys.insert(code);
+                    return FilterResult::Intercept(Shortcut::Menu(key));
+                }
+            }
+            // the arrows, Enter and Escape of a window being moved or resized from the keyboard
+            if let Some(key) = state.key_move.is_some().then(|| crate::keymove::Key::of(sym, mods.ctrl)).flatten() {
+                if !mods.alt && !mods.logo {
+                    state.suppressed_keys.insert(code);
+                    return FilterResult::Intercept(Shortcut::Arrange(key));
+                }
+            }
+            // the overview takes the keys: the arrows and Tab move the mark, Return and Delete act on it, and Escape or
+            // Super+W leaves it. No other key goes to a program; a shortcut that is an action leaves it and goes on
+            let pass = (xkb::KEY_XF86Switch_VT_1..=xkb::KEY_XF86Switch_VT_12).contains(&sym.raw()) || (mods.ctrl && mods.alt && sym == Keysym::BackSpace);
+            if state.overview.is_some() && !pass && !sym.is_modifier_key() {
+                state.suppressed_keys.insert(code);
+                let action = state.config.action_for(mods, plain).or_else(|| state.config.action_for(mods, sym));
+                if action == Some(Action::Overview) {
+                    return FilterResult::Intercept(Shortcut::Overview(OverviewKey::Cancel));
+                }
+                if let Some(key) = OverviewKey::of(sym.raw(), mods.shift).filter(|_| !mods.ctrl && !mods.alt && !mods.logo) {
+                    return FilterResult::Intercept(Shortcut::Overview(key));
+                }
+                // a desktop's name being typed takes the letters
+                if let Some(c) = sym.key_char().filter(|_| !mods.ctrl && !mods.alt && !mods.logo) {
+                    if state.overview_renaming() {
+                        return FilterResult::Intercept(Shortcut::Overview(OverviewKey::Text(c)));
+                    }
+                }
+                return FilterResult::Intercept(action.map_or(Shortcut::Nothing, |a| match a {
+                    // the switcher as ever, held open by its key
+                    Action::NextWindow => Shortcut::Open(Held::of(mods.alt, mods.logo), mods.shift),
+                    Action::NextProgramWindow => Shortcut::OpenProgram(Held::of(mods.alt, mods.logo), mods.shift),
+                    a => Shortcut::Do(a),
+                }));
+            }
+            // the displays panel takes the keys as the switcher does; Super+P again gives up
+            let console_keys = (xkb::KEY_XF86Switch_VT_1..=xkb::KEY_XF86Switch_VT_12).contains(&sym.raw()) || (mods.ctrl && mods.alt);
+            if state.displays.is_some() && !console_keys && !sym.is_modifier_key() {
+                state.suppressed_keys.insert(code);
+                let unshifted = ModifiersState { shift: false, ..*mods };
+                let again = || state.config.action_for(&unshifted, plain).filter(|a| *a == Action::Displays).map(|_| SwitcherKey::Cancel);
+                let key = SwitcherKey::of(sym.raw(), mods.shift).or_else(again);
+                return FilterResult::Intercept(key.map_or(Shortcut::Nothing, Shortcut::Display));
+            }
+            // the snap layouts panel takes the arrows, Tab, Enter and Escape; Super+Z again closes it; any other key
+            // closes it and goes on as usual. One opened by resting the pointer takes no key from the program
+            if state.layouts.is_some() && !console_keys && !sym.is_modifier_key() {
+                let unshifted = ModifiersState { shift: false, ..*mods };
+                let again = state.config.action_for(&unshifted, plain) == Some(Action::SnapLayouts);
+                let by_key = state.layouts.as_ref().is_some_and(|p| p.by_key);
+                let key = match again {
+                    true => Some(SwitcherKey::Cancel),
+                    false if !by_key => None,
+                    false => SwitcherKey::of(sym.raw(), mods.shift).filter(|k| *k != SwitcherKey::Close).filter(|_| !mods.ctrl && !mods.alt && !mods.logo),
+                };
+                match key {
+                    Some(key) => {
+                        state.suppressed_keys.insert(code);
+                        return FilterResult::Intercept(Shortcut::Layout(key));
+                    }
+                    None => {
+                        state.layouts = None;
+                        eprintln!("layouts: closed");
+                    }
+                }
+            }
+            // an open switcher takes the keys: Tab and the arrows choose, Escape gives up, and no program gets
+            // them. Ctrl+Alt combinations and the console keys still work as they do.
+            let console = (xkb::KEY_XF86Switch_VT_1..=xkb::KEY_XF86Switch_VT_12).contains(&sym.raw()) || (mods.ctrl && mods.alt);
+            // snap assist takes only its own keys; any other key or shortcut closes it, and goes on as usual
+            // (Ctrl+Alt shortcuts and the console keys are "any other": they close it too)
+            if state.switcher.as_ref().is_some_and(|s| s.snap_offer().is_some()) && !sym.is_modifier_key() {
+                // Delete closes a window in the panel only; snap assist leaves it to the program
+                let own = SwitcherKey::of(sym.raw(), mods.shift).filter(|_| !mods.ctrl && !mods.alt && !mods.logo).filter(|k| *k != SwitcherKey::Close);
+                match own {
+                    Some(key) => {
+                        state.suppressed_keys.insert(code);
+                        return FilterResult::Intercept(Shortcut::Switcher(key));
+                    }
+                    None => state.close_snap_assist(),
+                }
+            }
+            if state.switcher.is_some() && !console && !sym.is_modifier_key() {
+                state.suppressed_keys.insert(code);
+                // Alt+` again steps on, as Tab does
+                let unshifted = ModifiersState { shift: false, ..*mods };
+                let again = || state.config.action_for(&unshifted, plain).and_then(|a| SwitcherKey::again(a, mods.shift));
+                let key = SwitcherKey::of(sym.raw(), mods.shift).or_else(again);
+                return FilterResult::Intercept(key.map_or(Shortcut::Nothing, Shortcut::Switcher));
+            }
+            let action = if mods.ctrl && mods.alt && sym == Keysym::BackSpace && (!locked || state.lock_is_orphaned()) {
+                Some(Shortcut::Quit)
+            } else if (xkb::KEY_XF86Switch_VT_1..=xkb::KEY_XF86Switch_VT_12).contains(&sym.raw()) {
+                Some(Shortcut::SwitchVt((sym.raw() - xkb::KEY_XF86Switch_VT_1 + 1) as i32))
+            } else {
+                let action = state.config.action_for(mods, plain).or_else(|| state.config.action_for(mods, sym));
+                let held = Held::of(mods.alt, mods.logo);
+                action.filter(|a| !locked || a.works_locked()).map(|a| match a {
+                    Action::NextWindow => Shortcut::Open(held, mods.shift),
+                    Action::NextProgramWindow => Shortcut::OpenProgram(held, mods.shift),
+                    _ => Shortcut::Do(a),
+                })
+            };
+            match action {
+                Some(action) => {
+                    state.suppressed_keys.insert(code);
+                    FilterResult::Intercept(action)
+                }
+                // other keys are not typed into the window behind a menu (modifiers are no harm)
+                None if (state.window_menu.is_some() || state.key_move.is_some()) && !sym.is_modifier_key() => {
+                    state.suppressed_keys.insert(code);
+                    FilterResult::Intercept(Shortcut::Nothing)
+                }
+                None => FilterResult::Forward,
+            }
+        });
+        // also when a key is let go: that is when Caps Lock and Num Lock go off
+        self.name_lock_keys();
+        if layouts_open && self.layouts.is_none() && !self.lock.locked {
+            self.pointer_to(self.pointer_location, smithay::backend::input::InputTime::now());
+        }
+        if ctrl_alone {
+            // hidden while typing or after a rest: it is shown, or the ring would close on nothing
+            self.pointer_used();
+            self.locate.start_closing(std::time::Instant::now());
+        }
+        if super_alone {
+            self.close_snap_assist();
+            self.act(Action::StartMenu);
+        }
+        if switched {
+            self.finish_switcher();
+        }
+        match shortcut {
+            Some(Shortcut::Quit) => self.loop_signal.stop(),
+            Some(Shortcut::SwitchVt(n)) => {
+                // the held keys are let go on the other console and never here
+                self.let_go_of_keys();
+                self.drop_gesture();
+                self.close_switcher();
+                self.close_overview();
+                self.super_alone = Default::default();
+                if let Some(change) = self.change_vt.as_mut() {
+                    change(n);
+                }
+            }
+            Some(Shortcut::Do(action)) => {
+                // a shortcut that acts leaves the overview; the volume, screen, picture and magnifier keys do not
+                if action != Action::Overview && action != Action::Screenshot && action.media().is_none() && !action.view_only() {
+                    self.close_overview();
+                }
+                // any other shortcut closes the menu first; its own shortcut closes it and stops there. The
+                // magnifier and the filter only change how things look: they are for reading what is open
+                if !action.view_only() {
+                    self.end_key_move(true);
+                }
+                let had_menu = !action.view_only() && self.close_window_menu();
+                if !(had_menu && action == Action::WindowMenu) {
+                    self.act(action);
+                }
+            }
+            Some(Shortcut::Menu(key)) => self.window_menu_key(key),
+            Some(Shortcut::Arrange(key)) => self.key_move_key(key),
+            Some(Shortcut::Open(held, backward)) => {
+                self.close_overview();
+                self.open_switcher(held, backward);
+            }
+            Some(Shortcut::OpenProgram(held, backward)) => {
+                self.close_overview();
+                self.open_program_switcher(held, backward);
+            }
+            Some(Shortcut::Switcher(key)) => self.switcher_key(key),
+            Some(Shortcut::Display(key)) => self.display_key(key),
+            Some(Shortcut::Layout(key)) => self.layout_key(key),
+            Some(Shortcut::Overview(key)) => self.overview_key(key),
+            Some(Shortcut::Pad(code, key)) => self.pad_key(code, key),
+            Some(Shortcut::Nothing) | None => {}
+        }
+    }
+
+    /// The pointer moved by this much: a mouse, a touchpad or mouse keys.
+    pub(crate) fn mouse_moved_by(&mut self, delta: Point<f64, Logical>, delta_unaccel: Point<f64, Logical>, time: InputTime) {
+        // how far the mouse moved, also for a program that holds the pointer still
+        let under = self.surface_under(self.pointer_location);
+        let pointer = self.seat.get_pointer().unwrap();
+        pointer.relative_motion(self, under, &RelativeMotionEvent { delta, delta_unaccel, time });
+        let to = self.pointer_location + delta;
+        self.pointer_moved_to(to, time);
+        self.corner_motion(self.pointer_location);
+        self.hover_motion();
+        if self.pick.is_some() {
+            self.pick_move(self.pointer_location, None);
+            self.cursor_status = CursorImageStatus::Named(CursorIcon::Crosshair);
+        }
+    }
+
+    /// A button of a mouse or of mouse keys, with what sticky keys holds for it.
+    pub(crate) fn pointer_button(&mut self, code: u32, button_state: ButtonState, time: InputTime) {
+        self.keys_used();
+        self.button_at_pointer(code, button_state, time);
+        if button_state == ButtonState::Released && self.buttons_down == 0 {
+            self.click_done(time);
+        }
+    }
+
+    fn button_at_pointer(&mut self, code: u32, button_state: ButtonState, time: InputTime) {
+        self.super_alone.spoil();
+        self.locate.ctrl.spoil();
+        self.end_key_move(true);
+        let pointer = self.seat.get_pointer().unwrap();
+        let serial = SERIAL_COUNTER.next_serial();
+        match button_state {
+            ButtonState::Pressed => self.buttons_down += 1,
+            ButtonState::Released => self.buttons_down = self.buttons_down.saturating_sub(1),
+        }
+        // the overview takes the buttons while it is open: a click chooses, closes or moves, and one on nothing leaves it
+        if self.overview_button(code, button_state == ButtonState::Pressed) {
+            return;
+        }
+        // a window picked for force close takes the buttons: no program hears them
+        if self.close_pick_button(code, button_state == ButtonState::Pressed) {
+            return;
+        }
+        // the window switcher takes the clicks while it is open
+        if self.switcher_button(code, button_state == ButtonState::Pressed) {
+            return;
+        }
+        // the displays panel takes the clicks while it is open
+        if self.display_button(code, button_state == ButtonState::Pressed) {
+            return;
+        }
+        // the snap layouts panel takes its clicks; a click elsewhere closes it and counts as usual
+        if self.layout_button(code, button_state == ButtonState::Pressed) {
+            return;
+        }
+        // choosing a part of the screen: the buttons are for that and reach no program
+        if self.pick.is_some() {
+            match (button_state, code) {
+                (ButtonState::Pressed, BTN_LEFT) => self.pick_begin(self.pointer_location, None),
+                (ButtonState::Pressed, _) => self.end_pick(),
+                (ButtonState::Released, BTN_LEFT) => self.pick_done(None),
+                _ => {}
+            }
+            return;
+        }
+        let mut in_menu = false;
+        if button_state == ButtonState::Pressed {
+            // what is under the pointer may have appeared or moved since the mouse last did, or the mouse may
+            // not have moved at all yet
+            if !pointer.is_grabbed() {
+                self.pointer_to(self.pointer_location, time);
+            }
+            let at = self.pointer_location;
+            // a press on the window menu is for it; one anywhere else closes it and counts as usual
+            if self.window_menu.is_some() {
+                in_menu = self.window_menu_press(at, None);
+                if !in_menu {
+                    self.close_window_menu();
+                }
+            }
+            // a press on anything but the menu or the window it hangs from closes the menu and counts as a
+            // normal click there
+            if !in_menu && self.menu_is_left(at) {
+                self.dismiss_popups();
+            }
+            if !in_menu && !pointer.is_grabbed() {
+                self.focus_at(at);
+                let logo = self.seat.get_keyboard().is_some_and(|k| k.modifier_state().logo);
+                if code == BTN_LEFT && !logo {
+                    if let Some((window, part)) = self.frame_at(at) {
+                        self.frame_press(window, part, at, None);
+                    }
+                }
+            }
+        }
+        // with Super held the press takes hold of the window, and its release is the hold's
+        let held = button_state == ButtonState::Pressed && !in_menu && !pointer.is_grabbed() && self.super_drag(code);
+        // a middle click on a maximise button stretches its window up and down, a right click across
+        let stretch = (button_state == ButtonState::Pressed && !in_menu && !pointer.is_grabbed() && (code == BTN_MIDDLE || code == BTN_RIGHT))
+            .then(|| self.maximise_at(self.pointer_location))
+            .flatten();
+        // the right button on a title bar opens its menu, but not on a maximise button
+        let open = (button_state == ButtonState::Pressed && code == BTN_RIGHT && !held && !in_menu && !pointer.is_grabbed())
+            .then(|| self.title_at(self.pointer_location))
+            .flatten()
+            .filter(|_| stretch.is_none());
+        self.tell_modifiers();
+        pointer.button(self, &ButtonEvent { button: code, state: button_state, serial, time: time });
+        pointer.frame(self);
+        if let Some(window) = open {
+            self.open_window_menu(window, self.pointer_location);
+        }
+        if let Some(window) = stretch {
+            let axis = if code == BTN_MIDDLE { Stretch::Vertical } else { Stretch::Horizontal };
+            self.stretch_window(&window, axis);
+        }
+        if button_state == ButtonState::Released {
+            self.window_menu_release(self.pointer_location, None);
+            if code == BTN_LEFT {
+                self.frame_release(None, self.pointer_location);
+                self.frame_cursor();
+            }
+        }
+    }
+
+    /// A finger put down, for whatever is under it.
+    pub(crate) fn touch_down(&mut self, slot: TouchSlot, location: Point<f64, Logical>, time: InputTime) {
+        self.end_key_move(true);
+        if std::env::var_os("ZOHARA_DEBUG").is_some() {
+            eprintln!("zohara-session: touch down at {location:?} (desktop {:?})", self.bounds());
+        }
+        if self.pick.is_some() {
+            self.pick_begin(location, Some(slot));
+            return;
+        }
+        // the overview takes every finger: a tap does what a click does
+        if self.overview_touch(location) {
+            return;
+        }
+        // a window picked for force close takes the finger
+        if self.close_pick_touch(location) {
+            return;
+        }
+        // snap assist takes a tap on its panel; the program never hears of that finger
+        if self.switcher_touch(location) {
+            return;
+        }
+        // the displays panel takes a finger on it, and any other while it is open
+        if self.display_touch(location) {
+            return;
+        }
+        // and a tap on its panel
+        if self.layout_touch(location) {
+            return;
+        }
+        // what is under the finger now: a window that this very tap brings back must not receive it
+        let first = !self.seat.get_touch().unwrap().is_grabbed();
+        // the window menu takes the first finger on it; a finger elsewhere closes it and counts as usual
+        let mut in_menu = false;
+        if first && self.window_menu.is_some() {
+            in_menu = self.window_menu_press(location, Some(slot));
+            if !in_menu {
+                self.close_window_menu();
+            }
+        }
+        // a finger outside an open menu closes it
+        if first && self.popup_grab.is_some() && !self.surface_under(location).is_some_and(|(s, _)| self.in_popup(&s)) {
+            self.dismiss_popups();
+        }
+        let under = self.surface_under(location);
+        self.fingers.retain(|(s, _)| *s != slot);
+        self.fingers.push((slot, location));
+        // only the first finger moves the focus: later ones belong to the same gesture
+        if first && !in_menu && !self.seat.get_keyboard().unwrap().is_grabbed() {
+            self.focus_at(location);
+        }
+        let touch = self.seat.get_touch().unwrap();
+        touch.down(self, under, &DownEvent { slot, location, serial: SERIAL_COUNTER.next_serial(), time });
+        touch.frame(self);
+        if first && !in_menu {
+            if let Some((window, part)) = self.frame_at(location) {
+                self.frame_press(window, part, location, Some(slot));
+            }
         }
     }
 
@@ -768,7 +898,7 @@ impl State {
         }
     }
 
-    fn act(&mut self, action: Action) {
+    pub(crate) fn act(&mut self, action: Action) {
         match action {
             Action::Lock => self.start_locker(),
             Action::NightLight => self.night_switched = Some(!self.night_wanted_now()),
@@ -791,6 +921,16 @@ impl State {
             Action::SnapLayouts => self.snap_layouts_by_key(),
             Action::Overview => self.toggle_overview(),
             Action::ForceClose => self.start_close_pick(),
+            Action::MagnifyIn => {
+                // the first step aims the view at the pointer; later steps keep it where it is
+                if !self.magnifier.on() {
+                    self.magnifier.follow(self.pointer_location);
+                }
+                self.magnifier.zoom_in();
+            }
+            Action::MagnifyOut => self.magnifier.zoom_out(),
+            Action::MagnifyReset => self.magnifier.reset(),
+            Action::ColourFilter => self.colour_filter.set(self.colour_filter.get().next()),
             Action::Terminal => {
                 let terminal = self.terminal();
                 self.spawn(&terminal);
