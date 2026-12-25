@@ -904,6 +904,8 @@ fn main() {
                         clips_keys.close();
                         emoji_keys.close();
                         power_keys.close();
+                        shortcuts_keys.close();
+                        drives_keys.close();
                         share_keys.tell(asked);
                         continue;
                     }
