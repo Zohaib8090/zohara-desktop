@@ -9,7 +9,7 @@
 use smithay::{
     backend::input::{Event, InputEvent, KeyState, KeyboardKeyEvent},
     desktop::{PopupKind, PopupManager},
-    input::keyboard::{FilterResult, KeymapFile, KeymapFileId, XkbConfig, xkb},
+    input::keyboard::{FilterResult, KeymapFile, KeymapFileId, Layout, XkbConfig, xkb},
     reexports::wayland_server::{Client, DisplayHandle, protocol::wl_surface::WlSurface},
     utils::{Logical, Rectangle, SERIAL_COUNTER},
     wayland::{
@@ -23,7 +23,7 @@ use smithay::{
     },
 };
 
-use crate::state::{ClientState, State};
+use crate::{config::Keyboard, state::{ClientState, State}};
 
 pub struct Typing {
     // kept so that what they announce stays announced
@@ -50,6 +50,33 @@ fn may_type(client: &Client) -> bool {
             std::env::var_os("ZOHARA_ALLOW_INPUT_METHOD").is_some_and(|v| v == "1"),
             client.get_data::<ClientState>().is_some_and(|c| c.input_method),
         )
+}
+
+/// The settings' keyboard as xkb takes it.
+fn layout_config(k: &Keyboard) -> XkbConfig<'_> {
+    // an empty layout means the system's own (XKB_DEFAULT_LAYOUT)
+    XkbConfig { layout: &k.layout, variant: &k.variant, options: (!k.options.is_empty()).then(|| k.options.clone()), ..Default::default() }
+}
+
+/// The bit of Num Lock in the keymap these settings give. None when the keymap has no Num Lock.
+fn num_lock_bit(k: &Keyboard) -> Option<u32> {
+    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let c = layout_config(k);
+    let keymap = xkb::Keymap::new_from_names(&context, c.rules, c.model, c.layout, c.variant, c.options.clone(), xkb::KEYMAP_COMPILE_NO_FLAGS)?;
+    match keymap.mod_get_index(&xkb::MOD_NAME_NUM) {
+        xkb::MOD_INVALID => None,
+        index => 1u32.checked_shl(index),
+    }
+}
+
+/// The layout after `now` in a keymap with `count` layouts, going round. None when there is no other one to go to.
+fn next_layout_index(now: u32, count: u32) -> Option<u32> {
+    (count > 1).then(|| (now + 1) % count)
+}
+
+/// The locked modifiers with Num Lock (its bit) turned on or off.
+fn with_num_lock(locked: u32, bit: u32, on: bool) -> u32 {
+    if on { locked | bit } else { locked & !bit }
 }
 
 /// Which keymap these settings give, to know it again when a virtual keyboard sends the same.
@@ -90,22 +117,63 @@ impl State {
     pub fn apply_keyboard_layout(&mut self) {
         let k = self.config.keyboard.clone();
         let keyboard = self.seat.get_keyboard().unwrap();
-        // an empty layout means the system's own (XKB_DEFAULT_LAYOUT)
-        let xkb = XkbConfig {
-            layout: &k.layout,
-            variant: &k.variant,
-            options: (!k.options.is_empty()).then(|| k.options.clone()),
-            ..Default::default()
-        };
+        let num_lock = keyboard.modifier_state().num_lock;
+        let xkb = layout_config(&k);
         let id = keymap_id(&xkb);
         match keyboard.set_xkb_config(self, xkb) {
             Ok(()) => {
                 self.typing.ours = id;
                 self.typing.foreign = None;
                 self.typing.set_modifiers = false;
+                // a new keymap starts with Num Lock off: it stays as it was
+                if num_lock {
+                    self.set_num_lock(true);
+                }
             }
             Err(e) => eprintln!("zohara-session: this keyboard layout is not known, the old one stays: {e}"),
         }
+    }
+
+    /// The number of keyboard layouts, the place of the one in use and its full name. None without a keyboard.
+    pub fn layout_in_use(&mut self) -> Option<(usize, usize, String)> {
+        let keyboard = self.seat.get_keyboard()?;
+        Some(keyboard.with_xkb_state(self, |context| {
+            let xkb = context.xkb().lock().unwrap();
+            let active = xkb.active_layout();
+            (xkb.layouts().count(), active.0 as usize, xkb.layout_name(active).to_owned())
+        }))
+    }
+
+    /// The next keyboard layout of the keymap. With one layout (or none) nothing happens.
+    pub fn next_layout(&mut self) {
+        let keyboard = self.seat.get_keyboard().unwrap();
+        keyboard.with_xkb_state(self, |mut context| {
+            let (now, count) = {
+                let xkb = context.xkb().lock().unwrap();
+                (xkb.active_layout().0, xkb.layouts().count() as u32)
+            };
+            if let Some(next) = next_layout_index(now, count) {
+                context.set_layout(Layout(next));
+            }
+        });
+    }
+
+    /// Num Lock as the settings ask for it when the session starts. Left out: as it is. Later changes wait for the next
+    /// start.
+    pub fn start_num_lock(&mut self) {
+        if let Some(on) = self.config.keyboard.num_lock {
+            self.set_num_lock(on);
+        }
+    }
+
+    /// Num Lock on or off. A keymap without Num Lock is left alone.
+    pub fn set_num_lock(&mut self, on: bool) {
+        let Some(bit) = num_lock_bit(&self.config.keyboard) else { return };
+        let keyboard = self.seat.get_keyboard().unwrap();
+        let mods = keyboard.modifier_state().serialized;
+        let locked = with_num_lock(mods.locked, bit, on);
+        // the effective layout is kept as the locked one: the depressed and latched layouts are not held at start
+        keyboard.with_xkb_state(self, |mut context| context.set_modifier_mask(mods.depressed, mods.latched, locked, mods.layout_effective));
     }
 
     /// A real key is coming: it is read with the person's own keymap.
@@ -218,6 +286,29 @@ impl InputMethodHandler for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn num_lock_bit_is_switched_alone() {
+        assert_eq!(with_num_lock(0, 0x10, true), 0x10);
+        assert_eq!(with_num_lock(0x10 | 0x2, 0x10, false), 0x2);
+        assert_eq!(with_num_lock(0x2, 0x10, false), 0x2);
+        assert_eq!(with_num_lock(0x10, 0x10, true), 0x10);
+    }
+
+    #[test]
+    fn the_next_layout_goes_round_and_needs_two() {
+        assert_eq!(next_layout_index(0, 0), None);
+        assert_eq!(next_layout_index(0, 1), None);
+        assert_eq!(next_layout_index(0, 2), Some(1));
+        assert_eq!(next_layout_index(1, 2), Some(0));
+        assert_eq!(next_layout_index(2, 3), Some(0));
+    }
+
+    #[test]
+    fn the_keymap_of_the_settings_has_num_lock() {
+        let k = Keyboard { layout: "us".into(), ..Default::default() };
+        assert!(num_lock_bit(&k).is_some_and(|b| b.count_ones() == 1));
+    }
 
     #[test]
     fn only_allowed_programs_may_type() {
