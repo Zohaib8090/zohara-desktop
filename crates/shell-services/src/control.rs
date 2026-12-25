@@ -2,7 +2,8 @@
 //! the compositor writes the night light state to `$XDG_RUNTIME_DIR/zohara-night-light-$WAYLAND_DISPLAY` and whether the screen is
 //! locked to `zohara-locked-$WAYLAND_DISPLAY` (`on` or `off`), and the keyboard layouts to `zohara-layout-$WAYLAND_DISPLAY`
 //! (three lines: the number of layouts, the two-letter mark, the full name), and the text size to `zohara-text-size-$WAYLAND_DISPLAY`
-//! (the factor, then `set` or `default`). The words here match the compositor's `session/control.rs`.
+//! (the factor, then `set` or `default`), and what the lock screen may say of notifications to `zohara-lock-notifications-$WAYLAND_DISPLAY`
+//! (`count`, `programs` or `off`). The words here match the compositor's `session/control.rs`.
 
 use std::{
     fs,
@@ -39,6 +40,29 @@ pub fn set_stay_awake(on: bool) -> bool {
     send(if on { "stay-awake on" } else { "stay-awake off" })
 }
 
+/// Tablet mode and whether there is a touchscreen, as the compositor last wrote them. None when there is no compositor
+/// to say so.
+pub fn tablet() -> Option<Tablet> {
+    Some(parse_tablet(&std::fs::read_to_string(runtime_file("zohara-tablet")?).ok()?))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tablet {
+    pub on: bool,
+    pub touch: bool,
+}
+
+/// The file's lines: `tablet on` and `touch yes`. Anything else is off and no.
+pub fn parse_tablet(text: &str) -> Tablet {
+    let says = |line: &str| text.lines().any(|l| l.trim() == line);
+    Tablet { on: says("tablet on"), touch: says("touch yes") }
+}
+
+/// Asks the compositor to enter or leave tablet mode. False when it cannot be told.
+pub fn set_tablet(on: bool) -> bool {
+    send(if on { "tablet on" } else { "tablet off" })
+}
+
 /// The keyboard layout in use, as the compositor last wrote it. None when there is no compositor to say so.
 pub fn keyboard_layout() -> Option<KeyboardLayout> {
     parse_layout(&std::fs::read_to_string(runtime_file("zohara-layout")?).ok()?)
@@ -71,6 +95,18 @@ pub fn parse_code(text: &str) -> Option<(String, String)> {
 }
 
 #[cfg(test)]
+mod tablet_tests {
+    use super::{Tablet, parse_tablet};
+
+    #[test]
+    fn the_two_facts_are_read() {
+        assert_eq!(parse_tablet("tablet on\ntouch no\n"), Tablet { on: true, touch: false });
+        assert_eq!(parse_tablet("tablet off\ntouch yes\n"), Tablet { on: false, touch: true });
+        assert_eq!(parse_tablet("tablet onwards\n"), Tablet::default());
+    }
+}
+
+#[cfg(test)]
 mod keyboard_code_tests {
     use super::parse_code;
 
@@ -87,6 +123,34 @@ mod keyboard_code_tests {
         assert_eq!(parse_code("abcdefghijklmnopq"), None);
         assert_eq!(parse_code("us ../x"), None);
     }
+}
+
+/// What the lock screen may say of notifications, as the compositor last wrote it. `count` where nothing says so.
+pub fn lock_notifications_mode() -> shell_model::lock_notes::Mode {
+    runtime_file("zohara-lock-notifications")
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .and_then(|text| shell_model::lock_notes::Mode::parse(&text))
+        .unwrap_or(shell_model::lock_notes::Mode::Count)
+}
+
+/// Puts the notes for the lock program in place (`zohara-lock-notes-$WAYLAND_DISPLAY` in the runtime directory): whole,
+/// and readable by this user only. False when the file cannot be written.
+pub fn write_lock_notes(text: &str) -> bool {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(path) = runtime_file("zohara-lock-notes") else {
+        return false;
+    };
+    let temporary = path.with_extension("new");
+    // a left-over file keeps its old permissions when it is opened again, so it goes first
+    let _ = fs::remove_file(&temporary);
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .and_then(|mut file| file.write_all(text.as_bytes()));
+    written.is_ok() && fs::rename(&temporary, &path).is_ok()
 }
 
 /// Whether the screen is locked, as the compositor last wrote it. False where no compositor says so.
