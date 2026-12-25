@@ -16,9 +16,9 @@ TILE_BLUETOOTH = (995, 514)
 # in the Bluetooth page's header, which stands 44 points higher for each paired device
 add_device = lambda paired: (1110, 712 - 44 * paired)
 PAIR_LAST = (1215, 711)        # the pairing page's last row: Stranger at first (a number), then Kitchen speaker (a PIN)
-YES = (846, 552)
+YES = (974, 552)
 FORGET_OLD_PHONE = (1117, 669)  # Forget on Old phone: the third paired row once Kitchen speaker is paired too
-FORGET_YES = (905, 668)
+FORGET_YES = (984, 668)
 def click(x, y, wait=2):
     vm.move(x, y); nap(0.4); button(True); nap(0.1); button(False); nap(wait)
 def ask(line):
