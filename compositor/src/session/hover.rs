@@ -96,6 +96,7 @@ impl State {
             || self.layouts.is_some()
             || self.displays.is_some()
             || self.window_menu.is_some()
+            || self.desktop_menu.open.is_some()
             || self.popup_grab.is_some()
             || grabbed
             || self.pointer_held()
