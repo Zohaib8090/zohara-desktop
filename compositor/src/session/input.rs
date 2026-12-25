@@ -217,6 +217,7 @@ impl State {
     }
 
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        self.note_input(&event);
         if !matches!(event, InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. } | InputEvent::SwitchToggle { .. }) {
             self.someone_is_here();
         }
@@ -615,7 +616,14 @@ impl State {
                     state.suppressed_keys.insert(code);
                     FilterResult::Intercept(Shortcut::Nothing)
                 }
-                None => FilterResult::Forward,
+                None => {
+                    // a key typed on a real keyboard takes away a keyboard that came for a finger (`text_field`);
+                    // a modifier alone, or a key of a shortcut, types nothing
+                    if !sym.is_modifier_key() {
+                        state.text_input.last_input = crate::text_field::Input::Key;
+                    }
+                    FilterResult::Forward
+                }
             }
         });
         // also when a key is let go: that is when Caps Lock and Num Lock go off
@@ -810,7 +818,8 @@ impl State {
     /// A finger put down, for whatever is under it.
     pub(crate) fn touch_down(&mut self, slot: TouchSlot, location: Point<f64, Logical>, time: InputTime) {
         self.end_key_move(true);
-        if std::env::var_os("ZOHARA_DEBUG").is_some() {
+        // where a finger lands on the on-screen keyboard is what is typed: never logged while a password is in focus
+        if std::env::var_os("ZOHARA_DEBUG").is_some() && !self.text_input.secret() {
             eprintln!("zohara-session: touch down at {location:?} (desktop {:?})", self.bounds());
         }
         if self.pick.is_some() {
@@ -848,7 +857,8 @@ impl State {
             }
         }
         // a finger outside an open menu closes it
-        if first && self.popup_grab.is_some() && !self.surface_under(location).is_some_and(|(s, _)| self.in_popup(&s)) {
+        // (one on the on-screen keyboard is typing into the menu's text field)
+        if first && self.popup_grab.is_some() && !self.surface_under(location).is_some_and(|(s, _)| self.in_popup(&s) || self.on_keyboard(&s)) {
             self.dismiss_popups();
         }
         let under = self.surface_under(location);
@@ -912,6 +922,8 @@ impl State {
             // the shell's own start menu, asked through its socket
             Action::StartMenu => self.spawn("exec zohara-shell --toggle start-menu"),
             Action::QuickSettings => self.spawn("exec zohara-shell --toggle quick-settings"),
+            Action::OnScreenKeyboard => self.spawn("exec zohara-shell --toggle keyboard"),
+            Action::Accessibility => self.spawn("exec zohara-shell --toggle accessibility"),
             Action::Taskbar(n) => self.spawn(&format!("exec zohara-shell --taskbar {}", n + 1)),
             Action::PowerMenu => self.spawn("exec zohara-shell --toggle power-menu"),
             Action::Notifications => self.spawn("exec zohara-shell --toggle notifications"),

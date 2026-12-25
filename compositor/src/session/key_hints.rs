@@ -79,6 +79,24 @@ const MARKS: [(&str, &str); 36] = [
     ("hu", "HU"), ("ro", "RO"), ("ee", "ET"), ("rs", "SR"),
 ];
 
+/// The layout in use as xkb names it, for the on-screen keyboard's labels: its code ("us", "pk"), then its variant when it
+/// has one ("us dvorak"), from the settings' lists or from "us(intl)". Empty when the list is not the keymap's. Only
+/// letters, digits, `-` and `_` are kept (up to 16 and 32): these are the settings' own text.
+pub fn code(codes: &str, variants: &str, index: usize, count: usize) -> String {
+    let list: Vec<&str> = codes.split(',').collect();
+    if list.len() != count {
+        return String::new();
+    }
+    let Some(entry) = list.get(index) else { return String::new() };
+    let (name, inside) = entry.split_once('(').unwrap_or((entry, ""));
+    let plain = |word: &str, most: usize| -> String {
+        word.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(most).collect()
+    };
+    let name = plain(name, 16);
+    let variant = plain(variants.split(',').nth(index).filter(|v| !v.trim().is_empty()).unwrap_or(inside), 32);
+    if name.is_empty() || variant.is_empty() { name } else { format!("{name} {variant}") }
+}
+
 /// The two letters the bar shows for the layout in use: `codes` is the settings' list ("us,pk") and `index` the place of
 /// the one in use among `count`. A code not in the table, or a list that is not the keymap's, gives the first two letters
 /// of the layout's `name` in capitals. A name with no letters at all is "--".
@@ -196,5 +214,19 @@ mod tests {
         assert!(!s.release());
         s.press();
         assert!(s.release());
+    }
+
+    #[test]
+    fn the_code_in_use_is_the_one_of_the_list_and_only_plain_letters() {
+        assert_eq!(code("us,pk", "", 0, 2), "us");
+        assert_eq!(code("us,pk", "", 1, 2), "pk");
+        assert_eq!(code("us(intl),pk", "", 0, 2), "us intl");
+        assert_eq!(code("us,de", ",nodeadkeys", 1, 2), "de nodeadkeys");
+        assert_eq!(code("us,de", ",nodeadkeys", 0, 2), "us");
+        assert_eq!(code("us", "dvorak", 0, 1), "us dvorak");
+        assert_eq!(code("us,pk", "", 2, 2), "");
+        assert_eq!(code("us", "", 0, 2), "");
+        assert_eq!(code("a/b;c,d", "", 0, 2), "abc");
+        assert_eq!(code("", "", 0, 0), "");
     }
 }

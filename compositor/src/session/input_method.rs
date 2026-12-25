@@ -15,13 +15,15 @@ use smithay::{
     wayland::{
         input_method::{InputMethodHandler, InputMethodManagerState, InputMethodSeat, PopupSurface},
         seat::WaylandFocus,
-        text_input::{TextInputActivation, TextInputManagerState, TextInputSeat},
+        text_input::{TextInputManagerState, TextInputSeat},
         virtual_keyboard::{
             VirtualKeyboardBackend, VirtualKeyboardDevice, VirtualKeyboardHandler, VirtualKeyboardManagerState,
             VirtualKeyboardSpecialEvent,
         },
     },
 };
+
+use std::sync::atomic::Ordering;
 
 use crate::{config::Keyboard, state::{ClientState, State}};
 
@@ -50,6 +52,12 @@ fn may_type(client: &Client) -> bool {
             std::env::var_os("ZOHARA_ALLOW_INPUT_METHOD").is_some_and(|v| v == "1"),
             client.get_data::<ClientState>().is_some_and(|c| c.input_method),
         )
+}
+
+/// The virtual keyboard: what may type, and the shell's keyboard connection (the on-screen keyboard sends the keys of a
+/// press through it). The shell's other connections, and every other program, do not get it.
+fn may_send_keys(client: &Client) -> bool {
+    may_type(client) || (crate::x11::may_use(client) && client.get_data::<ClientState>().is_some_and(|c| c.keys.load(Ordering::Relaxed)))
 }
 
 /// The settings' keyboard as xkb takes it.
@@ -91,7 +99,7 @@ impl Typing {
         Self {
             _text_input: TextInputManagerState::new::<State>(dh),
             _input_method: InputMethodManagerState::new::<State, _>(dh, may_type),
-            _virtual_keyboard: VirtualKeyboardManagerState::new::<State, _>(dh, may_type),
+            _virtual_keyboard: VirtualKeyboardManagerState::new::<State, _>(dh, may_send_keys),
             ours: None,
             foreign: None,
             set_modifiers: false,
@@ -187,7 +195,7 @@ impl State {
     pub fn cut_off_typing(&mut self) {
         let text_input = self.seat.text_input();
         if text_input.focus().is_some() {
-            if self.seat.input_method().has_instance() {
+            if self.seat.input_method().has_instance() || text_input.compositor_input_method() {
                 text_input.leave();
             }
             text_input.set_focus(None);
@@ -196,7 +204,11 @@ impl State {
 
     /// The keycodes of a virtual keyboard mean what its own keymap says.
     fn use_keymap_of(&mut self, device: &VirtualKeyboardDevice) {
-        let Some(keymap) = device.keymap() else { return };
+        // "no keymap" (our on-screen keyboard): the person's own, also after another virtual keyboard's
+        let Some(keymap) = device.keymap() else {
+            self.restore_keymap();
+            return;
+        };
         let id = keymap.id();
         if self.typing.foreign.or(self.typing.ours) == Some(id) {
             return;
@@ -252,8 +264,6 @@ impl VirtualKeyboardHandler for State {
         }
     }
 }
-
-impl TextInputActivation for State {}
 
 impl InputMethodHandler for State {
     fn new_popup(&mut self, surface: PopupSurface) {
