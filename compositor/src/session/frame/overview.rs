@@ -939,7 +939,7 @@ impl State {
     /// Opens the overview of this desktop. Not on the lock screen, nor while a screen part, a screen layout or a move is
     /// being chosen, nor while a button is held or a drag is under way. A full-screen window stays full screen under it.
     pub fn open_overview(&mut self) {
-        if self.overview.is_some() || self.lock.locked || self.pick.is_some() || self.displays.is_some() || self.key_move.is_some() {
+        if self.overview.is_some() || self.lock.locked || self.choosing() || self.displays.is_some() || self.key_move.is_some() {
             return;
         }
         // a button held or a drag under way would lose its release to the overview: not then
