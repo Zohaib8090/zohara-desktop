@@ -1,0 +1,16 @@
+[package]
+name = "zohara-gl-probe"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+# Test only: a dev-dependency of the compositor, never part of the program that is shipped. Its one unsafe call is
+# listed in ../UNSAFE.md, so it does not take the workspace's lints.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+smithay = { git = "https://github.com/Smithay/smithay.git", rev = "840be4e6db402d2c3d92e624955e805a68604454", default-features = false, features = ["renderer_gl"] }

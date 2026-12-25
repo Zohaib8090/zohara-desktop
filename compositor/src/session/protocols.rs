@@ -16,7 +16,14 @@ use smithay::{
     utils::{Logical, Point, Serial},
     backend::{allocator::dmabuf::Dmabuf, input::TouchSlot},
     wayland::{
+        alpha_modifier::AlphaModifierState,
         compositor::{SurfaceAttributes, get_parent, with_states},
+        content_type::ContentTypeState,
+        keyboard_shortcuts_inhibit::{KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState, KeyboardShortcutsInhibitor, KeyboardShortcutsInhibitorSeat},
+        pointer_gestures::PointerGesturesState,
+        single_pixel_buffer::SinglePixelBufferState,
+        shell::xdg::dialog::{ToplevelDialogHint, XdgDialogHandler, XdgDialogState},
+        xdg_foreign::{XdgForeignHandler, XdgForeignState},
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         cursor_shape::CursorShapeManagerState,
         fractional_scale::{FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale},
@@ -30,6 +37,10 @@ use smithay::{
             wlr_data_control,
         },
         viewporter::ViewporterState,
+        xdg_system_bell::XdgSystemBellState,
+        xdg_toplevel_icon::XdgToplevelIconManager,
+        fifo::FifoManagerState,
+        commit_timing::CommitTimingManagerState,
         xdg_activation::{XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData},
     },
 };
@@ -37,7 +48,11 @@ use smithay::{
 #[cfg(feature = "drm")]
 use smithay::wayland::dmabuf::DmabufFeedback;
 
+use crate::config::Action;
 use crate::state::State;
+use std::time::Duration;
+use std::collections::HashSet;
+use smithay::desktop::Window;
 
 pub struct Protocols {
     pub data_device: DataDeviceState,
@@ -53,13 +68,32 @@ pub struct Protocols {
     _cursor_shape: CursorShapeManagerState,
     _relative: RelativePointerManagerState,
     _constraints: PointerConstraintsState,
+    _single_pixel: SinglePixelBufferState,
+    _content_type: ContentTypeState,
+    _alpha: AlphaModifierState,
+    _gestures: PointerGesturesState,
+    _foreign: XdgForeignState,
+    _dialog: XdgDialogState,
+    _bell: XdgSystemBellState,
+    _icons: XdgToplevelIconManager,
+    _fifo: FifoManagerState,
+    _commit_timing: CommitTimingManagerState,
+    keyboard_inhibit: KeyboardShortcutsInhibitState,
+    /// The programs that asked to have the shortcuts left alone; only the one in use gets them.
+    inhibitors: Vec<KeyboardShortcutsInhibitor>,
+    /// The program Super+Escape took the shortcuts back from, until the keyboard goes to another program.
+    given_back: Option<smithay::reexports::wayland_server::backend::ClientId>,
+    /// Activation tokens made by the program in use: only these may bring a window to the front.
+    granted: HashSet<String>,
+    /// Windows that asked for attention without the right to take the keyboard, until they are used.
+    pub attention: Vec<Window>,
 }
 
 impl Protocols {
     pub fn new(dh: &DisplayHandle) -> Self {
         let primary = PrimarySelectionState::new::<State>(dh);
-        let wlr_control = wlr_data_control::DataControlState::new::<State, _>(dh, Some(&primary), |_| true);
-        let ext_control = ext_data_control::DataControlState::new::<State, _>(dh, Some(&primary), |_| true);
+        let wlr_control = wlr_data_control::DataControlState::new::<State, _>(dh, Some(&primary), crate::x11::may_use);
+        let ext_control = ext_data_control::DataControlState::new::<State, _>(dh, Some(&primary), crate::x11::may_use);
         Self {
             data_device: DataDeviceState::new::<State>(dh),
             primary,
@@ -73,6 +107,21 @@ impl Protocols {
             _cursor_shape: CursorShapeManagerState::new::<State>(dh),
             _relative: RelativePointerManagerState::new::<State>(dh),
             _constraints: PointerConstraintsState::new::<State>(dh),
+            _single_pixel: SinglePixelBufferState::new::<State>(dh),
+            _content_type: ContentTypeState::new::<State>(dh),
+            _alpha: AlphaModifierState::new::<State>(dh),
+            _gestures: PointerGesturesState::new::<State>(dh),
+            _foreign: XdgForeignState::new::<State>(dh),
+            _dialog: XdgDialogState::new::<State>(dh),
+            _bell: XdgSystemBellState::new::<State>(dh),
+            _icons: crate::toplevel_icon::manager(dh),
+            _fifo: FifoManagerState::new::<State>(dh),
+            _commit_timing: CommitTimingManagerState::new::<State>(dh),
+            keyboard_inhibit: KeyboardShortcutsInhibitState::new::<State>(dh),
+            inhibitors: Vec::new(),
+            given_back: None,
+            granted: HashSet::new(),
+            attention: Vec::new(),
         }
     }
 }
@@ -205,9 +254,86 @@ impl XdgActivationHandler for State {
 
     /// Only the program being typed into may ask for a window to come to the front, and only about something the
     /// person did since it got the keyboard. Without the first rule any program could claim a recent number.
-    fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
-        let Some((serial, seat)) = data.serial else { return false };
-        if Seat::from_resource(&seat) != Some(self.seat.clone()) {
+    /// Every program gets a token. One made by the program in use is granted the right to bring its window forward;
+    /// any other token only asks for attention (`request_activation`).
+    fn token_created(&mut self, token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
+        self.prune_tokens();
+        if self.typed_into(&data) {
+            self.protocols.granted.insert(String::from(token));
+        }
+        true
+    }
+
+    fn request_activation(&mut self, token: XdgActivationToken, data: XdgActivationTokenData, surface: WlSurface) {
+        // a token works once, and not for long
+        let granted = self.protocols.granted.remove(&String::from(token.clone()));
+        self.protocols.activation.remove_token(&token);
+        let Some(window) = self.window_of(&surface) else { return };
+        if granted && data.timestamp.elapsed().as_secs() < 10 {
+            self.focus_window(&window);
+        } else {
+            self.mark_attention(&window);
+        }
+    }
+}
+
+// a modal dialog is kept on its surface: the parent gives the keyboard to it (`focus_window`)
+impl XdgDialogHandler for State {
+    fn dialog_hint_changed(&mut self, toplevel: smithay::wayland::shell::xdg::ToplevelSurface, hint: ToplevelDialogHint) {
+        crate::windows::set_modal(toplevel.wl_surface(), hint == ToplevelDialogHint::Modal);
+    }
+}
+
+impl XdgForeignHandler for State {
+    fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
+        &mut self.protocols._foreign
+    }
+}
+
+/// Whether a program's shortcut inhibitor is on: only for the window in use, never while the screen is locked, and
+/// only for programs the compositor lets have it (the ones `x11::may_use` refuses do not).
+pub fn inhibit_wanted(locked: bool, in_use: bool, allowed: bool, given_back: bool) -> bool {
+    !locked && in_use && allowed && !given_back
+}
+
+/// Keys no program can take: the console keys, Ctrl+Alt (quit) and the key that locks the screen.
+pub fn always_ours(console: bool, ctrl_alt: bool, action: Option<Action>) -> bool {
+    console || ctrl_alt || action == Some(Action::Lock)
+}
+
+/// Whether an activation token is still worth keeping. Every program may make them, so they age out, and past a number
+/// only the granted ones are kept.
+pub fn keeps_token(age: Duration, granted: bool, held: usize) -> bool {
+    age < Duration::from_secs(60) && (granted || held < 256)
+}
+
+/// Super+Escape gives the shortcuts back, whatever the program asks for.
+pub fn gives_back(escape: bool, logo: bool) -> bool {
+    escape && logo
+}
+
+impl KeyboardShortcutsInhibitHandler for State {
+    fn keyboard_shortcuts_inhibit_state(&mut self) -> &mut KeyboardShortcutsInhibitState {
+        &mut self.protocols.keyboard_inhibit
+    }
+
+    fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
+        self.protocols.inhibitors.push(inhibitor);
+        self.refresh_shortcut_inhibitors_now();
+    }
+
+    fn inhibitor_destroyed(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
+        self.protocols.inhibitors.retain(|i| i != &inhibitor);
+        self.refresh_shortcut_inhibitors_now();
+    }
+}
+
+impl State {
+    /// Whether the keyboard is with the program that asked for a token, and the key press or the pointer press that
+    /// started it is recent enough to count.
+    fn typed_into(&self, data: &XdgActivationTokenData) -> bool {
+        let Some((serial, seat)) = data.serial.as_ref() else { return false };
+        if Seat::from_resource(seat) != Some(self.seat.clone()) {
             return false;
         }
         let Some(keyboard) = self.seat.get_keyboard() else { return false };
@@ -218,20 +344,134 @@ impl XdgActivationHandler for State {
         keyboard.last_enter().is_some_and(|enter| serial.is_no_older_than(&enter))
     }
 
-    fn request_activation(&mut self, token: XdgActivationToken, data: XdgActivationTokenData, surface: WlSurface) {
-        // a token works once, and not for long
-        self.protocols.activation.remove_token(&token);
-        if data.timestamp.elapsed().as_secs() < 10 {
-            if let Some(window) = self.window_of(&surface) {
-                self.focus_window(&window);
+    /// A window asked for attention and is not in front: it is noted until the person goes to it. The taskbar reads the
+    /// list from the attention file (`sync_attention_file`).
+    pub fn mark_attention(&mut self, window: &Window) {
+        if self.focused_window().as_ref() == Some(window) || self.protocols.attention.contains(window) {
+            return;
+        }
+        eprintln!("attention: a window asked for attention without the keyboard");
+        self.protocols.attention.push(window.clone());
+    }
+
+    fn prune_tokens(&mut self) {
+        let granted = &self.protocols.granted;
+        let mut held = 0;
+        self.protocols.activation.retain_tokens(|token, data| {
+            let keep = keeps_token(data.timestamp.elapsed(), granted.contains(token.as_str()), held);
+            held += usize::from(keep);
+            keep
+        });
+        let activation = &self.protocols.activation;
+        self.protocols.granted.retain(|t| activation.data_for_token(&XdgActivationToken::from(t.clone())).is_some());
+    }
+
+    /// As `refresh_shortcut_inhibitors`, asking the keyboard where it is. Never from `focus_changed`.
+    pub fn refresh_shortcut_inhibitors_now(&mut self) {
+        if self.protocols.inhibitors.is_empty() {
+            return;
+        }
+        let focused = self.seat.get_keyboard().and_then(|k| k.current_focus());
+        self.refresh_shortcut_inhibitors(focused.as_ref());
+    }
+
+    /// Turns each program's shortcut inhibitor on or off to match where the keyboard is. The caller says where: this
+    /// runs from `focus_changed`, where the keyboard is locked and asking it would hang the compositor.
+    pub fn refresh_shortcut_inhibitors(&mut self, focused: Option<&WlSurface>) {
+        let program = focused.and_then(|s| s.client()).map(|c| c.id());
+        if program.is_some() && program != self.protocols.given_back {
+            self.protocols.given_back = None;
+        }
+        for inhibitor in &self.protocols.inhibitors {
+            let surface = inhibitor.wl_surface();
+            let client = self.display_handle.get_client(surface.id()).ok();
+            let allowed = client.as_ref().is_some_and(crate::x11::may_use);
+            let given_back = client.is_some_and(|c| Some(c.id()) == self.protocols.given_back);
+            let wanted = inhibit_wanted(self.lock.locked, focused == Some(surface), allowed, given_back);
+            if wanted && !inhibitor.is_active() {
+                eprintln!("shortcuts: off for a program that asked");
+                inhibitor.activate();
+            } else if !wanted && inhibitor.is_active() {
+                eprintln!("shortcuts: back");
+                inhibitor.inactivate();
             }
         }
+    }
+
+    /// The shortcuts come back, and stay, until the keyboard goes to another program. Asking again does not help.
+    pub fn give_back_shortcuts(&mut self) {
+        let focused = self.seat.get_keyboard().and_then(|k| k.current_focus());
+        self.protocols.given_back = focused.and_then(|s| s.client()).map(|c| c.id());
+        for inhibitor in &self.protocols.inhibitors {
+            if inhibitor.is_active() {
+                eprintln!("shortcuts: back (Super+Escape)");
+                inhibitor.inactivate();
+            }
+        }
+    }
+
+    /// Whether the window in use has the shortcuts off. Never on the lock screen, nor while a panel of ours takes
+    /// keys. Asked of the window with the keyboard: with none, an inhibitor left active counts for nothing.
+    pub fn shortcuts_inhibited(&self) -> bool {
+        if self.lock.locked || self.pick.is_some() || self.window_menu.is_some() || self.key_move.is_some() || self.switcher.is_some() || self.overview.is_some() {
+            return false;
+        }
+        let focused = self.seat.get_keyboard().and_then(|k| k.current_focus());
+        focused.and_then(|s| self.seat.keyboard_shortcuts_inhibitor_for_surface(&s)).is_some_and(|i| i.is_active())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{always_ours, gives_back, inhibit_wanted, keeps_token};
+    use crate::config::Action;
+    use std::time::Duration;
+
+    #[test]
+    fn shortcuts_are_off_only_for_the_program_in_use() {
+        assert!(inhibit_wanted(false, true, true, false));
+        assert!(!inhibit_wanted(false, false, true, false), "a program not in use keeps the shortcuts");
+        assert!(!inhibit_wanted(false, true, false, false), "a program the compositor holds back does not get them");
+        assert!(!inhibit_wanted(true, true, true, false), "never while the screen is locked");
+        assert!(!inhibit_wanted(false, true, true, true), "asking again after Super+Escape does not help");
+    }
+
+    #[test]
+    fn the_lock_quit_and_console_keys_are_never_a_programs() {
+        assert!(always_ours(false, false, Some(Action::Lock)));
+        assert!(always_ours(true, false, None));
+        assert!(always_ours(false, true, None));
+        assert!(!always_ours(false, false, Some(Action::Close)));
+        assert!(!always_ours(false, false, None));
+    }
+
+    #[test]
+    fn activation_tokens_do_not_pile_up() {
+        assert!(keeps_token(Duration::from_secs(5), false, 0));
+        assert!(!keeps_token(Duration::from_secs(61), true, 0));
+        assert!(!keeps_token(Duration::from_secs(5), false, 256));
+        assert!(keeps_token(Duration::from_secs(5), true, 256));
+    }
+
+    #[test]
+    fn super_escape_gives_the_shortcuts_back() {
+        assert!(gives_back(true, true));
+        assert!(!gives_back(true, false));
+        assert!(!gives_back(false, true));
     }
 }
 
 impl FractionalScaleHandler for State {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        let scale = self.space.outputs().next().map(|o| o.current_scale().fractional_scale()).unwrap_or(1.0);
+        // the size of the screen its window or bar is on
+        let root = root_of(&surface);
+        let output = self.window_of(&root).and_then(|w| self.output_for(&w)).or_else(|| {
+            self.space
+                .outputs()
+                .find(|o| smithay::desktop::layer_map_for_output(o).layer_for_surface(&root, smithay::desktop::WindowSurfaceType::TOPLEVEL).is_some())
+                .cloned()
+        });
+        let scale = output.or_else(|| self.space.outputs().next().cloned()).map(|o| o.current_scale().fractional_scale()).unwrap_or(1.0);
         with_states(&surface, |states| with_fractional_scale(states, |f| f.set_preferred_scale(scale)));
     }
 }
@@ -248,16 +488,31 @@ impl PointerConstraintsHandler for State {
 }
 
 impl State {
-    /// Tells the programs on a screen the size to draw at.
-    pub fn tell_scale(&self, output: &Output) {
-        let scale = output.current_scale().fractional_scale();
-        let tell = |surface: &WlSurface, states: &smithay::wayland::compositor::SurfaceData| {
-            let _ = surface;
-            with_fractional_scale(states, |f| f.set_preferred_scale(scale));
+    /// Tells every window and bar the size of the screen it is on. Cheap when nothing changed: a program is only told
+    /// a size it has not been told.
+    pub fn tell_scales(&self) {
+        let tell = |scale: f64| {
+            move |_: &WlSurface, states: &smithay::wayland::compositor::SurfaceData| {
+                with_fractional_scale(states, |f| f.set_preferred_scale(scale));
+            }
         };
-        self.space.elements().chain(self.minimized.iter()).for_each(|w| w.with_surfaces(|s, d| tell(s, d)));
-        for layer in smithay::desktop::layer_map_for_output(output).layers() {
-            layer.with_surfaces(|s, d| tell(s, d));
+        for window in self.space.elements() {
+            let Some(output) = self.output_for(window) else { continue };
+            window.with_surfaces(tell(output.current_scale().fractional_scale()));
+        }
+        for output in self.space.outputs() {
+            for layer in smithay::desktop::layer_map_for_output(output).layers() {
+                layer.with_surfaces(tell(output.current_scale().fractional_scale()));
+            }
+        }
+    }
+
+    /// With screens of different sizes a window dragged across must be told the new one.
+    pub fn sync_scales(&self) {
+        let mut sizes = self.space.outputs().map(|o| o.current_scale().fractional_scale());
+        let Some(first) = sizes.next() else { return };
+        if sizes.any(|s| s != first) {
+            self.tell_scales();
         }
     }
 }
@@ -311,6 +566,16 @@ impl State {
                 }
             }
         })
+    }
+
+    /// Whether the program under the pointer holds it now, locked or confined.
+    pub fn pointer_held(&self) -> bool {
+        let Some((surface, _)) = self.surface_under(self.pointer_location) else { return false };
+        if !self.has_keyboard(&surface) {
+            return false;
+        }
+        let Some(pointer) = self.seat.get_pointer() else { return false };
+        with_pointer_constraint(&surface, &pointer, |c| c.is_some_and(|c| c.is_active()))
     }
 
     /// A hold the program asked for begins once the pointer is over it and the keyboard is with it.

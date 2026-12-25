@@ -3,7 +3,7 @@
 cfg = '~/.config/zohara/compositor.toml'
 def settings(text):
     sh(f'mkdir -p ~/.config/zohara && cat > {cfg}', text.encode()); nap(2.5)
-journal = lambda: sh('sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager')
+journal = lambda: sh('sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager')
 sh(f'rm -f {cfg} /tmp/wmtest/ran')
 try:
     click(392, 220); typ('y'); check("US layout without a file", last('two', 'text').endswith('y'), last('two', 'text'))
@@ -22,6 +22,6 @@ try:
     key('meta_l', 'up'); nap(); s = state('two'); check("a maximised window fills the screen at that scale", s.get('max') and (s['w'], s['h']) == (640, 400), s)
     settings('[display]\nscale = 1\n'); nap(2); s = state('two'); check("and follows when the scale changes back", s.get('max') and (s['w'], s['h']) == (1280, 800), s)
     sh(f'rm -f {cfg}'); nap(2.5); key('meta_l', 'down'); typ('y'); check("without the file the usual settings return", last('two', 'text').endswith('y'), last('two', 'text'))
-    errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
+    errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
 finally:
     sh(f'rm -f {cfg}')

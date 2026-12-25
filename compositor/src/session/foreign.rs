@@ -28,7 +28,13 @@ use smithay::{
     },
 };
 
+use smithay::{
+    desktop::{WindowSurfaceType, layer_map_for_output},
+    utils::{Logical, Point, Rectangle},
+};
+
 use crate::{
+    animation::button_rect,
     state::State,
     windows::{self, Mode},
 };
@@ -51,6 +57,14 @@ struct Entry {
     listed: ForeignToplevelHandle,
     /// One object for every taskbar that asked.
     handles: Vec<(ZwlrForeignToplevelManagerV1, ZwlrForeignToplevelHandleV1)>,
+    /// Where the taskbar shows the window's button, as the taskbar last said (`set_rectangle`).
+    button: Option<Button>,
+}
+
+/// A taskbar button: the rectangle, relative to the bar's surface (`anchor`).
+struct Button {
+    anchor: WlSurface,
+    rect: Rectangle<i32, Logical>,
 }
 
 pub struct Foreign {
@@ -60,9 +74,26 @@ pub struct Foreign {
 }
 
 impl Foreign {
+    /// The identifier `ext-foreign-toplevel-list` has for this window, if it is listed.
+    pub fn identifier_of(&self, surface: &WlSurface) -> Option<String> {
+        self.entries.iter().find(|e| &e.surface == surface).map(|e| e.listed.identifier())
+    }
+
+    /// The surface of the window whose identifier this is (as `ext-foreign-toplevel-list` names it), if it is listed.
+    pub fn surface_of(&self, identifier: &str) -> Option<WlSurface> {
+        self.entries.iter().find(|e| e.listed.identifier() == identifier).map(|e| e.surface.clone())
+    }
+
     pub fn new(dh: &DisplayHandle) -> Self {
         dh.create_global::<State, ZwlrForeignToplevelManagerV1, _>(3, ManagerGlobal);
-        Self { list: ForeignToplevelListState::new::<State>(dh), managers: Vec::new(), entries: Vec::new() }
+        Self { list: ForeignToplevelListState::new_with_filter::<State>(dh, crate::x11::may_use), managers: Vec::new(), entries: Vec::new() }
+    }
+
+    /// A taskbar said where a window's button is: `None` takes the rectangle away.
+    fn set_button(&mut self, window: &WlSurface, anchor: &WlSurface, rect: Option<Rectangle<i32, Logical>>) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| &e.surface == window) {
+            entry.button = rect.map(|rect| Button { anchor: anchor.clone(), rect });
+        }
     }
 }
 
@@ -122,6 +153,33 @@ fn new_handle(dh: &DisplayHandle, to: &ZwlrForeignToplevelManagerV1, surface: &W
 }
 
 impl State {
+    /// Where the taskbar shows a window's button, on the screens. The rectangle the taskbar sent is relative to its bar,
+    /// whose place is the bar's layer surface on its screen; a surface that is not a layer surface gives it on the screens.
+    pub fn button_of(&self, window: &Window) -> Option<Rectangle<i32, Logical>> {
+        let surface = window.toplevel()?.wl_surface();
+        let button = self.foreign.entries.iter().find(|e| &e.surface == surface)?.button.as_ref()?;
+        if !button.anchor.is_alive() {
+            return None;
+        }
+        let origin = self.bar_origin(&button.anchor).unwrap_or_default();
+        Some(Rectangle::new(origin + button.rect.loc, button.rect.size))
+    }
+
+    /// Where a layer surface is on the screens, if it is one.
+    fn bar_origin(&self, anchor: &WlSurface) -> Option<Point<i32, Logical>> {
+        self.space.outputs().find_map(|o| {
+            let map = layer_map_for_output(o);
+            let layer = map.layer_for_surface(anchor, WindowSurfaceType::TOPLEVEL)?;
+            let at = map.layer_geometry(layer)?.loc;
+            Some(self.space.output_geometry(o)?.loc + at)
+        })
+    }
+
+    /// A window's program id and title, as the taskbar is told them.
+    pub(crate) fn app_and_title(&self, window: &Window) -> Option<(String, String)> {
+        self.window_info(window).map(|(_, info)| (info.app_id, info.title))
+    }
+
     fn window_info(&self, window: &Window) -> Option<(WlSurface, Info)> {
         let surface = window.toplevel()?.wl_surface().clone();
         let (title, app_id) = with_states(&surface, |s| {
@@ -134,7 +192,7 @@ impl State {
             title,
             app_id,
             maximized: mode == Mode::Maximized,
-            minimized: !shown,
+            minimized: self.minimized.contains(window),
             // what the window itself was told: it stays active while a bar or launcher borrows the keyboard
             activated: shown && window.toplevel().is_some_and(|t| t.with_pending_state(|s| s.states.contains(xdg_toplevel::State::Activated))),
             fullscreen: mode == Mode::Fullscreen,
@@ -160,8 +218,11 @@ impl State {
             .space
             .elements()
             .chain(self.minimized.iter())
+            .chain(self.parked.iter())
             // a window is listed once it has something to show
             .filter(|w| w.toplevel().is_some_and(|t| t.alive() && windows::has_picture(t.wl_surface())))
+            // a dialog of a minimised window comes back with it: it is no entry of its own
+            .filter(|w| !self.under_minimised(w))
             .filter_map(|w| self.window_info(w))
             .collect();
 
@@ -178,8 +239,8 @@ impl State {
         }
 
         for (surface, mut info) in now {
-            // a minimised window stays on the screen it was on
-            if info.minimized {
+            // a window that is off the screens stays on the one it was on
+            if info.minimized || self.parked.iter().any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &surface)) {
                 let before = self.foreign.entries.iter().find(|e| e.surface == surface).and_then(|e| e.info.output.clone());
                 if let Some(before) = before.filter(|b| self.space.outputs().any(|o| o == b)) {
                     info.output = Some(before);
@@ -206,7 +267,7 @@ impl State {
                         .iter()
                         .filter_map(|m| Some((m.clone(), new_handle(&self.display_handle, m, &surface, &info)?)))
                         .collect();
-                    self.foreign.entries.push(Entry { surface, info, listed, handles });
+                    self.foreign.entries.push(Entry { surface, info, listed, handles, button: None });
                 }
             }
         }
@@ -233,6 +294,10 @@ impl GlobalDispatch2<ZwlrForeignToplevelManagerV1, State> for ManagerGlobal {
             }
         }
         state.foreign.managers.push(made);
+    }
+
+    fn can_view(&self, client: &Client) -> bool {
+        crate::x11::may_use(client)
     }
 }
 
@@ -278,13 +343,13 @@ impl Dispatch2<ZwlrForeignToplevelHandleV1, State> for HandleData {
             handle::Request::UnsetMaximized => state.unmaximize(&window),
             handle::Request::SetFullscreen { output } => state.fullscreen(&window, output.as_ref().and_then(Output::from_resource)),
             handle::Request::UnsetFullscreen => state.unfullscreen(&window),
-            handle::Request::Close => {
-                if let Some(t) = window.toplevel() {
-                    t.send_close();
-                }
+            handle::Request::Close => windows::close(&window),
+            // where the taskbar shows the window: the minimise and restore animations go there
+            handle::Request::SetRectangle { surface, x, y, width, height } => {
+                let rect = button_rect(x, y, width, height);
+                state.foreign.set_button(&self.0, &surface, rect);
             }
-            // where the taskbar shows the window: only of use for an animation
-            handle::Request::SetRectangle { .. } | handle::Request::Destroy => {}
+            handle::Request::Destroy => {}
             _ => {}
         }
     }

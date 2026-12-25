@@ -1,22 +1,13 @@
 //! Putting the settings to work, at the start and whenever the file changes.
 
-use std::{process::Command, time::Duration};
+use std::time::Duration;
 
 use smithay::{
-    input::keyboard::XkbConfig,
     output::Scale,
     reexports::calloop::timer::{TimeoutAction, Timer},
 };
 
 use crate::{config, state::State};
-
-/// What Print Screen runs. The connection that may read the screen arrives as standard input; the script moves it to
-/// descriptor 3 and gives it to `grim` alone.
-const SCREENSHOT: &str = "exec 3<&0 0</dev/null\n\
-d=\"$HOME/Pictures/Screenshots\"\n\
-mkdir -p \"$d\" 3<&- || exit 1\n\
-f=\"$d/Screenshot $(date '+%Y-%m-%d %H-%M-%S' 3<&-).png\"\n\
-WAYLAND_SOCKET=3 exec grim \"$f\"";
 
 /// How often the file is looked at.
 const LOOK: Duration = Duration::from_secs(1);
@@ -34,6 +25,10 @@ pub fn output_scale(scale: f64) -> Scale {
 impl State {
     pub fn watch_settings(&mut self) {
         self.read_settings();
+        self.recall_text_size();
+        #[cfg(feature = "drm")]
+        self.recall_screens();
+        self.start_num_lock();
         let added = self.handle.insert_source(Timer::from_duration(LOOK), |_, _, state| {
             state.read_settings();
             TimeoutAction::ToDuration(LOOK)
@@ -46,7 +41,20 @@ impl State {
     fn read_settings(&mut self) {
         match self.config_source.changed() {
             Ok(Some(config)) => {
+                // the file says what is wanted again once it says something new about it
+                if config.night_light != self.config.night_light {
+                    self.night_switched = None;
+                    // and the schedule is looked at anew, at once: not a change by the clock
+                    self.night_sched = None;
+                    self.night_checked = None;
+                }
+                // the desktops follow the settings, and what was chosen by hand for them when the settings say the same
+                if self.layout.source.as_ref() != Some(&config.desktops) {
+                    self.apply_desktops(&config.desktops);
+                }
                 self.config = config;
+                // open windows that a rule now hides are hidden at once
+                self.mark_hidden_from_capture();
                 self.apply_settings();
             }
             Ok(None) => {}
@@ -69,58 +77,25 @@ impl State {
         std::env::var("ZOHARA_TERMINAL").ok().or_else(|| self.config.programs.terminal.clone()).unwrap_or_else(|| "foot".into())
     }
 
-    /// The built-in script, or `ZOHARA_SCREENSHOT`: one program with its arguments, started without a shell so that the
-    /// screen is not handed to anything else. It cannot be set in the settings file, which any program of this person
-    /// could write.
-    /// The second value: whether the command passes the connection on itself (the built-in script does).
-    pub fn screenshot_command(&self) -> (Command, bool) {
-        let own = std::env::var("ZOHARA_SCREENSHOT").ok();
-        let mut words = own.as_deref().unwrap_or_default().split_whitespace();
-        match words.next() {
-            Some(program) => {
-                let mut c = Command::new(program);
-                c.args(words);
-                (c, false)
-            }
-            None => {
-                let mut c = Command::new("sh");
-                c.arg("-c").arg(SCREENSHOT);
-                (c, true)
-            }
-        }
-    }
-
     fn apply_settings(&mut self) {
+        // a changed setting shows the pointer again, so that a new hiding time starts from here
+        self.pointer_used();
+        self.apply_text_size();
         // the keyboard
         let k = self.config.keyboard.clone();
         let keyboard = self.seat.get_keyboard().unwrap();
         keyboard.change_repeat_info(k.repeat_rate, k.repeat_delay);
-        // an empty layout means the system's own (XKB_DEFAULT_LAYOUT)
-        let xkb = XkbConfig {
-            layout: &k.layout,
-            variant: &k.variant,
-            options: (!k.options.is_empty()).then(|| k.options.clone()),
-            ..Default::default()
-        };
-        if let Err(e) = keyboard.set_xkb_config(self, xkb) {
-            eprintln!("zohara-session: this keyboard layout is not known, the old one stays: {e}");
-        }
+        self.apply_keyboard_layout();
         // the screens; a window's place follows through the change of layout
         if !self.on_real_screen() {
             return;
         }
-        let scale = self.scale();
-        let outputs: Vec<_> = self.space.outputs().cloned().collect();
-        for output in outputs {
-            if output.current_scale().fractional_scale() != scale {
-                output.change_current_state(None, None, Some(output_scale(scale)), None);
-                smithay::desktop::layer_map_for_output(&output).arrange();
-                self.tell_scale(&output);
-            }
-        }
-        self.pointer_to(self.pointer_location, smithay::backend::input::InputTime::now());
         #[cfg(feature = "drm")]
-        self.configure_devices();
+        {
+            self.settings_screens();
+            self.pointer_to(self.pointer_location, smithay::backend::input::InputTime::now());
+            self.configure_devices();
+        }
     }
 }
 

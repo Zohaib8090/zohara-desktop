@@ -8,7 +8,7 @@ def pointer_height(name):
     r = subprocess.run(['magick', f'{SHOTS}/{name}-on.png', f'{SHOTS}/{name}-off.png', '-compose', 'difference', '-composite', '-crop', '170x150+1060+620', '+repage', '-threshold', '4%', '-format', '%@', 'info:'], capture_output=True, text=True)
     m = re.match(r'(\d+)x(\d+)', r.stdout)
     return int(m.group(2)) if m else 0
-journal = lambda: sh('sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep sizes | tail -2')
+journal = lambda: sh('sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep sizes | tail -2')
 def write(text):
     sh(f"printf '{text}' > {preset}"); nap(2.5)
 try:
@@ -20,6 +20,6 @@ try:
     kept = pointer_height('262'); check("a size out of range is reported and the old one stays", kept == big and 'ui.cursor.size' in journal(), (big, kept, journal()))
     sh(f'rm -f {preset}'); nap(2.5)
     back = pointer_height('263'); check("without the entry it is the usual size again", back == usual, (usual, back))
-    errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
+    errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
 finally:
     sh(f'rm -f {preset}')

@@ -11,7 +11,7 @@ def middle(name):       # the four colours meet in the middle of the screen
     return all(near(name, x, y, c) for (x, y), c in spots) or [pixel(name, x, y) for (x, y), _ in spots]
 def settings(path):
     sh(f'mkdir -p ~/.config/zohara && printf "[appearance]\\nwallpaper = \\"{path}\\"\\n" > {cfg}'); nap(3.5)
-journal = lambda: sh('sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep wallpaper | tail -3')
+journal = lambda: sh('sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep wallpaper | tail -3')
 try:
     nap(2); shot('210-four')
     # a square picture on a wide screen: top and bottom are cut away, the four colours meet in the middle
@@ -44,6 +44,6 @@ try:
     sh(f'rm -f {cfg}'); nap(3.5)
     key('alt', 'tab'); key('meta_l', 'f'); shot('216-full'); check("a full-screen window hides it", near('216-full', 10, 10, (246, 245, 244), 30), pixel('216-full', 10, 10))
     key('meta_l', 'f'); click(1200, 700); typ('a'); check("a click on it is a click on empty ground", not state('two').get('active'), state('two'))
-    errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
+    errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
 finally:
     sh(f'rm -f {cfg}')

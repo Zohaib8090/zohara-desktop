@@ -9,6 +9,7 @@ members = [
     "crates/shell-services",
     "crates/preset",
     "crates/preset-ui",
+    "crates/notifications",
     "crates/shell-surface",
     "crates/shell-parts",
     "bins/zohara-shell",

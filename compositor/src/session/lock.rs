@@ -41,8 +41,8 @@ pub struct Lock {
 impl Lock {
     pub fn new(dh: &smithay::reexports::wayland_server::DisplayHandle) -> Self {
         Self {
-            // as on other compositors, any program may ask to lock
-            manager: SessionLockManagerState::new::<State, _>(dh, |_| true),
+            // as on other compositors, any program may ask to lock (not one that came through the X11 satellite)
+            manager: SessionLockManagerState::new::<State, _>(dh, crate::x11::may_use),
             locked: false,
             owner: None,
             waiting: None,
@@ -73,11 +73,23 @@ impl SessionLockHandler for State {
         }
         self.let_go_of_everything();
         self.lock.locked = true;
+        // a screen a program turned off shows the lock: its picture holds no content
+        self.wake_program_offs();
+        self.peek = None;
+        self.end_pick();
+        self.forget_delayed_screenshot();
+        // the shell's pickers close: nothing of them stays open over the lock
+        self.spawn("exec zohara-shell --toggle close-pickers");
         self.lock.owner = Some(confirmation.ext_session_lock().clone());
         self.lock.surfaces.clear();
         self.lock.waiting = Some(confirmation);
         // screens that are off or not drawn now show nothing already
-        self.lock.screens_left = self.space.outputs().filter(|o| self.draws(o)).cloned().collect();
+        // mirrors are not in the space, and they too must show a locked picture
+        #[cfg_attr(not(feature = "drm"), allow(unused_mut))]
+        let mut lit: Vec<Output> = self.space.outputs().cloned().collect();
+        #[cfg(feature = "drm")]
+        lit.extend(self.mirror_outputs());
+        self.lock.screens_left = lit.into_iter().filter(|o| self.draws(o)).collect();
         self.confirm_lock_if_shown();
     }
 
@@ -123,6 +135,30 @@ impl State {
         self.spawn_on_own_connection(command, ClientState { locker: true, ..Default::default() }, false, "start the lock program");
     }
 
+    /// Locked, and a picture without the windows is on every screen.
+    pub fn lock_is_confirmed(&self) -> bool {
+        self.lock.locked && self.lock.waiting.is_none()
+    }
+
+    /// Locks with no lock program yet: the screens are black, as when the program dies, and it is started again.
+    pub fn lock_without_program(&mut self) {
+        if self.lock.locked {
+            return;
+        }
+        self.let_go_of_everything();
+        self.lock.locked = true;
+        // a screen a program turned off shows the lock: its picture holds no content
+        self.wake_program_offs();
+        self.peek = None;
+        self.end_pick();
+        self.lock.owner = None;
+        self.lock.waiting = None;
+        self.lock.screens_left.clear();
+        self.lock.surfaces.clear();
+        // one was started a moment ago: give it its time before another
+        self.lock.revived.push(Instant::now());
+    }
+
     /// The lock program died: start it again, but not in a tight loop if it cannot stay up.
     fn revive_locker(&mut self) {
         if !self.lock_is_orphaned() {
@@ -153,6 +189,11 @@ impl State {
 
     /// Menus close and drags end: nothing begun before the lock may carry on behind or over it.
     fn let_go_of_everything(&mut self) {
+        self.close_window_menu();
+        self.close_switcher();
+        self.close_overview();
+        self.close_layouts();
+        self.end_close_pick();
         self.dismiss_popups();
         let keyboard = self.seat.get_keyboard().unwrap();
         if keyboard.is_grabbed() {
@@ -184,7 +225,7 @@ impl State {
         pointer.frame(self);
     }
 
-    /// A screen has shown a picture made while locked.
+    /// A screen has shown a picture made while locked, or went dark.
     pub fn lock_shown_on(&mut self, output: &Output) {
         if self.lock.waiting.is_some() {
             self.lock.screens_left.retain(|o| o != output);
@@ -256,5 +297,7 @@ impl State {
         if keyboard.current_focus() != wanted {
             keyboard.set_focus(self, wanted, SERIAL_COUNTER.next_serial());
         }
+        // no input method for the lock program's password, nor for anything behind it
+        self.cut_off_typing();
     }
 }

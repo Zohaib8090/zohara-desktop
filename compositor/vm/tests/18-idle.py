@@ -28,6 +28,6 @@ try:
     key('shift'); nap(1)
     # switching consoles while the screen is off
     nap(9); sh('sudo chvt 1'); nap(2); sh('sudo chvt 3'); nap(2); vm.move(900, 600); nap(2); shot('139-vt'); check("after switching consoles while off it comes back", lit('139-vt') or dark('139-vt') > 0.1, dark('139-vt'))
-    errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic\\|could not switch\\|screen error\\|could not show' | tail -5"); check("no errors", errs.strip() == '', errs)
+    errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic\\|could not switch\\|screen error\\|could not show' | tail -5"); check("no errors", errs.strip() == '', errs)
 finally:
     sh(f'rm -f {cfg}')

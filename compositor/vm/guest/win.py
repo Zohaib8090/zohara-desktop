@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-# test only: win.py NAME [maximized|fullscreen]
+# test only: win.py NAME [maximized|fullscreen] [alone] [twin] [modal]
 import sys, gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk, GLib, Gdk
 name = sys.argv[1]; start = sys.argv[2] if len(sys.argv) > 2 else ""
 def log(*a): print(name, *a, flush=True)
+# "alone": an app_id of its own (NAME); otherwise every win.py window counts as one program
+if "alone" in sys.argv[2:]: GLib.set_prgname(name)
 def activate(app):
+    # always light, whatever the desktop's setting is: the tests know these windows by their colour
+    look = Gtk.Settings.get_default(); look.set_property("gtk-application-prefer-dark-theme", False)
+    if look.find_property("gtk-interface-color-scheme"): look.set_property("gtk-interface-color-scheme", Gtk.InterfaceColorScheme.LIGHT)
     w = Gtk.ApplicationWindow(application=app, title=name); w.set_default_size(560, 360)
     h = Gtk.HeaderBar(); h.set_decoration_layout(":minimize,maximize,close"); w.set_titlebar(h)
     m = Gtk.MenuButton(label="Menu"); p = Gtk.Popover(); v = Gtk.Box(orientation=1, spacing=6)
@@ -13,7 +18,7 @@ def activate(app):
         b = Gtk.Button(label=t); b.connect("clicked", lambda b: log("menu item", b.get_label())); v.append(b)
     def dialog(_):
         p.popdown()
-        d = Gtk.Window(title="DLG", transient_for=w); d.set_default_size(300, 160); e = Gtk.Entry(margin_top=30, margin_start=30, margin_end=30)
+        d = Gtk.Window(title="DLG", transient_for=w, modal="modal" in sys.argv[2:]); d.set_default_size(300, 160); e = Gtk.Entry(margin_top=30, margin_start=30, margin_end=30)
         e.connect("changed", lambda e: log("dialog text", e.get_text())); d.set_child(e); d.present(); e.grab_focus(); log("dialog open")
     bd = Gtk.Button(label="Dialog item"); bd.connect("clicked", dialog); v.append(bd)
     p.set_child(v); m.set_popover(p); p.connect("notify::visible", lambda p, _: log("menu visible", p.get_visible())); h.pack_start(m)
@@ -39,4 +44,16 @@ def activate(app):
     if start == "maximized": w.maximize()
     if start == "fullscreen": w.fullscreen()
     w.present(); en.grab_focus()
+    # "modal": its dialog opens by itself a moment later, as a modal one (xdg-dialog-v1 through GTK)
+    if "modal" in sys.argv[2:]: GLib.timeout_add(1200, lambda: (dialog(None), False)[1])
+    # "twin": a second window of this same program (the same client), for tests of one program's windows
+    if "twin" in sys.argv[2:]:
+        t = Gtk.ApplicationWindow(application=app, title=name + "B"); t.set_default_size(420, 260)
+        t.set_child(Gtk.Label(label="Twin " + name)); t.present()
+        t.connect("close-request", lambda *_: (log("twin closed"), False)[1])
+        tlast = [None]
+        def twin_watch():
+            if t.is_active() != tlast[0]: tlast[0] = t.is_active(); log("twin state active=%s" % tlast[0])
+            return True
+        GLib.timeout_add(250, twin_watch)
 a = Gtk.Application(application_id=None, flags=32); a.connect("activate", activate); a.run([])

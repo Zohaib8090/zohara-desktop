@@ -311,7 +311,7 @@ fn install_menu_css(look: &LookConfig, sizes: &MenuSizes) -> CssProvider {
     });
     let text = sizes
         .text
-        .map(|t| format!("box.zohara-start-menu {{ font-size: {t}px; }} "))
+        .map(|t| format!("box.zohara-start-menu {{ font-size: {}; }} ", crate::bar::font_size(i32::from(t))))
         .unwrap_or_default();
     // Nearly solid when blur is off; translucent when blur is on.
     let alpha = if look.glass.blur {
@@ -333,7 +333,10 @@ fn install_menu_css(look: &LookConfig, sizes: &MenuSizes) -> CssProvider {
            border-color: transparent; box-shadow: none; }} \
          box.zohara-start-menu button:hover {{ background: rgba(127, 127, 127, 0.32); }} \
          box.zohara-folder-tile {{ background-color: rgba(255, 255, 255, 0.06); \
-           border-radius: 8px; padding: 6px; }}"
+           border-radius: 8px; padding: 6px; }} \
+         box.zohara-start-menu popover > contents, box.zohara-start-menu popover > arrow {{ \
+           background-color: rgb({r}, {g}, {b}); color: {fg}; \
+           border: 1px solid rgba(127, 127, 127, 0.35); }}"
     );
 
     let css = CssProvider::new();

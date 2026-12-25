@@ -13,7 +13,12 @@ A preset describes how the whole desktop looks and behaves. The owner authors th
 1. Data only. No code, scripts, shell commands, raw CSS, URLs to fetch, or paths outside the preset.
 2. Every value is typed and range-checked. Styling is made from named tokens; we generate the CSS.
 3. Parts are referred to by names built into the shell. An unknown part, key or schema version is rejected with a readable message; nothing is half-applied.
-4. Import limits: archive at most 50 MB unpacked, at most 100 files, images only PNG, JPEG or SVG without scripts or external references; no links, no absolute or `..` paths.
+4. What a preset file may contain (checked when it is loaded, by `crates/preset`): `accent` is `#` and 6 or 8 hex digits;
+   `icons`, `button_style`, the animations and `launcher.style` are 1 to 64 bytes of letters, digits and `- _ .`
+   (`font.family` may also have spaces); no control characters in any text; at most 16 bars, at most 4 on one edge, at
+   most 64 parts a bar, lists of apps at most 64 entries of 128 bytes, other part texts at most 512 bytes; the wallpaper
+   path starts with `assets/` and has no `..`, `:`, `\` or empty parts.
+5. Import limits: archive at most 50 MB unpacked, at most 100 files, images only PNG, JPEG or SVG without scripts or external references; no links, no absolute or `..` paths.
 5. A preset never installs software. If it names something missing (a font, an icon set, a tiling script), say so and use the fallback.
 6. Settings that touch the desktop underneath (Plasma keys, shortcuts) come from an allow-list; old values are saved for undo.
 7. Programs a preset pins are app ids only. Missing ones are skipped.
@@ -45,7 +50,7 @@ radius = 14                   # 0 .. 32
 buttons = "right"             # left | right
 button_style = "round"
 corner_radius = 10            # our compositor only; on Plasma: above 0 means "rounded"
-open_animation = "scale"      # from a built-in list
+open_animation = "scale"      # a short name: letters, digits, - _ . (checked for shape, not against a list)
 minimize_animation = "squash"
 tiling = "off"                # off | tiling
 gap = 8                       # 0 .. 48
@@ -78,8 +83,8 @@ type = "clock"
 show_date = true
 
 [launcher]
-style = "grid-with-folders"   # built-in launcher layouts
-width = 720                   # 360 .. 1600
+style = "grid-with-folders"   # a short name, like the animations; the shell ignores one it does not know
+width = 720                   # 320 .. 1600
 recommended = true
 ```
 
@@ -119,16 +124,73 @@ text = 14                     # 6 .. 48
 [ui.buttons]                  # minimise, maximise, close; their side is [windows] buttons
 size = 24                     # 8 .. 48, never taller than the title bar
 spacing = 10                  # 0 .. 32
+# which buttons, left to right, at each end; without these two lines [windows] buttons decides
+left = ["close"]
+right = ["snap-left", "snap-right", "fullscreen", "minimise", "maximise"]
+                              # a name nothing provides shows no button; at most 8 a side; names only, nothing is run
 
 [ui.border]
 width = 2                     # 0 .. 16
+
+[ui.window_menu]              # the menu of a window's title bar (Zohara compositor)
+width = 200                   # 140 .. 480
+row = 32                      # 20 .. 64, the height of one entry
+text = 13                     # 6 .. 48
+radius = 10                   # 0 .. 64
+
+[ui.window]                   # windows in the Zohara compositor
+width = 900                   # 200 .. 3840, what a new window is asked to be; a program may answer otherwise
+height = 600                  # 120 .. 2160, never more than the screen has room for; dialogs keep their own size
+gap = 8                       # 0 .. 64, around snapped windows and between the halves
 ```
 
-Not sized yet: new windows' size, gaps between snapped windows, a notification panel (none exists).
+```toml
+[ui.notifications]            # popups and the list of notifications (zohara-shell)
+width = 360                   # 240 .. 640, never wider than the screen
+icon = 40                     # 12 .. 96
+text = 13                     # 6 .. 48
+spacing = 8                   # 0 .. 48
+padding = 12                  # 0 .. 32
+radius = 12                   # 0 .. 64; the look's radius when unset (12 if that is 0)
+```
+
+The shell answers `org.freedesktop.Notifications`. Where another program already does (Plasma), the shell leaves it
+alone. The list opens from the `notifications` part of a bar. It keeps the newest 50, in memory only. Text is cut off at
+a limit and nothing from it is run. Of markup only bold, italic and `http`/`https` links are read, in the body; a link is
+opened only by a click.
+
+```toml
+[notifications]               # how they are shown
+popup_seconds = 5             # 1 .. 60: how long a pop-up stays when its program does not say
+hide_when_locked = true       # only the program's name while the screen is locked
+```
+
+**The window of sizes** ("Desktop sizes" in the start menu, `settings` on the shell's control pipe, or
+`zohara-shell --settings`) changes every size above, a bar's `size` and `margin`, and `launcher.width`, with sliders.
+It edits `desktop.toml` in place (comments and other settings stay), has Undo, Reset per size and Reset all, and will
+not write over a file it cannot read without keeping a copy (`desktop.toml.broken`). Button lists are not edited there.
+The list it offers comes from `crates/ui-sizes`.
+
+## Graphics card per app (laptops with an Intel and an NVIDIA card)
+
+```toml
+[gpu.apps]                    # app id = the .desktop file's name without ".desktop"
+"org.kde.dolphin" = "intel"   # auto (or hybrid) | intel | nvidia
+steam = "nvidia"
+```
+
+An app not listed gets no preference (the system decides). The shell turns each choice into environment variables of
+a fixed table for programs it starts (`crates/shell-services/src/gpu.rs`): NVIDIA gets `__NV_PRIME_RENDER_OFFLOAD`,
+`__GLX_VENDOR_LIBRARY_NAME=nvidia`, `__VK_LAYER_NV_optimus=NVIDIA_only` and the NVIDIA EGL file; Intel gets the Mesa
+equivalents and the Intel Vulkan file. **This is a preference, not a lock:** it works for programs whose OpenGL, EGL
+and Vulkan libraries read these variables, and a program can still open the other card itself. A preset never holds a
+command or a variable name, only these choices (at most 256 apps; ids of letters, digits and `. _ + -`). Choices apply
+to programs started from the shell's menu and bars, not to ones started elsewhere. Not here yet: a choice for the
+whole session, a card per monitor, and the Settings page with the switches.
 
 ## Parts (grows with the shell; each has typed options and a keyboard path)
 
-launcher-button, tasks, pinned-apps, spacer, separator, clock, calendar, tray, quick-settings, volume, network, battery, media, notifications, workspaces, window-title, app-menu, show-desktop, search, island, dock-folder, weather, system-monitor.
+launcher-button, tasks, pinned-apps, spacer, separator, clock, calendar, tray, quick-settings, volume, network, battery, media, notifications, workspaces, window-title, app-menu, show-desktop, keyboard-layout, search, island, dock, dock-folder, weather, system-monitor.
 
 ## Stages
 

@@ -26,6 +26,15 @@ pub struct Idle {
     inhibitors: HashSet<WlSurface>,
     last_input: Instant,
     pub screens_off: bool,
+    /// When the pointer last moved, was clicked or scrolled.
+    pointer_seen: Instant,
+    /// Not drawn for now (the settings hide it). Where it is and what is under it are not changed.
+    pub pointer_hidden: bool,
+}
+
+/// Whether the pointer has been still long enough to hide: `after` seconds, 0 never.
+fn still_long_enough(after: u64, still: Duration) -> bool {
+    after != 0 && still >= Duration::from_secs(after)
 }
 
 impl Idle {
@@ -36,6 +45,8 @@ impl Idle {
             inhibitors: HashSet::new(),
             last_input: Instant::now(),
             screens_off: false,
+            pointer_seen: Instant::now(),
+            pointer_hidden: false,
         }
     }
 }
@@ -60,20 +71,58 @@ impl State {
     /// A key, movement or touch.
     pub fn someone_is_here(&mut self) {
         self.idle.last_input = Instant::now();
+        self.forget_idle_suspend();
         let seat = self.seat.clone();
         self.idle.notifier.notify_activity(&seat);
         if self.idle.screens_off {
             self.idle.screens_off = false;
             #[cfg(feature = "drm")]
             self.screens_on();
+            self.announce_power();
+        }
+        self.wake_program_offs();
+    }
+
+    /// The pointer moved, was clicked or scrolled: it is drawn again.
+    pub fn pointer_used(&mut self) {
+        self.idle.pointer_seen = Instant::now();
+        self.idle.pointer_hidden = false;
+    }
+
+    /// A key was pressed: with `hide_while_typing` the pointer is not drawn until it is used again.
+    pub fn key_pressed_for_pointer(&mut self) {
+        if self.config.mouse.hide_while_typing {
+            self.idle.pointer_hidden = true;
         }
     }
 
+    /// Hides the pointer once it has been still for `hide_after` seconds.
+    fn hide_still_pointer(&mut self) {
+        if still_long_enough(self.config.mouse.hide_after, self.idle.pointer_seen.elapsed()) {
+            self.idle.pointer_hidden = true;
+        }
+    }
+
+    /// Time that must not count: nothing of what is done elsewhere is seen here.
+    pub fn not_idle(&mut self) {
+        self.idle.last_input = Instant::now();
+    }
+
+    /// How long since a key, movement or touch (or since a program stopped keeping the screen on).
+    pub fn idle_for(&self) -> Duration {
+        self.idle.last_input.elapsed()
+    }
+
     /// Whether a program that is on the screen asks for it to stay on. Hidden programs do not count.
-    fn kept_awake(&self) -> bool {
+    pub fn kept_awake(&self) -> bool {
         // behind the lock nothing is on the screen
         if self.lock.locked {
             return false;
+        }
+        // a window rule's `idle_inhibit = "fullscreen"`
+        let full = |w: &smithay::desktop::Window| windows::keeps_awake_fullscreen(w) && windows::mode(w) == windows::Mode::Fullscreen;
+        if self.space.elements().any(full) {
+            return true;
         }
         self.idle.inhibitors.iter().any(|surface| {
             if !surface.alive() || !windows::has_picture(surface) {
@@ -104,11 +153,26 @@ impl State {
                 state.idle.screens_off = true;
                 #[cfg(feature = "drm")]
                 state.screens_off();
+                state.announce_power();
             }
+            state.idle_suspend();
+            state.hide_still_pointer();
             TimeoutAction::ToDuration(LOOK)
         });
         if let Err(e) = added {
             eprintln!("zohara-session: the screen will stay on: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pointer_is_hidden_after_the_chosen_time_only() {
+        assert!(!still_long_enough(0, Duration::from_secs(100_000)));
+        assert!(!still_long_enough(30, Duration::from_secs(29)));
+        assert!(still_long_enough(30, Duration::from_secs(30)));
     }
 }

@@ -46,6 +46,8 @@ impl TouchGrab<State> for TouchMoveSurfaceGrab {
         let delta = event.location - self.start_data.location;
         let new_location = self.initial_window_location.to_f64() + delta;
         data.space.map_element(self.window.clone(), new_location.to_i32_round(), true);
+        data.show_drop(&self.window, self.start_data.location, event.location, true);
+        crate::frame::size_label::show_moving(data, &self.window);
     }
 
     fn frame(&mut self, _data: &mut State, _handle: &mut TouchInnerHandle<'_, State>) {}
@@ -70,5 +72,8 @@ impl TouchGrab<State> for TouchMoveSurfaceGrab {
     fn unset(&mut self, data: &mut State) {
         // not left where it cannot be taken hold of again
         data.keep_reachable(&self.window);
+        data.snap_hint.set(None);
+        data.layout_bar = None;
+        data.size_label = None;
     }
 }

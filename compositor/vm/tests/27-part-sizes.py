@@ -26,7 +26,8 @@ try:
     preset(base.replace('size = 48', 'size = 80').replace('visibility = "always"', 'visibility = "always"\n[bar.sizes.part.clock]\ntext = 30'))
     shot('271-big'); big = ink('271-big', '300x80+980+720')
     r1 = room(); check("a thicker bar applies at once", r1 == (1280, 720), (r1, log_tail()))
-    check("the clock has a text size of its own", usual > 5 and big >= usual * 2, (usual, big))
+    # a digit is 11 or 12 pixels high, depending on which one it is
+    check("the clock has a text size of its own", usual > 5 and big >= usual * 1.8, (usual, big))
     preset(base.replace('floating = false', 'floating = true').replace('margin = 0', 'margin = 12'))
     r2 = room(); shot('272-floating'); check("a floating bar leaves exactly its margin and itself", r2 == (1280, 740), r2)
     left = '\n[[bar]]\nid = "side-bar"\nscreen = "primary"\nedge = "left"\nsize = 64\nlength = "fill"\nalign = "center"\nfloating = false\nmargin = 0\nvisibility = "always"\n[bar.sizes]\nicon = 30\nspacing = 20\npadding = 6\n[[bar.part]]\ntype = "dock"\napps = ["zohara-test-app1", "zohara-test-app2", "zohara-test-app3"]\n[[bar.part]]\ntype = "spacer"\n[[bar.part]]\ntype = "clock"\n'
@@ -47,6 +48,6 @@ try:
     check("Escape closes the menu while searching", events()[-1] == 'menu:closed' or 'menu:closed' in events()[-3:], events()[-5:])
     key('alt', 'tab'); typ('z'); check("and typing goes back to the window", last('two', 'text').endswith('z'), last('two', 'text'))
     check("the shell is still running", sh('pgrep -cf "[z]ohara-surface-runner"').strip() == '1', log_tail())
-    errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i panic | tail -3; grep -i panic /tmp/wmtest/shell.log"); check("no panic", errs.strip() == '', errs)
+    errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i panic | tail -3; grep -i panic /tmp/wmtest/shell.log"); check("no panic", errs.strip() == '', errs)
 finally:
     sh('cat > /tmp/wmtest/shell.toml', base.encode())

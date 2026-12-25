@@ -7,7 +7,7 @@ def figures():
     return (int(out[0]) // 1024, int(out[1])) if len(out) == 2 else (0, 0)
 def one():
     sh(ENV + " timeout 40 sh churn.sh >/dev/null 2>&1")
-    for combo in (('meta_l', 'up'), ('meta_l', 'left'), ('meta_l', 'down'), ('meta_l', 'f'), ('meta_l', 'f'), ('alt', 'tab'), ('meta_l', 'm'), ('alt', 'tab')):
+    for combo in (('meta_l', 'up'), ('meta_l', 'left'), ('meta_l', 'down'), ('meta_l', 'down'), ('meta_l', 'f'), ('meta_l', 'f'), ('alt', 'tab'), ('meta_l', 'm'), ('alt', 'tab')):
         vm.press(*combo); time.sleep(0.25)
     click(158, 115); key('esc'); finger('drag 470 115 600 300 8'); finger('drag 600 300 470 115 8'); vm.press('print'); time.sleep(0.5)
 # memory climbs and settles over the first rounds (buffers, pictures, caches): measured after that
@@ -22,8 +22,8 @@ nap(5); late = figures()
 check("the session survived the churn", sh('pgrep -nx zohara-session').strip() == pid, (pid, sh('pgrep -nx zohara-session')))
 check("memory levels off", late[0] - early[0] < 25, (early, late))
 check("open files level off", late[1] - early[1] <= 4, (early, late))
-errs = sh(f"sudo journalctl _PID={pid} --no-pager | grep -i 'panic' | grep -v 'TryFromIntError\\|handlers.rs:190' | tail -5")
-faults = sh(f"sudo journalctl _PID={pid} --no-pager | grep -c 'caused a fault'").strip()
+errs = sh(f"sudo journalctl -b _PID={pid} --no-pager | grep -i 'panic' | grep -v 'TryFromIntError\\|handlers.rs:190' | tail -5")
+faults = sh(f"sudo journalctl -b _PID={pid} --no-pager | grep -c 'caused a fault'").strip()
 check("no panic other than the known one in the library", all('wayland/shm' in l or 'panicked at' not in l for l in errs.split('\n')), errs)
 click(660, 480); click(392, 220); typ('z'); check("and still works", 'z' in last('two', 'text') + last('one', 'text'), (last('one', 'text'), last('two', 'text')))
 print('   faults survived:', faults, ' memory', early[0], '->', late[0], 'MB, files', early[1], '->', late[1])

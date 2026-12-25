@@ -12,12 +12,13 @@ use gtk4::{
 };
 use gtk4_layer_shell::{Edge as LayerEdge, Layer, LayerShell};
 use shell_adapter::AppsService;
+use shell_model::marks::TaskMarks;
 use shell_model::preset::{
     BarAlign, BarConfig, BarLength, BarScreen, BarVisibility, Edge, LookConfig, PART_NAMES,
 };
 
 use crate::apply_kwin_blur;
-use shell_model::{WindowId, WindowInfo};
+use shell_model::{SurfaceRect, WindowId, WindowInfo, WorkspaceId, WorkspaceInfo};
 use shell_parts::{PartContext, build_part_with_context, part_type_name};
 
 pub type SurfaceEventCallback = Rc<dyn Fn(&str)>;
@@ -25,6 +26,9 @@ pub type SurfaceEventCallback = Rc<dyn Fn(&str)>;
 type HookList = Rc<RefCell<Vec<Rc<dyn Fn()>>>>;
 /// Return value of `setup_autohide`: (trigger_window, hide_fn, reveal_fn).
 type AutohideResult = (ApplicationWindow, Rc<dyn Fn()>, Rc<dyn Fn()>);
+
+/// The click of the notifications button, and the number it shows.
+type NotificationsHook = (Rc<dyn Fn()>, Rc<Cell<usize>>);
 
 /// Live GTK4 layer-shell surface(s) for a single `BarConfig` (bar window + optional auto-hide trigger).
 pub struct BarSurface {
@@ -63,14 +67,31 @@ pub struct SurfaceManager {
     reveal_hooks: HookList,
     /// Shared live window list for Tasks parts (S7+).
     windows: Rc<RefCell<Vec<WindowInfo>>>,
+    /// The marks on the task buttons: badges, progress and attention (from the launcher and the compositor).
+    task_marks: Rc<RefCell<TaskMarks>>,
+    /// The virtual desktops, for Workspaces parts, and what a click on one does.
+    desktops: Rc<RefCell<Vec<WorkspaceInfo>>>,
+    on_desktop_click: Option<Rc<dyn Fn(WorkspaceId)>>,
     /// Optional window activation callback for Tasks parts.
     on_window_click: Option<Rc<dyn Fn(WindowId)>>,
+    /// Optional close callback for the windows listed by a grouped task button.
+    on_window_close: Option<Rc<dyn Fn(WindowId)>>,
+    /// The window pictures for the task buttons' cards (`None`: no cards).
+    thumbs: Option<Rc<shell_parts::thumbs_bus::ThumbBus>>,
+    /// Told where a window's button is on the screens.
+    on_window_button: Option<Rc<dyn Fn(WindowId, SurfaceRect)>>,
     /// Fixed clock text for `--test-mode` (S7 / P5).
     fixed_clock: Option<String>,
     /// Where task and dock icons come from.
     apps: Option<Rc<dyn AppsService>>,
+    /// What the notifications button does, and the number it shows.
+    notifications: Option<NotificationsHook>,
+    /// What the Wi-Fi, sound and battery button does.
+    quick_settings: Option<Rc<dyn Fn()>>,
     /// Set while something (the Start menu) needs the hiding bars to stay.
     held: Rc<Cell<bool>>,
+    /// The size of all text, as a factor of the usual one.
+    text: f64,
 }
 
 impl SurfaceManager {
@@ -113,10 +134,19 @@ impl SurfaceManager {
             hide_hooks: Rc::new(RefCell::new(Vec::new())),
             reveal_hooks: Rc::new(RefCell::new(Vec::new())),
             windows: Rc::new(RefCell::new(Vec::new())),
+            task_marks: Rc::new(RefCell::new(TaskMarks::default())),
+            desktops: Rc::new(RefCell::new(Vec::new())),
+            on_desktop_click: None,
             on_window_click: None,
+            on_window_close: None,
+            thumbs: None,
+            on_window_button: None,
             fixed_clock: None,
             apps: None,
+            notifications: None,
+            quick_settings: None,
             held: Rc::new(Cell::new(false)),
+            text: 1.0,
         }));
 
         mgr.borrow().rebuild();
@@ -142,6 +172,14 @@ impl SurfaceManager {
         self.rebuild();
     }
 
+    /// The size of all text changed: bars are made again with room for it.
+    pub fn set_text_factor(&mut self, factor: f64) {
+        if factor != self.text {
+            self.text = factor;
+            self.rebuild();
+        }
+    }
+
     /// Return the ordered list of part type names (kebab-case) across all bars.
     /// Used for the parts-dump file in tests and tooling.
     pub fn part_names(&self) -> Vec<String> {
@@ -151,14 +189,41 @@ impl SurfaceManager {
             .collect()
     }
 
+    /// The marks on the task buttons, as the launcher and the compositor report them now.
+    pub fn set_task_marks(&self, marks: TaskMarks) {
+        *self.task_marks.borrow_mut() = marks;
+    }
+
     /// Update the live window list shown in `Tasks` parts (S7+).
     pub fn set_windows(&self, windows: Vec<WindowInfo>) {
         *self.windows.borrow_mut() = windows;
     }
 
+    /// The virtual desktops as they are now.
+    pub fn set_desktops(&self, desktops: Vec<WorkspaceInfo>) {
+        *self.desktops.borrow_mut() = desktops;
+    }
+
+    pub fn set_on_desktop_click(&mut self, cb: Rc<dyn Fn(WorkspaceId)>) {
+        self.on_desktop_click = Some(cb);
+        self.rebuild();
+    }
+
     /// Give the bars the program list their icons come from.
     pub fn set_apps(&mut self, apps: Rc<dyn AppsService>) {
         self.apps = Some(apps);
+        self.rebuild();
+    }
+
+    /// Wire the notifications button: its click and the number on it.
+    pub fn set_notifications(&mut self, click: Rc<dyn Fn()>, count: Rc<Cell<usize>>) {
+        self.notifications = Some((click, count));
+        self.rebuild();
+    }
+
+    /// Wire the Wi-Fi, sound and battery button.
+    pub fn set_quick_settings(&mut self, click: Rc<dyn Fn()>) {
+        self.quick_settings = Some(click);
         self.rebuild();
     }
 
@@ -171,6 +236,23 @@ impl SurfaceManager {
     /// Set the callback invoked when a window button in `Tasks` is clicked.
     pub fn set_on_window_click(&mut self, cb: Option<Rc<dyn Fn(WindowId)>>) {
         self.on_window_click = cb;
+        self.rebuild();
+    }
+
+    /// Set the callback invoked when a window is closed from a grouped task button's list.
+    /// The source of the window pictures for the task buttons' cards.
+    pub fn set_thumbs(&mut self, thumbs: Option<Rc<shell_parts::thumbs_bus::ThumbBus>>) {
+        self.thumbs = thumbs;
+    }
+
+    pub fn set_on_window_close(&mut self, cb: Option<Rc<dyn Fn(WindowId)>>) {
+        self.on_window_close = cb;
+        self.rebuild();
+    }
+
+    /// Set the callback told where each window's button is on the screens.
+    pub fn set_on_window_button(&mut self, cb: Option<Rc<dyn Fn(WindowId, SurfaceRect)>>) {
+        self.on_window_button = cb;
         self.rebuild();
     }
 
@@ -262,14 +344,24 @@ impl SurfaceManager {
             on_launcher_click: self.on_launcher.clone(),
             on_event: self.on_event.clone(),
             windows: Some(Rc::clone(&self.windows)),
+            marks: Some(Rc::clone(&self.task_marks)),
             on_window_click: self.on_window_click.clone(),
+            on_window_close: self.on_window_close.clone(),
+            thumbs: self.thumbs.clone(),
+            on_window_button: self.on_window_button.clone(),
+            workspaces: Some(Rc::clone(&self.desktops)),
+            on_workspace_click: self.on_desktop_click.clone(),
             fixed_clock: self.fixed_clock.clone(),
             apps: self.apps.clone(),
+            on_notifications_click: self.notifications.as_ref().map(|n| Rc::clone(&n.0)),
+            notification_count: self.notifications.as_ref().map(|n| Rc::clone(&n.1)),
+            on_quick_settings_click: self.quick_settings.clone(),
             ..Default::default()
         };
 
         let mut new_active = Vec::new();
         for cfg in &self.bars {
+            let cfg = &grown_bar(cfg, self.text);
             match cfg.screen {
                 BarScreen::Primary => {
                     let primary = monitors
@@ -391,10 +483,40 @@ fn bar_css(look: &LookConfig, bars: &[BarConfig]) -> String {
            border-color: transparent; box-shadow: none; color: inherit; }} \
          window.zohara-bar button:hover {{ background: rgba(127, 127, 127, 0.28); }} \
          window.zohara-bar button.zohara-launcher-btn {{ padding: 2px 15px; }} \
-         window.zohara-bar .zohara-part-launcher-button {{ font-size: 20px; }} \
+         window.zohara-bar .zohara-part-launcher-button {{ font-size: 15pt; }} \
          window.vertical button {{ padding: 2px; }} \
          window.vertical button.zohara-launcher-btn {{ padding: 2px; }} \
-         window.zohara-autohide-trigger {{ background-color: rgba(0, 0, 0, 0.01); }}"
+         window.zohara-autohide-trigger {{ background-color: rgba(0, 0, 0, 0.01); }} \
+         popover.zohara-calendar > contents, popover.zohara-calendar > arrow, \
+         popover.zohara-calendar calendar {{ background-color: rgb({r}, {g}, {b}); color: {text}; \
+           border-color: rgba(127, 127, 127, 0.35); }} \
+         popover.zohara-task-popover > contents, popover.zohara-task-popover > arrow {{ \
+           background-color: rgb({r}, {g}, {b}); color: {text}; border-color: rgba(127, 127, 127, 0.35); }}"
+    );
+    // the desktop shown; the colour is checked when the preset is read
+    css.push_str(&format!(
+        " window.zohara-bar .zohara-workspaces button.active {{ background: {}; color: #ffffff; }}",
+        look.accent
+    ));
+    // the taskbar's marks: the count, the progress line along the foot, and the attention line under a button
+    css.push_str(&format!(
+        " window.zohara-bar .zohara-task-badge {{ background: {accent}; color: #ffffff; border-radius: 8px; \
+          min-width: 12px; padding: 0 3px; font-size: 6.75pt; font-weight: bold; }} \
+          window.zohara-bar .zohara-task-progress trough {{ min-height: 3px; min-width: 0; background: rgba(127, 127, 127, 0.3); }} \
+          window.zohara-bar .zohara-task-progress progress {{ min-height: 3px; min-width: 0; background: {accent}; }} \
+          window.zohara-bar button.zohara-task-attention {{ box-shadow: inset 0 -3px 0 {accent}; }}",
+        accent = look.accent
+    ));
+    // tray icons stand close together; one that needs attention is lined like a task button
+    css.push_str(&format!(
+        " window.zohara-bar .zohara-tray button {{ padding: 2px; }} \
+          window.zohara-bar button.zohara-tray-attention {{ box-shadow: inset 0 -3px 0 {}; }}",
+        look.accent
+    ));
+    // the show-desktop strip is a few pixels, not a button
+    css.push_str(
+        " window.zohara-bar .zohara-show-desktop { min-width: 0; min-height: 0; padding: 0; margin: 0; border-radius: 0; \
+          border: none; background: rgba(127, 127, 127, 0.35); }",
     );
     for bar in bars {
         // the id is checked when the preset is read: letters, digits and dashes
@@ -405,21 +527,26 @@ fn bar_css(look: &LookConfig, bars: &[BarConfig]) -> String {
             css.push_str(&format!(" {on}.floating {{ border-radius: {radius}px; }}"));
         }
         if let Some(text) = sizes.text {
-            let text = i32::from(text).min(most_text(bar));
-            css.push_str(&format!(" {on} {{ font-size: {text}px; }}"));
+            let text = i32::from(text).min(most_text(bar, 0));
+            css.push_str(&format!(" {on} {{ font-size: {}; }}", font_size(text)));
         }
         for kind in PART_NAMES {
             let Some(own) = sizes.part.get(*kind) else {
                 continue;
             };
-            if let Some(text) = own.text {
-                let text = i32::from(text).min(most_text(bar));
+            let padding = own
+                .padding
+                .map_or(0, |p| i32::from(p).min((inner(bar) - 16).max(0) / 2));
+            // the text and the padding of a part share the room across the bar; so does the bar's text with a padding
+            let text = own.text.or(sizes.text.filter(|_| padding > 0));
+            if let Some(text) = text {
+                let text = i32::from(text).min(most_text(bar, padding));
                 css.push_str(&format!(
-                    " {on} .zohara-part-{kind} {{ font-size: {text}px; }}"
+                    " {on} .zohara-part-{kind} {{ font-size: {}; }}",
+                    font_size(text)
                 ));
             }
-            if let Some(padding) = own.padding {
-                let padding = i32::from(padding).min((inner(bar) - 16).max(0) / 2);
+            if own.padding.is_some() {
                 css.push_str(&format!(
                     " {on} .zohara-part-{kind} {{ padding: {padding}px; }}"
                 ));
@@ -429,11 +556,25 @@ fn bar_css(look: &LookConfig, bars: &[BarConfig]) -> String {
         if let Some(icon) = sizes.of("launcher-button").icon {
             let icon = i32::from(icon).min(room(bar));
             css.push_str(&format!(
-                " {on} .zohara-part-launcher-button {{ font-size: {icon}px; line-height: 1; }}"
+                " {on} .zohara-part-launcher-button {{ font-size: {}; line-height: 1; }}",
+                font_size(icon)
             ));
         }
     }
     css
+}
+
+/// A text size given in pixels, written in points: at the usual 96 dots per inch it is the same size, and GTK makes
+/// points (not pixels) larger with the person's text size.
+pub(crate) fn font_size(px: i32) -> String {
+    format!("{}pt", f64::from(px) * 0.75)
+}
+
+/// A bar at a text size: thicker above the usual size, so that the larger text has room. A smaller text keeps the bar.
+fn grown_bar(bar: &BarConfig, factor: f64) -> BarConfig {
+    let mut bar = bar.clone();
+    bar.size = (f64::from(bar.size) * factor.clamp(1.0, 2.0)).round() as u16;
+    bar
 }
 
 /// The padding inside a bar's edges: no more than leaves room for its parts, or the bar would grow past the room kept
@@ -452,9 +593,52 @@ fn room(bar: &BarConfig) -> i32 {
     (inner(bar) - 6).max(8)
 }
 
-/// The largest text whose line still fits across the bar.
-fn most_text(bar: &BarConfig) -> i32 {
-    (inner(bar) * 2 / 3).max(6)
+/// The largest text whose line still fits across the bar inside this much padding of its part.
+fn most_text(bar: &BarConfig, padding: i32) -> i32 {
+    ((inner(bar) - 2 * padding) * 2 / 3).max(6)
+}
+
+/// Where the bar is on the screens. A layer surface is not told, so it is worked out from what it is tied to; another
+/// bar's reserved room is not known here and leaves it that much off.
+fn place_of(win: &ApplicationWindow) -> Option<(i32, i32)> {
+    let screen = win
+        .surface()
+        .and_then(|s| gdk::Display::default()?.monitor_at_surface(&s))?
+        .geometry();
+    let along = |start, end, length, size| {
+        let margin = |edge| if win.is_anchor(edge) { win.margin(edge) } else { 0 };
+        place_along(
+            (win.is_anchor(start), win.is_anchor(end)),
+            (margin(start), margin(end)),
+            length,
+            size,
+        )
+    };
+    Some((
+        screen.x() + along(LayerEdge::Left, LayerEdge::Right, screen.width(), win.width()),
+        screen.y() + along(LayerEdge::Top, LayerEdge::Bottom, screen.height(), win.height()),
+    ))
+}
+
+/// Along one side of the screen: from the start when tied there, else from the end, else in the middle.
+fn place_along(tied: (bool, bool), margin: (i32, i32), length: i32, size: i32) -> i32 {
+    match tied {
+        (true, _) => margin.0,
+        (false, true) => length - size - margin.1,
+        (false, false) => (length - size) / 2,
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::place_along;
+
+    #[test]
+    fn a_bar_is_where_it_is_tied() {
+        assert_eq!(place_along((true, true), (8, 8), 1280, 1264), 8, "full length, floating");
+        assert_eq!(place_along((false, true), (0, 8), 800, 44), 748, "at the bottom, floating");
+        assert_eq!(place_along((false, false), (0, 0), 1280, 320), 480, "in the middle");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -570,6 +754,14 @@ fn spawn_bar(
         sizes: cfg.sizes.clone(),
         vertical: !horiz,
         room: room(cfg),
+        on_window_button: part_ctx.on_window_button.clone().map(|tell| {
+            let bar = win.downgrade();
+            Rc::new(move |id: WindowId, at: SurfaceRect| {
+                if let Some((x, y)) = bar.upgrade().and_then(|bar| place_of(&bar)) {
+                    tell(id, SurfaceRect { x: at.x + x, y: at.y + y, ..at });
+                }
+            }) as Rc<dyn Fn(WindowId, SurfaceRect)>
+        }),
         ..part_ctx.clone()
     };
     for part_spec in &cfg.part {
@@ -893,17 +1085,34 @@ visibility = "always"
     }
 
     #[test]
+    fn a_bar_grows_with_a_larger_text_and_keeps_its_size_for_a_smaller_one() {
+        let mut bar = preset().bar.remove(0);
+        bar.size = 40;
+        assert_eq!(grown_bar(&bar, 1.0).size, 40);
+        assert_eq!(grown_bar(&bar, 1.5).size, 60);
+        assert_eq!(grown_bar(&bar, 2.0).size, 80);
+        assert_eq!(grown_bar(&bar, 0.8).size, 40);
+    }
+
+    #[test]
+    fn text_sizes_are_written_in_points_so_that_they_follow_the_text_size() {
+        assert_eq!(font_size(20), "15pt");
+        assert_eq!(font_size(13), "9.75pt");
+    }
+
+    #[test]
     fn each_bar_gets_only_its_own_sizes() {
         let p = preset();
         let css = bar_css(&p.look, &p.bar);
         assert!(
-            css.contains("window.zohara-bar.zohara-bar-low { font-size: 13px; }"),
+            css.contains("window.zohara-bar.zohara-bar-low { font-size: 9.75pt; }"),
             "{css}"
         );
         assert!(css.contains("window.zohara-bar.zohara-bar-low.floating { border-radius: 20px; }"));
+        // 18 asked for; the bar's and the part's padding leave room for 14
         assert!(
             css.contains(
-                "window.zohara-bar.zohara-bar-low .zohara-part-clock { font-size: 18px; }"
+                "window.zohara-bar.zohara-bar-low .zohara-part-clock { font-size: 10.5pt; }"
             )
         );
         assert!(
@@ -921,15 +1130,27 @@ visibility = "always"
         let bar = &mut p.bar[0];
         (bar.size, bar.sizes.padding, bar.sizes.text) = (24, Some(32), Some(48));
         assert_eq!(
-            (padding_of(bar), inner(bar), room(bar), most_text(bar)),
+            (padding_of(bar), inner(bar), room(bar), most_text(bar, 0)),
             (0, 24, 18, 16)
         );
         let css = bar_css(&p.look, &p.bar);
         assert!(
-            css.contains("window.zohara-bar.zohara-bar-low { font-size: 16px; }"),
+            css.contains("window.zohara-bar.zohara-bar-low { font-size: 12pt; }"),
             "{css}"
         );
         assert!(css.contains(".zohara-part-clock { padding: 3px; }"));
+        // 40 across, a part padded by 12: its text may be 10 at most, also when the bar's text is what is set
+        let mut p = preset();
+        p.bar[0].size = 40;
+        p.bar[0].sizes.padding = Some(0);
+        p.bar[0].sizes.text = Some(30);
+        let clock = p.bar[0].sizes.part.get_mut("clock").unwrap();
+        (clock.padding, clock.text) = (Some(12), None);
+        let css = bar_css(&p.look, &p.bar);
+        assert!(
+            css.contains(".zohara-part-clock { font-size: 7.5pt; }"),
+            "{css}"
+        );
     }
 
     #[test]
@@ -938,7 +1159,34 @@ visibility = "always"
         // 40 thick, 6 padding on both sides, 6 for the button
         assert_eq!(room(&p.bar[0]), 22);
         assert!(
-            bar_css(&p.look, &p.bar).contains(".zohara-part-launcher-button { font-size: 22px;")
+            bar_css(&p.look, &p.bar).contains(".zohara-part-launcher-button { font-size: 16.5pt;")
         );
+    }
+}
+
+#[cfg(test)]
+mod progress_style_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs a display (xvfb in the build container)"]
+    fn a_progress_line_takes_no_room_of_its_own() {
+        gtk4::init().expect("a display");
+        let preset = preset::parse(include_str!("../../../compositor/vm/guest/session.toml"))
+            .expect("the test preset");
+        let css = CssProvider::new();
+        css.load_from_string(&bar_css(&preset.look, &preset.bar));
+        gtk4::style_context_add_provider_for_display(
+            &gtk4::gdk::Display::default().expect("a display"),
+            &css,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let window = gtk4::Window::new();
+        window.add_css_class("zohara-bar");
+        let line = gtk4::ProgressBar::new();
+        line.add_css_class("zohara-task-progress");
+        window.set_child(Some(&line));
+        let least = line.measure(gtk4::Orientation::Horizontal, -1).0;
+        assert!(least <= 16, "the line asks for {least} points and would spill over its button");
     }
 }

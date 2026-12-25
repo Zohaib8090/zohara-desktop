@@ -76,6 +76,8 @@ AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/zohara/autostart"
 # session, where WAYLAND_DISPLAY is set.
 SHARE="dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE"
 [ -n "${QT_QPA_PLATFORMTHEME:-}" ] && SHARE="$SHARE QT_QPA_PLATFORMTHEME"
+# DISPLAY exists only when the compositor runs an X server (expanded inside the session, not here)
+SHARE="$SHARE; if [ -n \"\$DISPLAY\" ]; then dbus-update-activation-environment --systemd DISPLAY; fi"
 
 LOG="${XDG_STATE_HOME:-$HOME/.local/state}/zohara"
 mkdir -p "$LOG" 2>/dev/null
@@ -102,8 +104,9 @@ if [ "$own" -eq 0 ]; then
             break
         fi
     done
+    # the compositor starts the shell itself, on the connection that may ask for window pictures (`--shell`)
     if command -v zohara-shell >/dev/null 2>&1; then
-        set -- "$@" --run zohara-shell
+        set -- "$@" --shell
     fi
     if [ -n "$terminal" ]; then
         export ZOHARA_TERMINAL="$terminal"

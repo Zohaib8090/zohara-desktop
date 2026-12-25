@@ -10,5 +10,9 @@ workspace = true
 [dependencies]
 ui-sizes = { path = "../ui-sizes" }
 shell-model = { path = "../shell-model" }
+shell-services = { path = "../shell-services" }
 shell-adapter = { path = "../shell-adapter" }
 gtk4 = { version = "0.11", features = ["v4_12"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+rustix = { version = "1.1", features = ["fs", "event", "stdio", "process", "net"] }

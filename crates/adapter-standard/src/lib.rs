@@ -8,11 +8,17 @@ use std::thread;
 use shell_adapter::{AdapterError, AdapterResult, CompositorAdapter};
 use shell_model::{
     AppId, Capabilities, Event, Snapshot, WindowAction, WindowId, WindowInfo, WorkspaceAction,
+    WorkspaceId, WorkspaceInfo,
 };
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle,
     globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_registry, wl_seat},
+    protocol::{wl_compositor, wl_registry, wl_seat, wl_surface},
+};
+use wayland_protocols::ext::workspace::v1::client::{
+    ext_workspace_group_handle_v1::{self, ExtWorkspaceGroupHandleV1},
+    ext_workspace_handle_v1::{self, ExtWorkspaceHandleV1},
+    ext_workspace_manager_v1::{self, ExtWorkspaceManagerV1},
 };
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
@@ -38,11 +44,20 @@ struct Window {
     known: Option<Told>,
 }
 
+struct Desktop {
+    id: u32,
+    handle: Option<ExtWorkspaceHandleV1>,
+    name: String,
+    active: bool,
+}
+
 /// The windows in the order they appeared, so that a taskbar does not reshuffle.
 #[derive(Default)]
 struct Shared {
     revision: u64,
     windows: Vec<Window>,
+    /// In the order they were announced.
+    desktops: Vec<Desktop>,
     senders: Vec<Sender<Event>>,
 }
 
@@ -68,7 +83,15 @@ impl Shared {
         Snapshot {
             revision: self.revision,
             outputs: Vec::new(),
-            workspaces: Vec::new(),
+            workspaces: self
+                .desktops
+                .iter()
+                .map(|d| WorkspaceInfo {
+                    id: WorkspaceId(d.id.to_string()),
+                    name: d.name.clone(),
+                    active: d.active,
+                })
+                .collect(),
             windows,
         }
     }
@@ -78,6 +101,10 @@ impl Shared {
         let snapshot = self.snapshot();
         self.senders
             .retain(|s| s.send(Event::SnapshotReset(snapshot.clone())).is_ok());
+    }
+
+    fn desktop(&mut self, id: u32) -> Option<&mut Desktop> {
+        self.desktops.iter_mut().find(|d| d.id == id)
     }
 
     fn window(&mut self, id: u32) -> Option<&mut Window> {
@@ -137,6 +164,11 @@ struct Listener {
 pub struct StandardAdapter {
     connection: Connection,
     seat: wl_seat::WlSeat,
+    /// Named with a button's place. The bar itself is on GTK's connection and cannot be named here; the Zohara
+    /// compositor takes a surface that is no bar to mean points on the screens.
+    place: Option<wl_surface::WlSurface>,
+    /// Absent where the compositor does not list its virtual desktops.
+    desktops: Option<ExtWorkspaceManagerV1>,
     shared: Arc<Mutex<Shared>>,
 }
 
@@ -154,6 +186,11 @@ impl StandardAdapter {
         let _manager: ZwlrForeignToplevelManagerV1 = globals
             .bind(&qh, 1..=3, ())
             .map_err(|e| format!("the compositor does not list its windows: {e}"))?;
+        let place = globals
+            .bind::<wl_compositor::WlCompositor, _, _>(&qh, 1..=4, ())
+            .ok()
+            .map(|c| c.create_surface(&qh, ()));
+        let desktops: Option<ExtWorkspaceManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let mut listener = Listener {
             shared: Arc::clone(&shared),
@@ -171,6 +208,8 @@ impl StandardAdapter {
         Ok(Self {
             connection,
             seat,
+            place,
+            desktops,
             shared,
         })
     }
@@ -183,7 +222,7 @@ impl CompositorAdapter for StandardAdapter {
             window_minimize: true,
             window_maximize: true,
             window_close: true,
-            workspaces: false,
+            workspaces: self.desktops.is_some(),
             launcher_key_bind: false,
             blur: false,
             window_corner_radius: false,
@@ -221,6 +260,17 @@ impl CompositorAdapter for StandardAdapter {
             WindowAction::Maximize(true) => handle.set_maximized(),
             WindowAction::Maximize(false) => handle.unset_maximized(),
             WindowAction::Close => handle.close(),
+            WindowAction::MinimizeTarget(rect) => {
+                let Some(place) = &self.place else {
+                    return Err(AdapterError::NotSupported("no surface to name".to_owned()));
+                };
+                // no size takes the place away
+                let (x, y, w, h) = rect.map_or((0, 0, 0, 0), |r| {
+                    let side = |n: u32| i32::try_from(n).unwrap_or(0);
+                    (r.x, r.y, side(r.width), side(r.height))
+                });
+                handle.set_rectangle(place, x, y, w, h);
+            }
             other => {
                 return Err(AdapterError::NotSupported(format!(
                     "window action {other:?}"
@@ -233,9 +283,22 @@ impl CompositorAdapter for StandardAdapter {
     }
 
     fn workspace(&self, action: WorkspaceAction) -> AdapterResult<()> {
-        Err(AdapterError::NotSupported(format!(
-            "no virtual desktops here: {action:?}"
-        )))
+        let (Some(manager), WorkspaceAction::Activate(id)) = (&self.desktops, &action) else {
+            return Err(AdapterError::NotSupported(format!(
+                "no such thing with virtual desktops here: {action:?}"
+            )));
+        };
+        let handle = lock(&self.shared)
+            .desktops
+            .iter()
+            .find(|d| d.id.to_string() == id.0)
+            .and_then(|d| d.handle.clone())
+            .ok_or_else(|| AdapterError::NotFound(format!("desktop {}", id.0)))?;
+        handle.activate();
+        manager.commit();
+        self.connection
+            .flush()
+            .map_err(|e| AdapterError::Disconnected(format!("wayland flush: {e}")))
     }
 
     fn bind_launcher_key(&self, _on: bool) -> AdapterResult<()> {
@@ -296,6 +359,105 @@ impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for Listener {
     wayland_client::event_created_child!(Listener, ZwlrForeignToplevelManagerV1, [
         zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, next_number()),
     ]);
+}
+
+impl Dispatch<ExtWorkspaceManagerV1, ()> for Listener {
+    fn event(
+        state: &mut Self,
+        _: &ExtWorkspaceManagerV1,
+        event: ext_workspace_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use ext_workspace_manager_v1::Event as E;
+        match event {
+            E::Workspace { workspace } => {
+                if let Some(id) = workspace.data::<u32>().copied() {
+                    lock(&state.shared).desktops.push(Desktop {
+                        id,
+                        handle: Some(workspace),
+                        name: String::new(),
+                        active: false,
+                    });
+                }
+            }
+            E::Done => lock(&state.shared).changed(),
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(Listener, ExtWorkspaceManagerV1, [
+        ext_workspace_manager_v1::EVT_WORKSPACE_GROUP_OPCODE => (ExtWorkspaceGroupHandleV1, ()),
+        ext_workspace_manager_v1::EVT_WORKSPACE_OPCODE => (ExtWorkspaceHandleV1, next_number()),
+    ]);
+}
+
+impl Dispatch<ExtWorkspaceGroupHandleV1, ()> for Listener {
+    fn event(
+        _: &mut Self,
+        _: &ExtWorkspaceGroupHandleV1,
+        _: ext_workspace_group_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_compositor::WlCompositor, ()> for Listener {
+    fn event(
+        _: &mut Self,
+        _: &wl_compositor::WlCompositor,
+        _: wl_compositor::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for Listener {
+    fn event(
+        _: &mut Self,
+        _: &wl_surface::WlSurface,
+        _: wl_surface::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtWorkspaceHandleV1, u32> for Listener {
+    fn event(
+        state: &mut Self,
+        handle: &ExtWorkspaceHandleV1,
+        event: ext_workspace_handle_v1::Event,
+        id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use ext_workspace_handle_v1::Event as E;
+        let mut shared = lock(&state.shared);
+        match event {
+            E::Name { name } => {
+                if let Some(d) = shared.desktop(*id) {
+                    d.name = name;
+                }
+            }
+            E::State { state } => {
+                if let Some(d) = shared.desktop(*id) {
+                    d.active = matches!(state, wayland_client::WEnum::Value(s) if s.contains(ext_workspace_handle_v1::State::Active));
+                }
+            }
+            E::Removed => {
+                handle.destroy();
+                shared.desktops.retain(|d| d.id != *id);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A number no window had before.

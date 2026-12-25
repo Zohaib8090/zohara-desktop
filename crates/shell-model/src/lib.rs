@@ -1,7 +1,16 @@
 //! Plain data types for Zohara Shell: ids, snapshots, events, commands, and presets.
 //! Contains no GTK, Wayland, or D-Bus types.
 
+pub mod bluez;
+pub mod calc;
+pub mod clipboard;
+pub mod emoji;
+pub mod marks;
 pub mod preset;
+pub mod screenshot;
+pub mod taskbar;
+pub mod thumbs;
+pub mod tray;
 
 use serde::{Deserialize, Serialize};
 
@@ -206,6 +215,7 @@ mod tests {
             PartSpec::Tasks {
                 pinned: vec!["org.kde.dolphin".into(), "firefox".into()],
                 group: true,
+                thumbnails: true,
             },
             PartSpec::PinnedApps {
                 apps: vec!["org.kde.konsole".into()],
@@ -215,6 +225,7 @@ mod tests {
             PartSpec::Clock {
                 show_date: true,
                 use_24h: true,
+                zones: Vec::new(),
             },
             PartSpec::Calendar {
                 show_week_numbers: false,
@@ -238,6 +249,7 @@ mod tests {
             },
             PartSpec::AppMenu,
             PartSpec::ShowDesktop,
+            PartSpec::KeyboardLayout,
             PartSpec::Search {
                 placeholder: Some("Search".into()),
             },
@@ -256,7 +268,7 @@ mod tests {
                 show_memory: true,
             },
         ];
-        assert_eq!(all_parts.len(), 23);
+        assert_eq!(all_parts.len(), 24);
 
         let preset = Preset {
             schema: 1,
@@ -310,10 +322,13 @@ mod tests {
                 recommended: true,
             },
             ui: Default::default(),
+            gpu: Default::default(),
+            sounds: Default::default(),
+            notifications: Default::default(),
         };
 
         assert_eq!(preset.schema, 1);
         assert_eq!(preset.bar.len(), 1);
-        assert_eq!(preset.bar[0].part.len(), 23);
+        assert_eq!(preset.bar[0].part.len(), 24);
     }
 }

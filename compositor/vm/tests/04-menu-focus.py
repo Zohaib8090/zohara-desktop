@@ -37,4 +37,4 @@ key('meta_l', 'down'); click(158, 159); key('alt', 'f4'); nap(1); check("Alt+F4 
 # a broken client
 out = sh(env + " timeout 20 python3 selfpopup.py"); check("a popup that is its own parent is refused", 'error' in out or 'disconnected' in out, out)
 click(85, 450); click(360, 232); typ('w'); check("the session still answers after it", sh('systemctl is-active zt').strip() == 'active' and 'w' in last('one', 'text'), (out, last('one', 'text')))
-errs = sh("sudo journalctl _PID=$(pgrep -nx zohara-session) --no-pager | grep -i panic | tail -3"); check("no panic", errs.strip() == '', errs)
+errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i panic | tail -3"); check("no panic", errs.strip() == '', errs)

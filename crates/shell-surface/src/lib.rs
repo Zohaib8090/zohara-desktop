@@ -2,10 +2,27 @@
 
 pub mod bar;
 mod blur_ffi;
+pub mod clipboard;
+mod clipboard_watch;
+pub mod emoji;
 pub mod menu;
+pub mod notifications;
+pub mod osd;
+mod panel;
+pub mod power;
+pub mod quick;
+pub mod run;
+pub mod shot_card;
 
 pub use bar::{BarSurface, SurfaceEventCallback, SurfaceManager};
+pub use clipboard::ClipboardPanel;
+pub use emoji::EmojiPanel;
 pub use menu::StartMenuOverlay;
+pub use notifications::NotificationsUi;
+pub use osd::Osd;
+pub use power::PowerMenu;
+pub use quick::QuickSettings;
+pub use shot_card::ShotCard;
 
 use gdk4_wayland::prelude::*;
 use gtk4::prelude::*;

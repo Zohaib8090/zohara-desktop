@@ -31,6 +31,139 @@ pub const TITLE_HEIGHT: Range = Range { min: 16, max: 64 };
 pub const BUTTON: Range = Range { min: 8, max: 48 };
 pub const BUTTON_SPACING: Range = Range { min: 0, max: 32 };
 pub const BORDER: Range = Range { min: 0, max: 16 };
+pub const WINDOW_WIDTH: Range = Range {
+    min: 200,
+    max: 3840,
+};
+pub const WINDOW_HEIGHT: Range = Range {
+    min: 120,
+    max: 2160,
+};
+pub const GAP: Range = Range { min: 0, max: 64 };
+pub const NOTIFICATION_WIDTH: Range = Range { min: 240, max: 640 };
+pub const WINDOW_MENU_WIDTH: Range = Range { min: 140, max: 480 };
+pub const WINDOW_MENU_ROW: Range = Range { min: 20, max: 64 };
+/// A bar's thickness and its distance from the edge (`size` and `margin` of the bar itself).
+pub const BAR_SIZE: Range = Range { min: 24, max: 128 };
+pub const BAR_MARGIN: Range = Range { min: 0, max: 128 };
+/// The start menu's width (the preset's `launcher.width`).
+pub const MENU_WIDTH: Range = Range {
+    min: 320,
+    max: 1600,
+};
+
+/// One size as a person is offered it: its name in the preset, what to call it, and how far it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Field {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub range: Range,
+}
+
+const fn field(key: &'static str, label: &'static str, range: Range) -> Field {
+    Field { key, label, range }
+}
+
+/// The sizes of one `[ui.<table>]` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Group {
+    pub table: &'static str,
+    pub title: &'static str,
+    pub fields: &'static [Field],
+}
+
+pub const BAR_SIZE_FIELD: Field = field("size", "Thickness", BAR_SIZE);
+pub const BAR_MARGIN_FIELD: Field = field("margin", "Distance from the edge", BAR_MARGIN);
+pub const MENU_WIDTH_FIELD: Field = field("width", "Width", MENU_WIDTH);
+
+/// What `[bar.sizes]` holds.
+pub const BAR_FIELDS: &[Field] = &[
+    field("icon", "Icons", ICON),
+    field("text", "Text", TEXT),
+    field("spacing", "Room between parts", SPACING),
+    field("padding", "Room inside the edges", PADDING),
+    field("radius", "Corner roundness when floating", RADIUS),
+];
+
+/// What `[bar.sizes.part.<name>]` holds.
+pub const PART_FIELDS: &[Field] = &[
+    field("icon", "Icons", ICON),
+    field("text", "Text", TEXT),
+    field("padding", "Room inside", PADDING),
+];
+
+/// Every `[ui.*]` table, in the order it is offered. (The button lists are names, not sizes.)
+pub const UI_GROUPS: &[Group] = &[
+    Group {
+        table: "menu",
+        title: "Start menu",
+        fields: &[
+            field("height", "Height", MENU_HEIGHT),
+            field("icon", "Icons", ICON),
+            field("text", "Text", TEXT),
+            field("columns", "Programs in a line", MENU_COLUMNS),
+            field("spacing", "Spacing", SPACING),
+            field("radius", "Corner roundness", RADIUS),
+        ],
+    },
+    Group {
+        table: "cursor",
+        title: "Pointer",
+        fields: &[field("size", "Size", CURSOR)],
+    },
+    Group {
+        table: "titlebar",
+        title: "Title bar",
+        fields: &[
+            field("height", "Height", TITLE_HEIGHT),
+            field("text", "Text", TEXT),
+        ],
+    },
+    Group {
+        table: "buttons",
+        title: "Window buttons",
+        fields: &[
+            field("size", "Size", BUTTON),
+            field("spacing", "Spacing", BUTTON_SPACING),
+        ],
+    },
+    Group {
+        table: "border",
+        title: "Window border",
+        fields: &[field("width", "Width", BORDER)],
+    },
+    Group {
+        table: "window",
+        title: "New and snapped windows",
+        fields: &[
+            field("width", "Width of a new window", WINDOW_WIDTH),
+            field("height", "Height of a new window", WINDOW_HEIGHT),
+            field("gap", "Gap around snapped windows", GAP),
+        ],
+    },
+    Group {
+        table: "window_menu",
+        title: "Window menu",
+        fields: &[
+            field("width", "Width", WINDOW_MENU_WIDTH),
+            field("row", "Height of an entry", WINDOW_MENU_ROW),
+            field("text", "Text", TEXT),
+            field("radius", "Corner roundness", RADIUS),
+        ],
+    },
+    Group {
+        table: "notifications",
+        title: "Notifications",
+        fields: &[
+            field("width", "Width", NOTIFICATION_WIDTH),
+            field("icon", "Icons", ICON),
+            field("text", "Text", TEXT),
+            field("spacing", "Spacing", SPACING),
+            field("padding", "Room inside", PADDING),
+            field("radius", "Corner roundness", RADIUS),
+        ],
+    },
+];
 
 /// A size that is set and outside its range: which one, and what would be accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,14 +315,33 @@ pub struct TitlebarSizes {
     pub text: Option<u16>,
 }
 
-/// The minimise, maximise and close buttons, as a group of their own. Their side is the preset's `windows.buttons`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The buttons of a window's title bar, as a group of their own: which there are, in which order, on which side, and
+/// how large.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ButtonSizes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spacing: Option<u16>,
+    /// The buttons at the left end of the title bar, left to right, by name (`close`, `maximise`, `minimise`,
+    /// `fullscreen`, `snap-left`, `snap-right` ...). A name nothing provides shows no button, so a preset made for
+    /// newer or extended systems still loads. When neither side is given, `windows.buttons` decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<Vec<String>>,
+    /// The buttons at the right end, left to right.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<Vec<String>>,
+}
+
+/// How many buttons one side may list.
+pub const MOST_BUTTONS: usize = 8;
+
+/// A button's name: short, small letters and dashes. Nothing in it is ever run.
+fn button_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
 }
 
 /// The line around a window.
@@ -198,6 +350,55 @@ pub struct ButtonSizes {
 pub struct BorderSizes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u16>,
+}
+
+/// Windows: how big a new one starts, and the room left around snapped ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowSizes {
+    /// What a new window is asked to be. A program may answer with another size; dialogs are not asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u16>,
+    /// Between a snapped window and the screen's edges, and between the two halves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<u16>,
+}
+
+/// Notifications: the popups and the list of them. The colours are the look's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationSizes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<u16>,
+    /// Room between one notification and the next, and between its parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacing: Option<u16>,
+    /// Inside a notification's edges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<u16>,
+}
+
+/// The menu of a window's title bar (compositor).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowMenuSizes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u16>,
+    /// The height of one entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<u16>,
 }
 
 /// Every part that is not a bar.
@@ -214,6 +415,12 @@ pub struct UiSizes {
     pub buttons: ButtonSizes,
     #[serde(default)]
     pub border: BorderSizes,
+    #[serde(default)]
+    pub window: WindowSizes,
+    #[serde(default)]
+    pub notifications: NotificationSizes,
+    #[serde(default)]
+    pub window_menu: WindowMenuSizes,
 }
 
 impl UiSizes {
@@ -237,7 +444,37 @@ impl UiSizes {
             self.buttons.spacing,
             BUTTON_SPACING,
         )?;
+        for (side, list) in [("left", &self.buttons.left), ("right", &self.buttons.right)] {
+            let Some(list) = list else { continue };
+            if list.len() > MOST_BUTTONS || !list.iter().all(|n| button_name(n)) {
+                return Err(OutOfRange {
+                    field: format!(
+                        "ui.buttons.{side} (at most {MOST_BUTTONS} names of small letters and dashes)"
+                    ),
+                    value: u16::try_from(list.len()).unwrap_or(u16::MAX),
+                    range: Range {
+                        min: 0,
+                        max: MOST_BUTTONS as u16,
+                    },
+                });
+            }
+        }
         check("ui.border", "width", self.border.width, BORDER)?;
+        check("ui.window", "width", self.window.width, WINDOW_WIDTH)?;
+        check("ui.window", "height", self.window.height, WINDOW_HEIGHT)?;
+        check("ui.window", "gap", self.window.gap, GAP)?;
+        let n = &self.notifications;
+        check("ui.notifications", "width", n.width, NOTIFICATION_WIDTH)?;
+        check("ui.notifications", "icon", n.icon, ICON)?;
+        check("ui.notifications", "text", n.text, TEXT)?;
+        check("ui.notifications", "spacing", n.spacing, SPACING)?;
+        check("ui.notifications", "padding", n.padding, PADDING)?;
+        check("ui.notifications", "radius", n.radius, RADIUS)?;
+        let m = &self.window_menu;
+        check("ui.window_menu", "width", m.width, WINDOW_MENU_WIDTH)?;
+        check("ui.window_menu", "row", m.row, WINDOW_MENU_ROW)?;
+        check("ui.window_menu", "text", m.text, TEXT)?;
+        check("ui.window_menu", "radius", m.radius, RADIUS)?;
         check("ui.cursor", "size", self.cursor.size, CURSOR)
     }
 }
@@ -280,6 +517,56 @@ mod tests {
     }
 
     #[test]
+    fn button_lists_are_names_only_and_not_too_long() {
+        let with = |names: &[&str]| UiSizes {
+            buttons: ButtonSizes {
+                left: Some(names.iter().map(|n| n.to_string()).collect()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            with(&["close", "snap-left", "something-newer"])
+                .validate()
+                .is_ok()
+        );
+        assert!(with(&["rm -rf /"]).validate().is_err());
+        assert!(with(&[""]).validate().is_err());
+        assert!(
+            with(&["close"; 9])
+                .validate()
+                .unwrap_err()
+                .field
+                .contains("ui.buttons.left")
+        );
+    }
+
+    #[test]
+    fn each_notification_size_has_limits_of_its_own() {
+        type Set = fn(&mut NotificationSizes, u16);
+        let cases: [(&str, Set, Range); 6] = [
+            ("width", |n, v| n.width = Some(v), NOTIFICATION_WIDTH),
+            ("icon", |n, v| n.icon = Some(v), ICON),
+            ("text", |n, v| n.text = Some(v), TEXT),
+            ("spacing", |n, v| n.spacing = Some(v), SPACING),
+            ("padding", |n, v| n.padding = Some(v), PADDING),
+            ("radius", |n, v| n.radius = Some(v), RADIUS),
+        ];
+        for (name, set, range) in cases {
+            let with = |value| {
+                let mut ui = UiSizes::default();
+                set(&mut ui.notifications, value);
+                ui.validate()
+            };
+            assert!(with(range.min).is_ok() && with(range.max).is_ok());
+            assert_eq!(
+                with(range.max + 1).unwrap_err().field,
+                format!("ui.notifications.{name}")
+            );
+        }
+    }
+
+    #[test]
     fn sizes_outside_their_range_and_unknown_parts_are_named() {
         let bar = BarSizes {
             icon: Some(400),
@@ -305,5 +592,137 @@ mod tests {
         };
         assert_eq!(ui.validate().unwrap_err().field, "ui.cursor.size");
         assert!(UiSizes::default().validate().is_ok());
+        let ui = UiSizes {
+            window: WindowSizes {
+                gap: Some(65),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(ui.validate().unwrap_err().field, "ui.window.gap");
+        let ui = UiSizes {
+            window_menu: WindowMenuSizes {
+                row: Some(65),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(ui.validate().unwrap_err().field, "ui.window_menu.row");
+    }
+}
+
+#[cfg(test)]
+mod catalogue_tests {
+    use super::*;
+
+    /// Every table filled in, written without `..` so that a new size does not compile until it is listed here.
+    fn everything() -> UiSizes {
+        let v = Some(1);
+        UiSizes {
+            menu: MenuSizes {
+                height: v,
+                icon: v,
+                text: v,
+                columns: v,
+                spacing: v,
+                radius: v,
+            },
+            cursor: CursorSizes { size: v },
+            titlebar: TitlebarSizes { height: v, text: v },
+            buttons: ButtonSizes {
+                size: v,
+                spacing: v,
+                left: None,
+                right: None,
+            },
+            border: BorderSizes { width: v },
+            window: WindowSizes {
+                width: v,
+                height: v,
+                gap: v,
+            },
+            notifications: NotificationSizes {
+                width: v,
+                icon: v,
+                text: v,
+                spacing: v,
+                padding: v,
+                radius: v,
+            },
+            window_menu: WindowMenuSizes {
+                width: v,
+                row: v,
+                text: v,
+                radius: v,
+            },
+        }
+    }
+
+    fn keys<T: Serialize>(value: &T) -> Vec<String> {
+        let table = toml::Value::try_from(value).unwrap();
+        let mut keys: Vec<String> = table.as_table().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    fn listed(fields: &[Field]) -> Vec<String> {
+        let mut keys: Vec<String> = fields.iter().map(|f| f.key.to_string()).collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn every_size_is_in_the_list_that_is_offered() {
+        let all = toml::Value::try_from(everything()).unwrap();
+        let all = all.as_table().unwrap();
+        assert_eq!(all.len(), UI_GROUPS.len());
+        for group in UI_GROUPS {
+            assert_eq!(
+                keys(&all[group.table]),
+                listed(group.fields),
+                "{}",
+                group.table
+            );
+        }
+        let part = PartSizes {
+            icon: Some(1),
+            text: Some(1),
+            padding: Some(1),
+        };
+        assert_eq!(keys(&part), listed(PART_FIELDS));
+        let bar = BarSizes {
+            icon: Some(1),
+            text: Some(1),
+            spacing: Some(1),
+            padding: Some(1),
+            radius: Some(1),
+            part: BTreeMap::new(),
+        };
+        assert_eq!(keys(&bar), listed(BAR_FIELDS));
+    }
+
+    #[test]
+    fn the_listed_ranges_are_the_ones_that_are_checked() {
+        for group in UI_GROUPS {
+            for f in group.fields {
+                for (value, ok) in [
+                    (Some(f.range.min), true),
+                    (Some(f.range.max), true),
+                    (Some(f.range.max + 1), false),
+                    (f.range.min.checked_sub(1), f.range.min == 0),
+                ] {
+                    let Some(value) = value else { continue };
+                    let text = format!("[{}]\n{} = {value}\n", group.table, f.key);
+                    let ui: UiSizes = toml::from_str(&text).unwrap();
+                    assert_eq!(
+                        ui.validate().is_ok(),
+                        ok,
+                        "{}.{} = {value}",
+                        group.table,
+                        f.key
+                    );
+                }
+            }
+        }
     }
 }

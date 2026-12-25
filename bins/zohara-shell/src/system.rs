@@ -1,0 +1,498 @@
+//! What the shell asks of the system: sound and screen-light keys (`zohara-shell --media`), the power menu, and the
+//! small socket through which a key press tells the running shell what to show.
+
+use std::{
+    os::unix::net::UnixDatagram,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use shell_services::system::{self, SINK, SOURCE};
+
+/// What to show on the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Level {
+    pub kind: Kind,
+    pub percent: u8,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Volume,
+    Mic,
+    Brightness,
+    /// The virtual desktop now shown; `percent` is its number.
+    Desktop,
+}
+
+impl Level {
+    /// The picture that goes with it, by its name in the icon theme.
+    pub fn icon(self) -> &'static str {
+        match self.kind {
+            Kind::Brightness => "display-brightness-symbolic",
+            Kind::Desktop => "view-grid-symbolic",
+            Kind::Mic if self.muted => "microphone-sensitivity-muted-symbolic",
+            Kind::Mic => "audio-input-microphone-symbolic",
+            Kind::Volume if self.muted || self.percent == 0 => "audio-volume-muted-symbolic",
+            Kind::Volume if self.percent < 34 => "audio-volume-low-symbolic",
+            Kind::Volume if self.percent < 67 => "audio-volume-medium-symbolic",
+            Kind::Volume => "audio-volume-high-symbolic",
+        }
+    }
+
+    pub fn to_line(self) -> String {
+        let kind = match self.kind {
+            Kind::Volume => "volume",
+            Kind::Mic => "mic",
+            Kind::Brightness => "brightness",
+            Kind::Desktop => "desktop",
+        };
+        format!("osd {kind} {} {}", self.percent, u8::from(self.muted))
+    }
+
+    pub fn from_line(line: &str) -> Option<Self> {
+        let mut words = line.split_whitespace();
+        if words.next()? != "osd" {
+            return None;
+        }
+        let kind = match words.next()? {
+            "volume" => Kind::Volume,
+            "mic" => Kind::Mic,
+            "brightness" => Kind::Brightness,
+            "desktop" => Kind::Desktop,
+            _ => return None,
+        };
+        let percent: u8 = words.next()?.parse().ok()?;
+        let muted = words.next()? == "1";
+        (percent <= 100).then_some(Self {
+            kind,
+            percent,
+            muted,
+        })
+    }
+}
+
+fn change(what: &str) -> Option<Level> {
+    let sound = |kind, id| {
+        system::volume(id).map(|(percent, muted)| Level {
+            kind,
+            percent,
+            muted,
+        })
+    };
+    if let Some(number) = what.strip_prefix("desktop-") {
+        // the compositor has made the change; this only shows it
+        return Some(Level {
+            kind: Kind::Desktop,
+            percent: number.parse().ok().filter(|n| (1..=9).contains(n))?,
+            muted: false,
+        });
+    }
+    let done = match what {
+        // turning it up is wanting to hear it
+        "volume-up" => system::set_muted(SINK, false) && system::step_volume(SINK, true),
+        "volume-down" => system::step_volume(SINK, false),
+        "volume-mute" => system::toggle_muted(SINK),
+        "mic-mute" => system::toggle_muted(SOURCE),
+        "brightness-up" | "brightness-down" => {
+            return Some(Level {
+                kind: Kind::Brightness,
+                percent: system::step_brightness(what == "brightness-up")?,
+                muted: false,
+            });
+        }
+        _ => false,
+    };
+    if !done {
+        return None;
+    }
+    if what == "mic-mute" {
+        sound(Kind::Mic, SOURCE)
+    } else {
+        sound(Kind::Volume, SINK)
+    }
+}
+
+/// Watches the battery for as long as the shell runs and says when it runs low.
+pub fn watch_battery() {
+    std::thread::spawn(|| {
+        let mut before = None;
+        loop {
+            if let Some(now) = system::battery() {
+                if let Some(text) = system::battery_warning(before, now) {
+                    start(&[
+                        "notify-send".to_owned(),
+                        "--urgency=critical".to_owned(),
+                        "--app-name=Zohara".to_owned(),
+                        text.to_owned(),
+                        format!("{}% left. Plug in the charger.", now.percent),
+                    ]);
+                }
+                before = Some(now);
+            }
+            std::thread::sleep(battery_pause());
+        }
+    });
+}
+
+/// How often the battery is looked at (`ZOHARA_BATTERY_SECONDS` for tests).
+fn battery_pause() -> std::time::Duration {
+    let seconds = std::env::var("ZOHARA_BATTERY_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    std::time::Duration::from_secs(seconds.unwrap_or(60).clamp(1, 3600))
+}
+
+/// Where the shell of this session listens. One per Wayland display, in the person's private runtime folder.
+pub fn socket_path() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    let display = std::env::var("WAYLAND_DISPLAY").ok()?;
+    let display = Path::new(&display).file_name()?.to_str()?.to_owned();
+    Some(dir.join(format!("zohara-shell-{display}.sock")))
+}
+
+/// `zohara-shell --media WHAT`: makes the change and tells the running shell, if there is one.
+pub fn media_key(what: &str) -> bool {
+    let Some(level) = change(what) else {
+        eprintln!("zohara-shell: could not do {what}");
+        return false;
+    };
+    if let (Some(path), Ok(socket)) = (socket_path(), UnixDatagram::unbound()) {
+        // no shell listening means nothing to show; the change itself is made
+        let _ = socket.send_to(level.to_line().as_bytes(), path);
+    }
+    true
+}
+
+/// What a key asks the running shell to open or close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Toggle {
+    StartMenu,
+    QuickSettings,
+    Notifications,
+    Clipboard,
+    Emoji,
+    /// The lock has started: the pickers close.
+    ClosePickers,
+    PowerMenu,
+}
+
+impl Toggle {
+    fn from_word(word: &str) -> Option<Self> {
+        Some(match word {
+            "start-menu" => Self::StartMenu,
+            "quick-settings" => Self::QuickSettings,
+            "notifications" => Self::Notifications,
+            "clipboard" => Self::Clipboard,
+            "emoji" => Self::Emoji,
+            "close-pickers" => Self::ClosePickers,
+            "power-menu" => Self::PowerMenu,
+            _ => return None,
+        })
+    }
+
+    pub fn to_line(self) -> String {
+        let word = match self {
+            Self::StartMenu => "start-menu",
+            Self::QuickSettings => "quick-settings",
+            Self::Notifications => "notifications",
+            Self::Clipboard => "clipboard",
+            Self::Emoji => "emoji",
+            Self::ClosePickers => "close-pickers",
+            Self::PowerMenu => "power-menu",
+        };
+        format!("toggle {word}")
+    }
+
+    pub fn from_line(line: &str) -> Option<Self> {
+        let mut words = line.split_whitespace();
+        if words.next()? != "toggle" {
+            return None;
+        }
+        let toggle = Self::from_word(words.next()?)?;
+        words.next().is_none().then_some(toggle)
+    }
+}
+
+/// `zohara-shell --taskbar N`: tells the running shell to start or show the Nth program of the taskbar (from 1).
+pub fn taskbar_key(n: u8) -> bool {
+    if let (Some(path), Ok(socket)) = (socket_path(), UnixDatagram::unbound()) {
+        let _ = socket.send_to(shell_model::taskbar::line(n).as_bytes(), path);
+    }
+    true
+}
+
+/// `zohara-shell --toggle WHAT`: tells the running shell to open or close that, if there is one.
+pub fn toggle_key(what: &str) -> bool {
+    let Some(toggle) = Toggle::from_word(what) else {
+        eprintln!("zohara-shell: cannot toggle {what}");
+        return false;
+    };
+    if let (Some(path), Ok(socket)) = (socket_path(), UnixDatagram::unbound()) {
+        let _ = socket.send_to(toggle.to_line().as_bytes(), path);
+    }
+    true
+}
+
+/// What a key names on the screen: Caps Lock or Num Lock, now on or off, or the keyboard layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    Caps(bool),
+    NumLock(bool),
+    Layout(String),
+    /// The desktop now shown, by its name.
+    Desktop(String),
+}
+
+impl Notice {
+    /// From the words after `--notice`: `caps on`, `num off`, `layout English (US)`, `desktop Work`.
+    pub fn from_args(words: &[String]) -> Option<Self> {
+        if let Some(kind @ ("layout" | "desktop")) = words.first().map(String::as_str) {
+            let name = words[1..].join(" ");
+            let name = name.trim().to_owned();
+            return (!name.is_empty()).then(|| if kind == "layout" { Self::Layout(name) } else { Self::Desktop(name) });
+        }
+        let [kind, state] = words else { return None };
+        let on = match state.as_str() {
+            "on" => true,
+            "off" => false,
+            _ => return None,
+        };
+        match kind.as_str() {
+            "caps" => Some(Self::Caps(on)),
+            "num" => Some(Self::NumLock(on)),
+            _ => None,
+        }
+    }
+
+    pub fn to_line(&self) -> String {
+        match self {
+            Self::Caps(on) => format!("notice caps {}", u8::from(*on)),
+            Self::NumLock(on) => format!("notice num {}", u8::from(*on)),
+            Self::Layout(name) => format!("notice layout {name}"),
+            Self::Desktop(name) => format!("notice desktop {name}"),
+        }
+    }
+
+    pub fn from_line(line: &str) -> Option<Self> {
+        if let Some(name) = line.strip_prefix("notice layout ") {
+            return (!name.trim().is_empty()).then(|| Self::Layout(name.trim().to_owned()));
+        }
+        if let Some(name) = line.strip_prefix("notice desktop ") {
+            return (!name.trim().is_empty()).then(|| Self::Desktop(name.trim().to_owned()));
+        }
+        let mut words = line.split_whitespace();
+        if words.next()? != "notice" {
+            return None;
+        }
+        let kind = words.next()?;
+        let on = match words.next()? {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        if words.next().is_some() {
+            return None;
+        }
+        match kind {
+            "caps" => Some(Self::Caps(on)),
+            "num" => Some(Self::NumLock(on)),
+            _ => None,
+        }
+    }
+
+    /// The picture and the words shown for it.
+    pub fn icon(&self) -> &'static str {
+        match self {
+            Self::Desktop(_) => "view-grid-symbolic",
+            _ => "input-keyboard-symbolic",
+        }
+    }
+
+    pub fn text(&self) -> String {
+        let state = |on: bool| if on { "on" } else { "off" };
+        match self {
+            Self::Caps(on) => format!("Caps Lock {}", state(*on)),
+            Self::NumLock(on) => format!("Num Lock {}", state(*on)),
+            Self::Layout(name) => format!("Keyboard: {name}"),
+            Self::Desktop(name) => name.clone(),
+        }
+    }
+}
+
+/// `zohara-shell --notice WHAT`: tells the running shell to name the key, if there is one.
+pub fn notice_key(words: &[String]) -> bool {
+    let Some(notice) = Notice::from_args(words) else {
+        eprintln!("zohara-shell: cannot show that notice");
+        return false;
+    };
+    if let (Some(path), Ok(socket)) = (socket_path(), UnixDatagram::unbound()) {
+        let _ = socket.send_to(notice.to_line().as_bytes(), path);
+    }
+    true
+}
+
+/// Opens the socket the keys write to. The old one of an earlier shell is replaced.
+pub fn listen() -> Option<UnixDatagram> {
+    let path = socket_path()?;
+    let _ = std::fs::remove_file(&path);
+    let socket = UnixDatagram::bind(&path).ok()?;
+    socket.set_nonblocking(true).ok()?;
+    shell_parts::guard::name_senders(&socket);
+    Some(socket)
+}
+
+/// The command behind one entry of the power menu.
+fn power_command(action: &str, session: Option<&str>) -> Option<Vec<String>> {
+    let words: &[&str] = match action {
+        "sleep" => &["systemctl", "suspend"],
+        "restart" => &["systemctl", "reboot"],
+        "shutdown" => &["systemctl", "poweroff"],
+        "lock" => &["zohara-lock"],
+        "logout" => {
+            let id = session.filter(|s| !s.is_empty())?;
+            return Some(vec![
+                "loginctl".into(),
+                "terminate-session".into(),
+                id.into(),
+            ]);
+        }
+        _ => return None,
+    };
+    Some(words.iter().map(|w| (*w).to_owned()).collect())
+}
+
+fn start(words: &[String]) {
+    let Some((program, rest)) = words.split_first() else {
+        return;
+    };
+    let mut command = Command::new(program);
+    command.args(rest).stdin(Stdio::null());
+    shell_services::child_env::restore(&mut command);
+    match command.spawn() {
+        // waited for elsewhere, so that no dead entry stays behind
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => eprintln!("zohara-shell: could not start {program}: {e}"),
+    }
+}
+
+/// Acts on what the start menu reports. Anything else is only of interest to the log.
+pub fn menu_event(event: &str) {
+    if let Some(action) = event.strip_prefix("power:") {
+        let session = std::env::var("XDG_SESSION_ID").ok();
+        match power_command(action, session.as_deref()) {
+            Some(words) => start(&words),
+            None => eprintln!("zohara-shell: cannot do '{action}' here"),
+        }
+    } else if event == "settings:open" {
+        start(&["zohara-settings".to_owned()]);
+    } else if event == "terminal:open" {
+        // the same choice as the other terminal entries: ZOHARA_TERMINAL, else the first one installed
+        let path = std::env::var_os("PATH");
+        let zohara = std::env::var("ZOHARA_TERMINAL").ok();
+        match shell_services::apps::find_terminal(zohara.as_deref(), path.as_deref()) {
+            Ok(terminal) => start(&[terminal]),
+            Err(e) => eprintln!("zohara-shell: no terminal: {e}"),
+        }
+    } else if event == "files:open" {
+        if let Ok(home) = std::env::var("HOME") {
+            start(&["xdg-open".to_owned(), home]);
+        }
+    } else if event == "run:open" {
+        start(&["zohara-shell".to_owned(), "--run".to_owned()]);
+    } else if event == "tasks:open" {
+        if let Some(task_manager) = shell_surface::power::task_manager() {
+            start(&[task_manager.to_owned()]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_level_survives_the_socket() {
+        let level = Level {
+            kind: Kind::Mic,
+            percent: 30,
+            muted: true,
+        };
+        assert_eq!(Level::from_line(&level.to_line()), Some(level));
+        assert_eq!(Level::from_line("osd volume 200 0"), None);
+        assert_eq!(Level::from_line("quit"), None);
+    }
+
+    #[test]
+    fn power_entries_have_their_commands() {
+        assert_eq!(
+            power_command("shutdown", None).unwrap(),
+            ["systemctl", "poweroff"]
+        );
+        assert_eq!(
+            power_command("logout", Some("3")).unwrap(),
+            ["loginctl", "terminate-session", "3"]
+        );
+        assert_eq!(power_command("logout", None), None);
+        assert_eq!(power_command("format-disk", Some("3")), None);
+    }
+
+    #[test]
+    fn a_toggle_survives_the_socket() {
+        for toggle in [
+            Toggle::StartMenu,
+            Toggle::QuickSettings,
+            Toggle::Notifications,
+            Toggle::Clipboard,
+            Toggle::Emoji,
+            Toggle::ClosePickers,
+            Toggle::PowerMenu,
+        ] {
+            assert_eq!(Toggle::from_line(&toggle.to_line()), Some(toggle));
+        }
+        assert_eq!(Toggle::from_line("toggle start-menu now"), None);
+        assert_eq!(Toggle::from_line("toggle format-disk"), None);
+        assert_eq!(Toggle::from_line("toggle"), None);
+        assert_eq!(Toggle::from_line("osd volume 40 0"), None);
+        assert_eq!(Level::from_line("toggle start-menu"), None);
+    }
+
+    #[test]
+    fn a_notice_comes_from_the_command_and_survives_the_socket() {
+        let words = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(Notice::from_args(&words("caps on")), Some(Notice::Caps(true)));
+        assert_eq!(Notice::from_args(&words("num off")), Some(Notice::NumLock(false)));
+        assert_eq!(Notice::from_args(&words("caps")), None);
+        assert_eq!(Notice::from_args(&words("caps on now")), None);
+        assert_eq!(Notice::from_args(&words("scroll on")), None);
+        assert_eq!(Notice::from_args(&words("caps maybe")), None);
+        for notice in [Notice::Caps(true), Notice::NumLock(false), Notice::Layout("English (US)".to_owned())] {
+            assert_eq!(Notice::from_line(&notice.to_line()), Some(notice));
+        }
+        assert_eq!(Notice::from_args(&words("layout English (US)")), Some(Notice::Layout("English (US)".to_owned())));
+        assert_eq!(Notice::from_args(&words("layout")), None);
+        assert_eq!(Notice::from_line("notice layout "), None);
+        assert_eq!(Notice::Layout("Urdu (Pakistan)".to_owned()).text(), "Keyboard: Urdu (Pakistan)");
+        assert_eq!(Notice::from_line("notice caps 2"), None);
+        assert_eq!(Notice::from_line("notice scroll 1"), None);
+        assert_eq!(Notice::Caps(true).text(), "Caps Lock on");
+        assert_eq!(Notice::NumLock(false).text(), "Num Lock off");
+        assert_eq!(Toggle::from_line("notice caps 1"), None);
+    }
+
+    #[test]
+    fn a_desktop_is_named_by_its_name() {
+        let words = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let work = Notice::Desktop("Work".to_owned());
+        assert_eq!(Notice::from_args(&words("desktop Work")), Some(work.clone()));
+        assert_eq!(Notice::from_args(&words("desktop Desktop 2")), Some(Notice::Desktop("Desktop 2".to_owned())));
+        assert_eq!(Notice::from_args(&words("desktop")), None);
+        assert_eq!(Notice::from_line(&work.to_line()), Some(work.clone()));
+        assert_eq!(Notice::from_line("notice desktop "), None);
+        assert_eq!(work.text(), "Work");
+        assert_eq!(work.icon(), "view-grid-symbolic");
+    }
+}
