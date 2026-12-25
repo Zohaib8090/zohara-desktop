@@ -44,6 +44,51 @@ pub fn keyboard_layout() -> Option<KeyboardLayout> {
     parse_layout(&std::fs::read_to_string(runtime_file("zohara-layout")?).ok()?)
 }
 
+/// What the compositor last wrote for the on-screen keyboard to come by itself: the text field in focus and the last
+/// input (`shell_model::osk_auto`). Nothing is known where no compositor says so.
+pub fn text_input() -> shell_model::osk_auto::Facts {
+    runtime_file("zohara-text-input")
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .map(|text| shell_model::osk_auto::parse_facts(&text))
+        .unwrap_or_default()
+}
+
+/// The layout in use as xkb names it: its code ("us", "pk") and variant ("dvorak", or empty), for the on-screen
+/// keyboard's labels. None where no compositor says so, or the layout has no code of its own (the system's default).
+pub fn keyboard_code() -> Option<(String, String)> {
+    parse_code(&std::fs::read_to_string(runtime_file("zohara-layout-code")?).ok()?)
+}
+
+/// The code file's text: the code, then the variant when there is one. Each is a plain word (letters, digits, `-` or `_`)
+/// of up to 16 and 32 characters; anything else is no code.
+pub fn parse_code(text: &str) -> Option<(String, String)> {
+    let plain = |word: &str, most: usize| {
+        word.len() <= most && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    let mut words = text.split_whitespace();
+    let (code, variant, more) = (words.next()?, words.next().unwrap_or_default(), words.next());
+    (more.is_none() && plain(code, 16) && plain(variant, 32)).then(|| (code.to_owned(), variant.to_owned()))
+}
+
+#[cfg(test)]
+mod keyboard_code_tests {
+    use super::parse_code;
+
+    #[test]
+    fn the_code_is_a_plain_word_with_perhaps_a_variant() {
+        let of = |code: &str, variant: &str| Some((code.to_owned(), variant.to_owned()));
+        assert_eq!(parse_code("us\n"), of("us", ""));
+        assert_eq!(parse_code("pk"), of("pk", ""));
+        assert_eq!(parse_code("us dvorak"), of("us", "dvorak"));
+        assert_eq!(parse_code(""), None);
+        assert_eq!(parse_code("us,pk"), None);
+        assert_eq!(parse_code("../etc"), None);
+        assert_eq!(parse_code("a very long layout name"), None);
+        assert_eq!(parse_code("abcdefghijklmnopq"), None);
+        assert_eq!(parse_code("us ../x"), None);
+    }
+}
+
 /// Whether the screen is locked, as the compositor last wrote it. False where no compositor says so.
 pub fn locked() -> bool {
     runtime_file("zohara-locked")
@@ -154,6 +199,88 @@ pub fn set_text_size(factor: f64) -> bool {
     send(&format!("text-scale {factor:.2}"))
 }
 
+/// The control-socket names of the accessibility switches (`access.rs` in the compositor).
+pub const SWITCHES: [&str; 6] = ["sticky-keys", "slow-keys", "bounce-keys", "mouse-keys", "locate-pointer", "shake-pointer"];
+/// The colour filters by the names the compositor takes (`colour.rs`), `off` first.
+pub const FILTERS: [&str; 6] = ["off", "invert", "grey", "protanopia", "deuteranopia", "tritanopia"];
+/// The most magnifier steps (`magnify::STEPS` in the compositor).
+pub const MAGNIFIER_STEPS: u8 = 8;
+
+/// The accessibility choices as the compositor last wrote them (`zohara-access`). None when there is no compositor to
+/// say so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Access {
+    /// The switches, by `SWITCHES`' order.
+    pub switches: [bool; 6],
+    pub animations: bool,
+    /// The magnifier's step: 0 is off.
+    pub magnifier: u8,
+    /// The colour filter's name, one of `FILTERS`.
+    pub colour_filter: String,
+}
+
+impl Access {
+    /// Whether one of the options that help is on: a switch, the magnifier, or a colour filter. Animations and the text
+    /// size are not counted.
+    pub fn any_on(&self) -> bool {
+        self.switches.iter().any(|on| *on) || self.magnifier > 0 || self.colour_filter != "off"
+    }
+}
+
+/// The accessibility choices in use, as the compositor last wrote them.
+pub fn access() -> Option<Access> {
+    parse_access(&std::fs::read_to_string(runtime_file("zohara-access")?).ok()?)
+}
+
+/// The state file's text: a line for each switch (`sticky-keys on`), then `magnifier N`, `colour-filter NAME` and
+/// `animations on|off`. A file without every switch, or with a value out of range, is no answer.
+pub fn parse_access(text: &str) -> Option<Access> {
+    let mut switches = [None; 6];
+    let mut animations = None;
+    let mut magnifier = None;
+    let mut colour_filter = None;
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let (Some(name), Some(value), None) = (words.next(), words.next(), words.next()) else {
+            continue;
+        };
+        if let Some(i) = SWITCHES.iter().position(|s| *s == name) {
+            switches[i] = parse_on_off(value);
+        } else if name == "animations" {
+            animations = parse_on_off(value);
+        } else if name == "magnifier" {
+            magnifier = value.parse::<u8>().ok().filter(|n| *n <= MAGNIFIER_STEPS);
+        } else if name == "colour-filter" {
+            colour_filter = FILTERS.iter().find(|f| **f == value).map(|f| (*f).to_owned());
+        }
+    }
+    let mut on = [false; 6];
+    for (slot, found) in on.iter_mut().zip(switches) {
+        *slot = found?;
+    }
+    Some(Access { switches: on, animations: animations?, magnifier: magnifier?, colour_filter: colour_filter? })
+}
+
+/// Turns one of the switches on or off, by its socket name (`SWITCHES`). False when it cannot be told, or the name is none.
+pub fn set_switch(name: &str, on: bool) -> bool {
+    SWITCHES.contains(&name) && send(&format!("{name} {}", if on { "on" } else { "off" }))
+}
+
+/// One magnifier step more, one less, or off (`in`, `out`, `off`). False when it cannot be told.
+pub fn set_magnifier(word: &str) -> bool {
+    matches!(word, "in" | "out" | "off") && send(&format!("magnifier {word}"))
+}
+
+/// Chooses a colour filter by its name (`FILTERS`). False when it cannot be told, or the name is none.
+pub fn set_colour_filter(name: &str) -> bool {
+    FILTERS.contains(&name) && send(&format!("colour-filter {name}"))
+}
+
+/// Animations on or off, kept by the compositor for the next start. False when it cannot be told.
+pub fn set_animations(on: bool) -> bool {
+    send(if on { "animations on" } else { "animations off" })
+}
+
 /// The keyboard layouts in use: how many there are, the mark for the one in use (two letters) and its full name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyboardLayout {
@@ -229,6 +356,49 @@ mod tests {
         assert_eq!(parse_text_size("1.25\nperhaps\n"), None);
         assert_eq!(parse_text_size("1.25\n"), None, "the word is missing");
         assert_eq!(parse_text_size(""), None);
+    }
+
+    #[test]
+    fn the_accessibility_file_is_read_whole_or_not_at_all() {
+        let text = "sticky-keys on\nslow-keys off\nbounce-keys off\nmouse-keys off\nlocate-pointer on\nshake-pointer off\nmagnifier 3\ncolour-filter grey\nanimations off\n";
+        assert_eq!(
+            parse_access(text),
+            Some(Access {
+                switches: [true, false, false, false, true, false],
+                animations: false,
+                magnifier: 3,
+                colour_filter: "grey".into(),
+            })
+        );
+        assert!(parse_access(text).is_some_and(|a| a.any_on()));
+        let missing = text.replace("mouse-keys off\n", "");
+        assert_eq!(parse_access(&missing), None, "a switch that is not named is no answer");
+        assert_eq!(parse_access(&text.replace("magnifier 3", "magnifier 9")), None, "a step above the most");
+        assert_eq!(parse_access(&text.replace("grey", "sepia")), None, "an unknown filter");
+        assert_eq!(parse_access(&text.replace("animations off", "animations sometimes")), None);
+        assert_eq!(parse_access(""), None);
+    }
+
+    #[test]
+    fn the_options_that_help_are_on_when_one_is() {
+        let mut a = parse_access("sticky-keys off\nslow-keys off\nbounce-keys off\nmouse-keys off\nlocate-pointer off\nshake-pointer off\nmagnifier 0\ncolour-filter off\nanimations on\n").unwrap();
+        assert!(!a.any_on());
+        a.animations = false;
+        assert!(!a.any_on(), "animations are not an option that helps the panel show itself");
+        a.colour_filter = "invert".into();
+        assert!(a.any_on());
+        a.colour_filter = "off".into();
+        a.magnifier = 1;
+        assert!(a.any_on());
+    }
+
+    #[test]
+    fn only_known_names_and_words_are_sent() {
+        // these return false without sending anything when the name is not one of ours
+        assert!(!set_switch("sticky-keys; rm -rf", true));
+        assert!(!set_switch("magnifier", true));
+        assert!(!set_magnifier("bigger"));
+        assert!(!set_colour_filter("sepia"));
     }
 
     #[test]

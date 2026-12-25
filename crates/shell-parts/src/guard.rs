@@ -33,14 +33,20 @@ use rustix::{
     io::{FdFlags, fcntl_setfd},
     net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg, sockopt},
     process::{DumpableBehavior, set_dumpable_behavior},
-    stdio::{dup2_stdin, stdin},
+    stdio::{dup2_stdin, dup2_stdout, stderr, stdin, stdout},
 };
 
 /// The argument that says standard input is the picture connection.
 pub const PICTURES_ARG: &str = "--pictures-on-stdin";
 
+/// The argument that says standard output is the keys connection (the on-screen keyboard sends its keys through it).
+pub const KEYS_ARG: &str = "--keys-on-stdout";
+
 /// The picture connection, taken by `keep_picture_connection` and given to `thumbs_bus::ThumbBus::start` once.
 static PICTURES: Mutex<Option<OwnedFd>> = Mutex::new(None);
+
+/// The keys connection, taken by `keep_keys_connection` and given to the on-screen keyboard once.
+static KEYS: Mutex<Option<OwnedFd>> = Mutex::new(None);
 
 /// The compositor started this shell (it gave it the picture connection).
 static STARTED_BY_COMPOSITOR: AtomicBool = AtomicBool::new(false);
@@ -115,10 +121,34 @@ pub fn take_picture_connection() -> Option<OwnedFd> {
     PICTURES.lock().ok()?.take()
 }
 
+/// Takes standard output as the keys connection when `args` say it is one, and points standard output where standard error
+/// goes, so that what the shell and the programs it starts print is still logged. Called first thing in the shell, after
+/// the picture connection.
+pub fn keep_keys_connection(args: &[String]) {
+    if !args.iter().any(|a| a == KEYS_ARG) || !is_socket(stdout()) {
+        return;
+    }
+    let Ok(fd) = stdout().try_clone_to_owned() else { return };
+    let pointed = dup2_stdout(stderr()).is_ok() || File::options().write(true).open("/dev/null").map(|null| dup2_stdout(&null).is_ok()).unwrap_or(false);
+    if !pointed {
+        // the connection must at least not be passed on to a program the shell starts
+        let _ = fcntl_setfd(stdout(), FdFlags::CLOEXEC);
+    }
+    if let Ok(mut slot) = KEYS.lock() {
+        *slot = Some(fd);
+    }
+}
+
+/// The keys connection, if `keep_keys_connection` kept one; it is given out once.
+pub fn take_keys_connection() -> Option<OwnedFd> {
+    KEYS.lock().ok()?.take()
+}
+
 /// Makes a shell that has the picture connection non-dumpable: no other program of the same person may attach to it or
 /// read its memory. Called once GTK has started, before the pictures' connection is used.
 pub fn close_to_others() {
-    if !PICTURES.lock().is_ok_and(|slot| slot.is_some()) {
+    let kept = PICTURES.lock().is_ok_and(|slot| slot.is_some()) || KEYS.lock().is_ok_and(|slot| slot.is_some());
+    if !kept {
         return;
     }
     if let Err(e) = set_dumpable_behavior(DumpableBehavior::NotDumpable) {
