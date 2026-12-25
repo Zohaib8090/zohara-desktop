@@ -26,6 +26,7 @@ fn tile_name(tile: Tile) -> &'static str {
         Tile::TextSize => "Text size",
         Tile::Keyboard => "Keyboard",
         Tile::Access => "Accessibility",
+        Tile::Tablet => "Tablet mode",
     }
 }
 
@@ -176,6 +177,25 @@ impl QuickSettings {
                         sent
                     },
                     "Could not change the text size",
+                );
+            }
+            Tile::Tablet => {
+                // hidden until there is a touchscreen; shown while the mode is on, so that it can always be left
+                let Some(state) = now.tablet.filter(|t| t.touch || t.on) else {
+                    return false;
+                };
+                self.tile(
+                    row,
+                    "input-tablet-symbolic",
+                    "Tablet",
+                    state.on,
+                    move || {
+                        // the compositor writes the file back; a moment is given for it
+                        let sent = control::set_tablet(!state.on);
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        sent
+                    },
+                    "The compositor did not change tablet mode",
                 );
             }
             Tile::Keyboard => {

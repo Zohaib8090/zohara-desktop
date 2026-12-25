@@ -21,10 +21,12 @@ pub enum Tile {
     Keyboard,
     /// The accessibility page: the keys, the pointer, the magnifier, the colour filter, animations and the text size.
     Access,
+    /// Tablet mode on or off. It draws nothing on a computer with no touchscreen.
+    Tablet,
 }
 
 /// Every tile, in the default order.
-pub const ALL: [Tile; 11] = [
+pub const ALL: [Tile; 12] = [
     Tile::Wifi,
     Tile::Bluetooth,
     Tile::Power,
@@ -36,6 +38,7 @@ pub const ALL: [Tile; 11] = [
     Tile::TextSize,
     Tile::Keyboard,
     Tile::Access,
+    Tile::Tablet,
 ];
 
 /// Tiles that are hidden until the person shows them in the Edit page. The accessibility tile also shows by itself while
@@ -58,6 +61,7 @@ impl Tile {
             Tile::TextSize => "text-size",
             Tile::Keyboard => "keyboard",
             Tile::Access => "accessibility",
+            Tile::Tablet => "tablet",
         }
     }
 
@@ -205,7 +209,9 @@ mod tests {
                 Tile::Power,
                 Tile::Quiet,
                 Tile::Airplane,
-                Tile::NightLight
+                Tile::NightLight,
+                // draws nothing without a touchscreen
+                Tile::Tablet
             ]
         );
         // the hidden ones: stay awake, battery saver, text size, the keyboard and the accessibility page
@@ -230,7 +236,7 @@ mod tests {
             rows(&default_layout()),
             vec![
                 vec![Tile::Wifi, Tile::Bluetooth, Tile::Power, Tile::Quiet],
-                vec![Tile::Airplane, Tile::NightLight],
+                vec![Tile::Airplane, Tile::NightLight, Tile::Tablet],
             ]
         );
         assert!(rows(&[]).is_empty());
