@@ -50,12 +50,21 @@ impl Layout {
         self.code == code && self.variant == variant
     }
 
-    /// What the key of an evdev code types in this layout, unshifted or with Shift, as xkb names it. Empty where the key
-    /// types nothing (a control character, or no symbol at all).
-    pub fn label(&self, evdev: u32, shifted: bool) -> String {
+    /// Whether the right Alt key of this layout is AltGr, so that there is a third level to type.
+    pub fn third_level(&self) -> bool {
+        let right_alt = xkb::Keycode::new(shell_model::osk::code::RALT + 8);
+        self.keymap.key_get_syms_by_level(right_alt, 0, 0).first().is_some_and(|sym| xkb::keysym_get_name(*sym) == "ISO_Level3_Shift")
+    }
+
+    /// What the key of an evdev code types in this layout, unshifted or with Shift, with or without AltGr, as xkb names
+    /// it. Empty where the key types nothing (a control character, or no symbol at all). A key with no third level
+    /// types with AltGr what it types without it.
+    pub fn label(&self, evdev: u32, shifted: bool, altgr: bool) -> String {
         // xkb counts keycodes from 8 above the evdev codes
         let key = xkb::Keycode::new(evdev + 8);
-        let Some(&sym) = self.keymap.key_get_syms_by_level(key, 0, u32::from(shifted)).first() else {
+        let level = u32::from(shifted) + 2 * u32::from(altgr);
+        let level = if level < self.keymap.num_levels_for_key(key, 0) { level } else { u32::from(shifted) };
+        let Some(&sym) = self.keymap.key_get_syms_by_level(key, 0, level).first() else {
             return String::new();
         };
         if let Some(mark) = dead_mark(&xkb::keysym_get_name(sym)) {
@@ -139,14 +148,19 @@ mod tests {
             // no xkb in this test environment: nothing to check
             return;
         };
-        assert_eq!(us.label(16, false), "q");
-        assert_eq!(us.label(16, true), "Q");
-        assert_eq!(us.label(2, false), "1");
-        assert_eq!(us.label(2, true), "!");
-        assert_eq!(us.label(28, false), "", "enter types no character");
+        assert_eq!(us.label(16, false, false), "q");
+        assert_eq!(us.label(16, true, false), "Q");
+        assert_eq!(us.label(2, false, false), "1");
+        assert_eq!(us.label(2, true, false), "!");
+        assert_eq!(us.label(28, false, false), "", "enter types no character");
         assert!(us.is("us", ""));
         assert!(!us.is("us", "dvorak"));
+        assert!(!us.third_level());
+        let german = Layout::new("de", "").expect("xkb has us, so it has de");
+        assert!(german.third_level());
+        assert_eq!(german.label(16, false, true), "@", "AltGr and q");
+        assert_eq!(german.label(16, false, false), "q");
         let dvorak = Layout::new("us", "dvorak").expect("xkb has us, so it has its dvorak");
-        assert_eq!(dvorak.label(17, false), ",", "the variant changes the labels");
+        assert_eq!(dvorak.label(17, false, false), ",", "the variant changes the labels");
     }
 }

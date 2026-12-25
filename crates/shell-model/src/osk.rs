@@ -20,6 +20,8 @@ pub mod code {
     pub const SPACE: u32 = 57;
     pub const UP: u32 = 103;
     pub const LEFT: u32 = 105;
+    /// The right Alt key, which is AltGr where the layout has a third level.
+    pub const RALT: u32 = 100;
     pub const RIGHT: u32 = 106;
     pub const DOWN: u32 = 108;
     pub const LSUPER: u32 = 125;
@@ -48,6 +50,8 @@ pub enum Modifier {
     Ctrl,
     Alt,
     Super,
+    /// The layout's third level: only on a keyboard whose layout has one.
+    AltGr,
 }
 
 impl Modifier {
@@ -58,6 +62,7 @@ impl Modifier {
             Self::Ctrl => code::LCTRL,
             Self::Alt => code::LALT,
             Self::Super => code::LSUPER,
+            Self::AltGr => code::RALT,
         }
     }
 }
@@ -103,6 +108,11 @@ const fn gap(width: u32) -> Cell {
 /// The rows of a page, top to bottom: three rows that type, a row of modifiers and arrows, and the bottom row. The
 /// letters page has the keys right of the letters too: many layouts have letters there (German, Urdu).
 pub fn rows(page: Page) -> Vec<Vec<Cell>> {
+    rows_with(page, false)
+}
+
+/// The same, with the AltGr key when the layout has a third level.
+pub fn rows_with(page: Page, altgr: bool) -> Vec<Vec<Cell>> {
     let chars = |codes: &[u32]| codes.iter().map(|&c| ch(c)).collect::<Vec<_>>();
     let shifted = |codes: &[u32]| {
         let mut row = vec![key(Key::Modifier(Modifier::Shift), UNIT + UNIT / 2)];
@@ -116,14 +126,22 @@ pub fn rows(page: Page) -> Vec<Vec<Cell>> {
             home.extend(chars(&[30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]));
             vec![chars(&[16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]), home, shifted(&[44, 45, 46, 47, 48, 49, 50, 51, 52])]
         }
-        Page::Symbols => vec![chars(&[2, 3, 4, 5, 6, 7, 8, 9, 10, 11]), chars(&[12, 13, 26, 27, 39, 40, 41, 43]), shifted(&[51, 52, 53])],
+        Page::Symbols => vec![chars(&[2, 3, 4, 5, 6, 7, 8, 9, 10, 11]), chars(&[12, 13, 26, 27, 39, 40, 41, 43, 86]), shifted(&[51, 52, 53])],
     };
-    rows.push(modifier_row());
+    rows.push(modifier_row(altgr));
     rows.push(bottom_row(page));
     rows
 }
 
-fn modifier_row() -> Vec<Cell> {
+fn modifier_row(altgr: bool) -> Vec<Cell> {
+    if altgr {
+        // one key more: the others give up a little room, so that the grid stays as wide
+        let modifier = |m| key(Key::Modifier(m), UNIT + 1);
+        let mut row = vec![key(Key::Special(code::ESC), UNIT + 1), key(Key::Special(code::TAB), UNIT + 1)];
+        row.extend([Modifier::Ctrl, Modifier::Alt, Modifier::Super, Modifier::AltGr].map(modifier));
+        row.extend([code::LEFT, code::UP, code::DOWN, code::RIGHT].map(|c| key(Key::Special(c), UNIT)));
+        return row;
+    }
     vec![
         key(Key::Special(code::ESC), UNIT + UNIT / 2),
         key(Key::Special(code::TAB), UNIT + UNIT / 2),
@@ -209,11 +227,12 @@ pub struct Pad {
     pub ctrl: Hold,
     pub alt: Hold,
     pub sup: Hold,
+    pub altgr: Hold,
 }
 
 impl Default for Pad {
     fn default() -> Self {
-        Self { page: Page::Letters, shift: Hold::Off, ctrl: Hold::Off, alt: Hold::Off, sup: Hold::Off }
+        Self { page: Page::Letters, shift: Hold::Off, ctrl: Hold::Off, alt: Hold::Off, sup: Hold::Off, altgr: Hold::Off }
     }
 }
 
@@ -224,6 +243,7 @@ impl Pad {
             Modifier::Ctrl => &mut self.ctrl,
             Modifier::Alt => &mut self.alt,
             Modifier::Super => &mut self.sup,
+            Modifier::AltGr => &mut self.altgr,
         }
     }
 
@@ -234,6 +254,7 @@ impl Pad {
             Modifier::Ctrl => self.ctrl,
             Modifier::Alt => self.alt,
             Modifier::Super => self.sup,
+            Modifier::AltGr => self.altgr,
         }
     }
 
@@ -278,6 +299,11 @@ impl Pad {
         events
     }
 
+    /// Lets AltGr go: the layout in use has no third level.
+    pub fn drop_altgr(&mut self) {
+        self.altgr = Hold::Off;
+    }
+
     /// Turns every sticky modifier off (the keyboard is hidden). Nothing is held by a program, so nothing is sent.
     pub fn release_all(&mut self) {
         for m in MODIFIERS {
@@ -286,7 +312,7 @@ impl Pad {
     }
 }
 
-const MODIFIERS: [Modifier; 4] = [Modifier::Shift, Modifier::Ctrl, Modifier::Alt, Modifier::Super];
+const MODIFIERS: [Modifier; 5] = [Modifier::Shift, Modifier::Ctrl, Modifier::Alt, Modifier::Super, Modifier::AltGr];
 
 #[cfg(test)]
 mod tests {
@@ -298,6 +324,25 @@ mod tests {
 
     fn up(code: u32) -> Event {
         Event { code, down: false }
+    }
+
+    #[test]
+    fn altgr_is_a_key_only_where_there_is_a_third_level_and_goes_with_one_key() {
+        for page in [Page::Letters, Page::Symbols] {
+            let has = |rows: Vec<Vec<Cell>>| rows.iter().flatten().any(|c| c.key == Key::Modifier(Modifier::AltGr));
+            assert!(has(rows_with(page, true)) && !has(rows(page)));
+            for row in rows_with(page, true) {
+                assert!(row.iter().map(|c| c.width).sum::<u32>() <= columns(page), "{row:?}");
+                assert_eq!(place(&row, columns(page)).last().map(|(_, start, span)| start + span), Some(columns(page)));
+            }
+        }
+        let mut pad = Pad::default();
+        pad.tap(Key::Modifier(Modifier::AltGr));
+        assert_eq!(pad.tap(Key::Char(18)), vec![down(code::RALT), down(18), up(18), up(code::RALT)]);
+        assert_eq!(pad.altgr, Hold::Off);
+        pad.tap(Key::Modifier(Modifier::AltGr));
+        pad.drop_altgr();
+        assert_eq!(pad.tap(Key::Char(18)), vec![down(18), up(18)]);
     }
 
     #[test]

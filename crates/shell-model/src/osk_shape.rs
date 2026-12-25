@@ -70,6 +70,27 @@ impl Shape {
     }
 }
 
+/// Room kept above a floating keyboard that is dragged up, for a bar at the top or bottom of the screen.
+const ABOVE: i32 = 64;
+/// The furthest a kept place may be from the corner, in pixels.
+const FURTHEST: i32 = 20_000;
+
+/// Where a floating keyboard stands: its distance from the right and the bottom edge, kept on a screen of `screen`
+/// pixels for a keyboard of `size`.
+pub fn clamp_place(place: (i32, i32), screen: (i32, i32), size: (i32, i32)) -> (i32, i32) {
+    let most = ((screen.0 - size.0).max(0), (screen.1 - size.1 - ABOVE).max(0));
+    (place.0.clamp(0, most.0), place.1.clamp(0, most.1))
+}
+
+/// The place kept in the state file: two numbers. Anything else is no place.
+pub fn parse_place(text: &str) -> Option<(i32, i32)> {
+    let mut words = text.split_whitespace().map(|w| w.parse::<i32>().ok().filter(|n| (0..=FURTHEST).contains(n)));
+    match (words.next(), words.next(), words.next()) {
+        (Some(Some(right)), Some(Some(bottom)), None) => Some((right, bottom)),
+        _ => None,
+    }
+}
+
 /// Where each cell of a row goes on a split keyboard: `columns` units for the keys, with `gap` empty units put in the
 /// middle. A cell whose centre is left of the middle goes to the left half, the others to the right one, and each half is
 /// filled by its own keys, so no key is cut. With `gap` 0 this is `osk::place`.
@@ -89,6 +110,18 @@ pub fn place_split(row: &[Cell], columns: u32, gap: u32) -> Vec<(Key, u32, u32)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dragged_keyboard_stays_on_the_screen_and_its_place_is_read_back() {
+        assert_eq!(clamp_place((100, 50), (1280, 800), (512, 340)), (100, 50));
+        assert_eq!(clamp_place((-20, -5), (1280, 800), (512, 340)), (0, 0));
+        assert_eq!(clamp_place((5000, 5000), (1280, 800), (512, 340)), (768, 396));
+        assert_eq!(clamp_place((10, 10), (300, 200), (480, 340)), (0, 0));
+        assert_eq!(parse_place("100 50\n"), Some((100, 50)));
+        for bad in ["", "1", "1 2 3", "-1 2", "a b", "99999999999 1", "30000 1"] {
+            assert_eq!(parse_place(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn the_words_are_read_and_go_round() {

@@ -32,6 +32,8 @@ const POLL: Duration = Duration::from_millis(300);
 
 /// The space the keyboard takes from the windows, in pixels.
 pub const HEIGHT: i32 = ROWS * KEY_HEIGHT + (ROWS - 1) * SPACING + 2 * PADDING;
+/// The height of the handle a floating keyboard is dragged by.
+const HANDLE: i32 = 28;
 
 struct View {
     key: Key,
@@ -72,6 +74,13 @@ pub struct Keyboard {
     spacers: [gtk4::Box; 2],
     /// Wide, floating or split: the Shape key goes round them, and the choice is kept in the state folder.
     shape: Cell<Shape>,
+    /// Whether the layout in use has a third level: only then is there an AltGr key.
+    third: Cell<bool>,
+    /// The strip a floating keyboard is dragged by.
+    handle: Label,
+    /// Where a floating keyboard stands, from the right and the bottom edge, and where it stood as a drag began.
+    place: Cell<(i32, i32)>,
+    held_at: Cell<(i32, i32)>,
 }
 
 impl Keyboard {
@@ -95,7 +104,8 @@ impl Keyboard {
              label.zohara-osk-key.zohara-osk-pressed { background: rgba(255, 255, 255, 0.45); } \
              label.zohara-osk-key.zohara-osk-on { background: #3584e4; } \
              label.zohara-osk-key.zohara-osk-locked { background: #1a5fb4; border-bottom: 4px solid #ffffff; } \
-             window.zohara-keyboard.zohara-osk-small label.zohara-osk-key { font-size: 14px; }",
+             window.zohara-keyboard.zohara-osk-small label.zohara-osk-key { font-size: 14px; } \
+             label.zohara-osk-handle { min-height: 28px; color: #ffffff; background: rgba(255, 255, 255, 0.08); }",
         );
         if let Some(display) = gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(&display, &css, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -113,7 +123,8 @@ impl Keyboard {
             grid.set_margin_top(PADDING);
             grid.set_margin_bottom(PADDING);
             let columns = osk::columns(page);
-            for (row, cells) in osk::rows(page).iter().enumerate() {
+            // every key there can be; `lay_out` hides those the layout has no use for
+            for (row, cells) in osk::rows_with(page, true).iter().enumerate() {
                 for (key, start, span) in osk::place(cells, columns) {
                     if key == Key::Gap {
                         continue;
@@ -140,6 +151,10 @@ impl Keyboard {
             spacer
         });
         let bar = gtk4::Box::new(Orientation::Vertical, 0);
+        let handle = Label::new(Some("\u{2261}"));
+        handle.add_css_class("zohara-osk-handle");
+        handle.set_visible(false);
+        bar.append(&handle);
         bar.append(&letters);
         bar.append(&symbols);
         win.set_child(Some(&bar));
@@ -159,11 +174,16 @@ impl Keyboard {
             bar,
             spacers,
             shape: Cell::new(shape_file::load()),
+            third: Cell::new(false),
+            handle,
+            place: Cell::new(shape_file::load_place()),
+            held_at: Cell::new((0, 0)),
             by_itself: Cell::new(false),
             field: RefCell::new(None),
             closed_for: RefCell::new(None),
         });
         this.connect_keys();
+        this.connect_handle();
         this.lay_out();
         this.watch();
         this
@@ -175,7 +195,7 @@ impl Keyboard {
         let shape = self.shape.get();
         for (page, grid) in [(Page::Letters, &self.letters), (Page::Symbols, &self.symbols)] {
             let columns = osk::columns(page);
-            for (row, cells) in osk::rows(page).iter().enumerate() {
+            for (row, cells) in osk::rows_with(page, self.third.get()).iter().enumerate() {
                 for (key, start, span) in osk_shape::place_split(cells, columns, shape.gap()) {
                     if let Some(view) = self.views.iter().find(|v| v.page == page && v.row == row && v.key == key) {
                         grid.remove(&view.face);
@@ -190,7 +210,12 @@ impl Keyboard {
         let floating = shape == Shape::Floating;
         self.win.set_anchor(Edge::Left, !floating);
         self.win.set_anchor(Edge::Right, true);
-        self.bar.set_size_request(shape.width(screen_width()).unwrap_or(-1), -1);
+        for view in &self.views {
+            view.face.set_visible(view.key != Key::Modifier(Modifier::AltGr) || self.third.get());
+        }
+        self.handle.set_visible(floating);
+        self.stand(if floating { self.place.get() } else { (0, 0) });
+        self.bar.set_size_request(shape.width(screen_size().0).unwrap_or(-1), -1);
         set_class(&self.win, "zohara-osk-small", floating);
         // a GTK window does not shrink by itself: without this a floating keyboard would keep the wide one's width
         self.win.set_default_size(1, 1);
@@ -201,6 +226,41 @@ impl Keyboard {
         if self.shown.get() {
             self.take_room();
         }
+    }
+
+    /// Puts a floating keyboard that far from the right and the bottom edge, kept on the screen.
+    fn stand(&self, place: (i32, i32)) {
+        let screen = screen_size();
+        let size = (self.shape.get().width(screen.0).unwrap_or(screen.0), HEIGHT + HANDLE);
+        let (right, bottom) = osk_shape::clamp_place(place, screen, size);
+        self.win.set_margin(Edge::Right, right);
+        self.win.set_margin(Edge::Bottom, bottom);
+    }
+
+    /// The handle is dragged with a finger or the pointer. The compositor keeps counting from where the press was while
+    /// it is held, so the travel is the finger's own also while the keyboard moves under it.
+    fn connect_handle(self: &Rc<Self>) {
+        let gesture = GestureDrag::new();
+        let me = Rc::clone(self);
+        gesture.connect_drag_begin(move |_, _, _| me.held_at.set((me.win.margin(Edge::Right), me.win.margin(Edge::Bottom))));
+        let me = Rc::clone(self);
+        gesture.connect_drag_update(move |_, x, y| me.stand(me.dragged(x, y)));
+        let me = Rc::clone(self);
+        gesture.connect_drag_end(move |_, x, y| {
+            me.stand(me.dragged(x, y));
+            let place = (me.win.margin(Edge::Right), me.win.margin(Edge::Bottom));
+            me.place.set(place);
+            if !shape_file::save_place(place) {
+                eprintln!("zohara-shell: the on-screen keyboard's place is not kept");
+            }
+        });
+        self.handle.add_controller(gesture);
+    }
+
+    /// The place after the finger has gone this far from where it took the handle.
+    fn dragged(&self, x: f64, y: f64) -> (i32, i32) {
+        let from = self.held_at.get();
+        (from.0.saturating_sub(x.round() as i32), from.1.saturating_sub(y.round() as i32))
     }
 
     /// A wide or split keyboard takes its height from the windows; a floating one lies over them.
@@ -330,7 +390,14 @@ impl Keyboard {
             eprintln!("zohara-shell: the on-screen keyboard has no keymap for {code:?} {variant:?}");
             return false;
         };
+        let third = layout.third_level();
         *self.layout.borrow_mut() = Some(layout);
+        if self.third.replace(third) != third {
+            if !third {
+                self.pad.borrow_mut().drop_altgr();
+            }
+            self.lay_out();
+        }
         true
     }
 
@@ -426,12 +493,14 @@ impl Keyboard {
     fn refresh(&self) {
         let pad = *self.pad.borrow();
         let shifted = pad.shift != Hold::Off;
+        let altgr = pad.altgr != Hold::Off;
         let layout = self.layout.borrow();
         let mark = control::keyboard_layout().map_or_else(|| "--".to_owned(), |l| l.mark);
         for view in &self.views {
             let text = match view.key {
-                Key::Char(code) => match layout.as_ref().map(|l| l.label(code, shifted)) {
-                    Some(text) if text.chars().count() == 1 && text.chars().all(char::is_alphabetic) => text.to_uppercase(),
+                Key::Char(code) => match layout.as_ref().map(|l| l.label(code, shifted, altgr)) {
+                    // with AltGr a key shows exactly what it types
+                    Some(text) if !altgr && text.chars().count() == 1 && text.chars().all(char::is_alphabetic) => text.to_uppercase(),
                     Some(text) => text,
                     None => String::new(),
                 },
@@ -476,6 +545,7 @@ fn modifier_label(m: Modifier) -> &'static str {
         Modifier::Ctrl => "Ctrl",
         Modifier::Alt => "Alt",
         Modifier::Super => "Super",
+        Modifier::AltGr => "AltGr",
     }
 }
 
@@ -488,10 +558,10 @@ fn set_class(widget: &impl gtk4::prelude::IsA<gtk4::Widget>, name: &str, on: boo
     }
 }
 
-/// The width of the first screen, for the floating keyboard's width. A default when none is known.
-fn screen_width() -> i32 {
+/// The size of the first screen, for the floating keyboard's width and place. A default when none is known.
+fn screen_size() -> (i32, i32) {
     gdk::Display::default()
         .and_then(|display| display.monitors().item(0))
         .and_then(|monitor| monitor.downcast::<gdk::Monitor>().ok())
-        .map_or(1280, |monitor| monitor.geometry().width())
+        .map_or((1280, 800), |monitor| (monitor.geometry().width(), monitor.geometry().height()))
 }
