@@ -68,6 +68,8 @@ pub enum Request {
     Access(access::Change),
     /// Keeps the screens on, or lets them go dark again (quick settings' stay awake). Held while the asker runs.
     StayAwake(bool),
+    /// Animations on or off, as the accessibility page has them (kept for the next start).
+    Animations(bool),
 }
 
 /// A request line, or None when it is not one.
@@ -101,6 +103,8 @@ pub fn parse(line: &str) -> Option<Request> {
         ("show-desktop", "toggle") => Request::ShowDesktop,
         ("stay-awake", "on") => Request::StayAwake(true),
         ("stay-awake", "off") => Request::StayAwake(false),
+        ("animations", "on") => Request::Animations(true),
+        ("animations", "off") => Request::Animations(false),
         _ => return None,
     };
     words.next().is_none().then_some(request)
@@ -201,6 +205,10 @@ impl State {
             Request::Peek(ident) => self.set_peek(ident),
             Request::TextScale(factor) => self.choose_text_size(factor),
             Request::Access(change) => self.access_change(change),
+            Request::Animations(on) => {
+                self.animations_hand = Some(on);
+                self.remember_access(crate::access_memory::Pick::Animations);
+            }
             // taken where the sender is known (`listen_control`)
             Request::StayAwake(_) => {}
         }
@@ -217,7 +225,7 @@ impl State {
 
     /// Called every round: the accessibility switches as they are now, for quick settings to show.
     pub fn sync_access_file(&mut self) {
-        let text = self.access.state_text(self.magnifier.level(), self.colour_filter.get());
+        let text = self.access.state_text(self.magnifier.level(), self.colour_filter.get(), self.animations_on());
         if self.access_written.as_deref() != Some(text.as_str()) {
             self.write_file("zohara-access", &text);
             self.access_written = Some(text);
@@ -244,20 +252,24 @@ impl State {
 
     /// Called every round: the bar's layout button says which keyboard layout is in use, and how many there are.
     pub fn sync_layout_file(&mut self) {
-        let text = match self.layout_in_use() {
+        let (text, code) = match self.layout_in_use() {
             Some((count, index, name)) => {
                 // an empty setting means the system's own layout
-                let codes = match self.config.keyboard.layout.as_str() {
-                    "" => std::env::var("XKB_DEFAULT_LAYOUT").unwrap_or_default(),
-                    set => set.to_owned(),
+                let (codes, variants) = match self.config.keyboard.layout.as_str() {
+                    "" => (std::env::var("XKB_DEFAULT_LAYOUT").unwrap_or_default(), std::env::var("XKB_DEFAULT_VARIANT").unwrap_or_default()),
+                    set => (set.to_owned(), self.config.keyboard.variant.clone()),
                 };
-                layout_text(count, &crate::key_hints::mark(&codes, index, count, &name), &name)
+                let code = crate::key_hints::code(&codes, &variants, index, count);
+                (layout_text(count, &crate::key_hints::mark(&codes, index, count, &name), &name), code)
             }
             None => return,
         };
-        if self.layout_written.as_deref() != Some(text.as_str()) {
+        // the code of the layout in use goes to the on-screen keyboard, which builds the same keymap from it
+        let both = format!("{text}\n{code}");
+        if self.layout_written.as_deref() != Some(both.as_str()) {
             self.write_file("zohara-layout", &text);
-            self.layout_written = Some(text);
+            self.write_file("zohara-layout-code", &code);
+            self.layout_written = Some(both);
         }
     }
 
@@ -290,7 +302,7 @@ impl State {
         self.write_file(name, on_off(on));
     }
 
-    fn write_file(&self, name: &str, text: &str) {
+    pub(crate) fn write_file(&self, name: &str, text: &str) {
         if let Some(path) = runtime_file(name, &self.socket_name) {
             // put in place whole, so the shell never reads half of it
             let new = path.with_extension(format!("{name}.new"));
@@ -325,6 +337,9 @@ mod tests {
     fn the_accessibility_requests_are_read() {
         assert_eq!(parse("slow-keys on\n"), Some(Request::Access(access::Change::Switch(access::Switch::SlowKeys, Some(true)))));
         assert_eq!(parse("magnifier off"), Some(Request::Access(access::Change::Magnifier(access::Zoom::Off))));
+        assert_eq!(parse("animations off"), Some(Request::Animations(false)));
+        assert_eq!(parse("animations on"), Some(Request::Animations(true)));
+        assert_eq!(parse("animations maybe"), None);
         assert_eq!(parse("slow-keys maybe"), None);
     }
 

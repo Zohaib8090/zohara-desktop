@@ -40,6 +40,9 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// The argument that tells the shell its standard input is the picture connection.
 const PICTURES_ARG: &str = "--pictures-on-stdin";
 
+/// The argument that tells the shell its standard output is the keys connection (the on-screen keyboard's keys).
+pub const KEYS_ARG: &str = "--keys-on-stdout";
+
 /// The name a held variable reaches the shell under, and the list of variables set for the shell alone. Both are read in
 /// `shell-services/src/child_env.rs`: keep them the same there.
 const HELD: &str = "ZOHARA_HELD_";
@@ -223,14 +226,37 @@ impl State {
             eprintln!("zohara-session: could not start the shell: {e}");
             return;
         }
+        // the keys connection (on-screen keyboard) is the shell's standard output; without it the shell has no keys
+        let keys = match UnixStream::pair() {
+            Ok((ours, theirs)) => {
+                let data = ClientState { keys: AtomicBool::new(true), ..Default::default() };
+                match self.display_handle.insert_client(ours, Arc::new(data)) {
+                    Ok(_) => Some(theirs),
+                    Err(e) => {
+                        eprintln!("zohara-session: the shell has no keyboard connection: {e}");
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("zohara-session: the shell has no keyboard connection: {e}");
+                None
+            }
+        };
         let mut command = Command::new(&program);
         command.args(&self.shell.args).arg(PICTURES_ARG).env_clear().envs(shell_env(std::env::vars_os()));
+        if keys.is_some() {
+            command.arg(KEYS_ARG);
+        }
         command.env("WAYLAND_DISPLAY", &self.socket_name).env("XDG_SESSION_TYPE", "wayland").env("XCURSOR_SIZE", self.cursors.borrow().size().to_string());
         match self.x11.display() {
             Some(display) => command.env("DISPLAY", display),
             None => command.env_remove("DISPLAY"),
         };
         command.stdin(Stdio::from(OwnedFd::from(theirs)));
+        if let Some(keys) = keys {
+            command.stdout(Stdio::from(OwnedFd::from(keys)));
+        }
         match command.spawn() {
             Ok(child) => self.shell.set_child(child),
             Err(e) => eprintln!("zohara-session: could not start the shell: {e}"),
