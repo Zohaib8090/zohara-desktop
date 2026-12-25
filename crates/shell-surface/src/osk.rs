@@ -1,0 +1,497 @@
+//! The on-screen keyboard: rows of keys along the bottom of the screen, shown and hidden by Super+Ctrl+O and by
+//! `zohara-shell --toggle keyboard`. It never takes the keyboard focus, so the program in use keeps it; the keys reach
+//! that program through `osk_keys`. A wide or split one takes room from the windows (an exclusive zone), so the compositor
+//! puts it above a bar at the bottom and a maximised window shrinks above it. Nothing is shown while the screen is locked.
+//!
+//! A key is a label with a drag gesture of its own, not a button: a button's own click handling takes the finger away, and
+//! a click gesture gives up after the double-click time, while a key has to be held for as long as the finger is on it.
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use gtk4::{Application, ApplicationWindow, CssProvider, GestureDrag, Grid, Label, Orientation, gdk, glib, prelude::*};
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use shell_model::osk::{self, Hold, Key, Modifier, Page, Pad};
+use shell_model::osk_auto::{self, Field, Now, Step};
+use shell_model::osk_shape::{self, Shape};
+use shell_services::{control, osk_shape as shape_file};
+
+use crate::osk_keys::{Keys, Layout};
+
+/// The height of a key, for a finger.
+const KEY_HEIGHT: i32 = 52;
+const SPACING: i32 = 6;
+const PADDING: i32 = 8;
+/// The rows of a page, one under the other.
+const ROWS: i32 = osk::ROW_COUNT as i32;
+/// How often the layout, the lock and the text field in focus are looked at.
+const POLL: Duration = Duration::from_millis(300);
+
+/// The space the keyboard takes from the windows, in pixels.
+pub const HEIGHT: i32 = ROWS * KEY_HEIGHT + (ROWS - 1) * SPACING + 2 * PADDING;
+
+struct View {
+    key: Key,
+    face: Label,
+    page: Page,
+    row: usize,
+}
+
+/// A key held down that repeats: its key, when it went down, and how many times it has been sent.
+struct Repeat {
+    key: Key,
+    since: Instant,
+    sent: u32,
+    source: glib::SourceId,
+}
+
+pub struct Keyboard {
+    win: ApplicationWindow,
+    letters: Grid,
+    symbols: Grid,
+    views: Vec<View>,
+    pad: RefCell<Pad>,
+    layout: RefCell<Option<Layout>>,
+    keys: RefCell<Option<Keys>>,
+    /// The keys connection is taken once, at the first showing; `true` once it was asked for.
+    keys_asked: Cell<bool>,
+    repeat: RefCell<Option<Repeat>>,
+    shown: Cell<bool>,
+    /// Shown by itself (a finger in a text field), not by the person: a real key takes it away.
+    by_itself: Cell<bool>,
+    /// The text field in focus, as the compositor last said.
+    field: RefCell<Option<Field>>,
+    /// The field the person closed the keyboard for: it does not come again for that field.
+    closed_for: RefCell<Option<String>>,
+    /// The rows of keys; its width is the shape's (`lay_out`).
+    bar: gtk4::Box,
+    /// Empty boxes that hold the middle of a split keyboard open, one for each page: a grid gives empty columns no width.
+    spacers: [gtk4::Box; 2],
+    /// Wide, floating or split: the Shape key goes round them, and the choice is kept in the state folder.
+    shape: Cell<Shape>,
+}
+
+impl Keyboard {
+    pub fn new(app: &Application) -> Rc<Self> {
+        let win = ApplicationWindow::builder().application(app).build();
+        win.init_layer_shell();
+        win.set_namespace(Some("zohara-keyboard"));
+        win.set_layer(Layer::Overlay);
+        win.set_anchor(Edge::Bottom, true);
+        win.set_anchor(Edge::Left, true);
+        win.set_anchor(Edge::Right, true);
+        win.set_keyboard_mode(KeyboardMode::None);
+        win.add_css_class("zohara-keyboard");
+
+        let css = CssProvider::new();
+        css.load_from_string(
+            "window.zohara-keyboard { background: rgba(28, 28, 34, 0.96); } \
+             label.zohara-osk-key { min-height: 52px; font-size: 18px; color: #ffffff; \
+             background: rgba(255, 255, 255, 0.10); border-radius: 8px; } \
+             label.zohara-osk-key.zohara-osk-special { background: rgba(255, 255, 255, 0.18); } \
+             label.zohara-osk-key.zohara-osk-pressed { background: rgba(255, 255, 255, 0.45); } \
+             label.zohara-osk-key.zohara-osk-on { background: #3584e4; } \
+             label.zohara-osk-key.zohara-osk-locked { background: #1a5fb4; border-bottom: 4px solid #ffffff; } \
+             window.zohara-keyboard.zohara-osk-small label.zohara-osk-key { font-size: 14px; }",
+        );
+        if let Some(display) = gdk::Display::default() {
+            gtk4::style_context_add_provider_for_display(&display, &css, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        }
+
+        let letters = Grid::new();
+        let symbols = Grid::new();
+        let mut views = Vec::new();
+        for (page, grid) in [(Page::Letters, &letters), (Page::Symbols, &symbols)] {
+            grid.set_row_spacing(SPACING as u32);
+            // the space between keys is each key's margin: a grid's own spacing is put between every unit column
+            grid.set_column_homogeneous(true);
+            grid.set_margin_start(PADDING);
+            grid.set_margin_end(PADDING);
+            grid.set_margin_top(PADDING);
+            grid.set_margin_bottom(PADDING);
+            let columns = osk::columns(page);
+            for (row, cells) in osk::rows(page).iter().enumerate() {
+                for (key, start, span) in osk::place(cells, columns) {
+                    if key == Key::Gap {
+                        continue;
+                    }
+                    let face = Label::new(None);
+                    face.add_css_class("zohara-osk-key");
+                    if !matches!(key, Key::Char(_)) {
+                        face.add_css_class("zohara-osk-special");
+                    }
+                    face.set_hexpand(true);
+                    face.set_margin_start(SPACING / 2);
+                    face.set_margin_end(SPACING / 2);
+                    face.set_size_request(-1, KEY_HEIGHT);
+                    grid.attach(&face, start as i32, row as i32, span as i32, 1);
+                    views.push(View { key, face, page, row });
+                }
+            }
+        }
+        let spacers = [Page::Letters, Page::Symbols].map(|page| {
+            let spacer = gtk4::Box::new(Orientation::Horizontal, 0);
+            spacer.set_visible(false);
+            let grid = if page == Page::Letters { &letters } else { &symbols };
+            grid.attach(&spacer, (osk::columns(page) / 2) as i32, 0, osk_shape::GAP as i32, 1);
+            spacer
+        });
+        let bar = gtk4::Box::new(Orientation::Vertical, 0);
+        bar.append(&letters);
+        bar.append(&symbols);
+        win.set_child(Some(&bar));
+        win.set_visible(false);
+
+        let this = Rc::new(Self {
+            win,
+            letters,
+            symbols,
+            views,
+            pad: RefCell::new(Pad::default()),
+            layout: RefCell::new(None),
+            keys: RefCell::new(None),
+            keys_asked: Cell::new(false),
+            repeat: RefCell::new(None),
+            shown: Cell::new(false),
+            bar,
+            spacers,
+            shape: Cell::new(shape_file::load()),
+            by_itself: Cell::new(false),
+            field: RefCell::new(None),
+            closed_for: RefCell::new(None),
+        });
+        this.connect_keys();
+        this.lay_out();
+        this.watch();
+        this
+    }
+
+    /// Places the keys for the shape in use: a split keyboard leaves a gap in the middle, and a floating one is a small
+    /// one in the bottom-right corner, at its own width. Keys are moved, not made again.
+    fn lay_out(&self) {
+        let shape = self.shape.get();
+        for (page, grid) in [(Page::Letters, &self.letters), (Page::Symbols, &self.symbols)] {
+            let columns = osk::columns(page);
+            for (row, cells) in osk::rows(page).iter().enumerate() {
+                for (key, start, span) in osk_shape::place_split(cells, columns, shape.gap()) {
+                    if let Some(view) = self.views.iter().find(|v| v.page == page && v.row == row && v.key == key) {
+                        grid.remove(&view.face);
+                        grid.attach(&view.face, start as i32, row as i32, span as i32, 1);
+                    }
+                }
+            }
+        }
+        for spacer in &self.spacers {
+            spacer.set_visible(shape.gap() > 0);
+        }
+        let floating = shape == Shape::Floating;
+        self.win.set_anchor(Edge::Left, !floating);
+        self.win.set_anchor(Edge::Right, true);
+        self.bar.set_size_request(shape.width(screen_width()).unwrap_or(-1), -1);
+        set_class(&self.win, "zohara-osk-small", floating);
+        // a GTK window does not shrink by itself: without this a floating keyboard would keep the wide one's width
+        self.win.set_default_size(1, 1);
+        // the Shape key is moved while it is held: it must not stay drawn as pressed
+        for view in &self.views {
+            view.face.remove_css_class("zohara-osk-pressed");
+        }
+        if self.shown.get() {
+            self.take_room();
+        }
+    }
+
+    /// A wide or split keyboard takes its height from the windows; a floating one lies over them.
+    fn take_room(&self) {
+        self.win.set_exclusive_zone(if self.shape.get() == Shape::Floating { 0 } else { HEIGHT });
+    }
+
+    /// The Shape key: the next shape, kept for the next time.
+    fn cycle_shape(&self) {
+        let next = self.shape.get().next();
+        self.shape.set(next);
+        if !shape_file::save(next) {
+            eprintln!("zohara-shell: the on-screen keyboard's shape is not kept");
+        }
+        self.lay_out();
+        self.refresh();
+    }
+
+    /// Looks at the compositor's facts every `POLL`, for as long as the shell runs: the keyboard comes and goes by itself
+    /// (`osk_auto`), and while it shows, the layout and the lock are looked at.
+    fn watch(self: &Rc<Self>) {
+        let me = Rc::clone(self);
+        glib::timeout_add_local(POLL, move || me.tick());
+    }
+
+    /// Hooks each key's press and release. A drag gesture begins when the finger or the button goes down and ends when it
+    /// comes up, however long that is; each key has its own, so several fingers type at once.
+    fn connect_keys(self: &Rc<Self>) {
+        for view in &self.views {
+            let key = view.key;
+            let gesture = GestureDrag::new();
+            let me = Rc::clone(self);
+            let face = view.face.clone();
+            gesture.connect_drag_begin(move |_, _, _| me.press(key, &face));
+            let me = Rc::clone(self);
+            let face = view.face.clone();
+            gesture.connect_drag_end(move |_, _, _| me.release(key, &face));
+            let me = Rc::clone(self);
+            let face = view.face.clone();
+            gesture.connect_cancel(move |_, _| me.release(key, &face));
+            view.face.add_controller(gesture);
+        }
+    }
+
+    pub fn toggle(self: &Rc<Self>) {
+        if self.shown.get() {
+            self.close_for_field();
+            self.hide();
+        } else {
+            self.show();
+        }
+    }
+
+    /// The person closed it: it does not come again for the field in focus (until the focus moves).
+    fn close_for_field(&self) {
+        let id = self.field.borrow().as_ref().map(|f| f.id.clone());
+        *self.closed_for.borrow_mut() = id;
+    }
+
+    /// Shows the keyboard, unless the screen is locked. The keys connection is taken the first time.
+    pub fn show(self: &Rc<Self>) {
+        if self.shown.get() || control::locked() {
+            return;
+        }
+        self.by_itself.set(false);
+        self.sync_layout();
+        if !self.keys_asked.replace(true) {
+            match shell_parts::guard::take_keys_connection() {
+                Some(fd) => match Keys::start(fd) {
+                    Ok(keys) => *self.keys.borrow_mut() = Some(keys),
+                    Err(e) => eprintln!("zohara-shell: the on-screen keyboard cannot send keys: {e}"),
+                },
+                None => eprintln!("zohara-shell: the on-screen keyboard has no keys connection; it shows but cannot type"),
+            }
+        }
+        self.shown.set(true);
+        self.take_room();
+        self.refresh();
+        self.win.set_visible(true);
+    }
+
+    /// Hides the keyboard and turns any sticky key off.
+    pub fn hide(self: &Rc<Self>) {
+        self.stop_repeat();
+        self.pad.borrow_mut().release_all();
+        for view in &self.views {
+            view.face.remove_css_class("zohara-osk-pressed");
+        }
+        self.shown.set(false);
+        self.by_itself.set(false);
+        self.win.set_exclusive_zone(0);
+        self.win.set_visible(false);
+    }
+
+    /// Each poll: a locked screen hides the keyboard; the text field in focus brings it or takes it away (`osk_auto`);
+    /// while shown, a changed layout gets its labels.
+    fn tick(self: &Rc<Self>) -> glib::ControlFlow {
+        let locked = control::locked();
+        if locked && self.shown.get() {
+            self.hide();
+        }
+        let facts = control::text_input();
+        osk_auto::track_closed(&mut self.closed_for.borrow_mut(), facts.field.as_ref());
+        *self.field.borrow_mut() = facts.field.clone();
+        let now = Now { shown: self.shown.get(), by_itself: self.by_itself.get() };
+        match osk_auto::decide(now, &facts, self.closed_for.borrow().as_deref(), locked) {
+            Step::Show => {
+                self.show();
+                self.by_itself.set(self.shown.get());
+            }
+            Step::Hide => self.hide(),
+            Step::Keep => {}
+        }
+        if self.shown.get() && self.sync_layout() {
+            self.refresh();
+        }
+        glib::ControlFlow::Continue
+    }
+
+    /// Reads the layout in use and compiles it when it has changed. True when it has (the labels change).
+    fn sync_layout(&self) -> bool {
+        let (code, variant) = control::keyboard_code().unwrap_or_default();
+        if self.layout.borrow().as_ref().is_some_and(|l| l.is(&code, &variant)) {
+            return false;
+        }
+        let Some(layout) = Layout::new(&code, &variant) else {
+            eprintln!("zohara-shell: the on-screen keyboard has no keymap for {code:?} {variant:?}");
+            return false;
+        };
+        *self.layout.borrow_mut() = Some(layout);
+        true
+    }
+
+    fn send(&self, events: &[shell_model::osk::Event]) {
+        if events.is_empty() {
+            return;
+        }
+        if let Some(keys) = self.keys.borrow_mut().as_mut() {
+            keys.send(events);
+        }
+    }
+
+    fn press(self: &Rc<Self>, key: Key, face: &Label) {
+        // asked at each press, not at the last poll: a password shows no press, so no picture of the screen has one
+        if !control::text_input().field.is_some_and(|f| f.secret) {
+            face.add_css_class("zohara-osk-pressed");
+        }
+        match key {
+            // the layout key and hide change nothing a program could see
+            Key::Layout => {
+                control::next_keyboard_layout();
+                self.refresh_soon();
+            }
+            Key::Hide => {
+                self.close_for_field();
+                self.hide();
+            }
+            Key::Shape => self.cycle_shape(),
+            Key::Gap => {}
+            _ => {
+                self.stop_repeat();
+                self.tap(key);
+                if osk::repeats(key) {
+                    self.start_repeat(key);
+                }
+            }
+        }
+    }
+
+    fn release(&self, key: Key, face: &Label) {
+        face.remove_css_class("zohara-osk-pressed");
+        if self.repeat.borrow().as_ref().is_some_and(|r| r.key == key) {
+            self.stop_repeat();
+        }
+    }
+
+    fn tap(&self, key: Key) {
+        let events = self.pad.borrow_mut().tap(key);
+        self.send(&events);
+        self.refresh();
+    }
+
+    /// A held key sends itself again: once the delay has passed, then at the repeat interval.
+    fn start_repeat(self: &Rc<Self>, key: Key) {
+        let me = Rc::clone(self);
+        let source = glib::timeout_add_local(osk::REPEAT_EVERY, move || {
+            // how many are due now, read and counted before any key is sent (sending may change the repeat)
+            let (key, new) = {
+                let mut slot = me.repeat.borrow_mut();
+                let Some(current) = slot.as_mut() else {
+                    return glib::ControlFlow::Break;
+                };
+                let due = osk::repeats_by(current.since.elapsed());
+                let new = due.saturating_sub(current.sent);
+                current.sent = due;
+                (current.key, new)
+            };
+            for _ in 0..new {
+                me.tap(key);
+            }
+            glib::ControlFlow::Continue
+        });
+        *self.repeat.borrow_mut() = Some(Repeat { key, since: Instant::now(), sent: 0, source });
+    }
+
+    fn stop_repeat(&self) {
+        if let Some(repeat) = self.repeat.borrow_mut().take() {
+            repeat.source.remove();
+        }
+    }
+
+    /// Sends the layout change's labels a moment later: the compositor makes the change and writes the file.
+    fn refresh_soon(self: &Rc<Self>) {
+        let me = Rc::clone(self);
+        glib::timeout_add_local_once(Duration::from_millis(120), move || {
+            if me.sync_layout() {
+                me.refresh();
+            }
+        });
+    }
+
+    /// The labels and the shown page, from the sticky keys and the layout in use.
+    fn refresh(&self) {
+        let pad = *self.pad.borrow();
+        let shifted = pad.shift != Hold::Off;
+        let layout = self.layout.borrow();
+        let mark = control::keyboard_layout().map_or_else(|| "--".to_owned(), |l| l.mark);
+        for view in &self.views {
+            let text = match view.key {
+                Key::Char(code) => match layout.as_ref().map(|l| l.label(code, shifted)) {
+                    Some(text) if text.chars().count() == 1 && text.chars().all(char::is_alphabetic) => text.to_uppercase(),
+                    Some(text) => text,
+                    None => String::new(),
+                },
+                Key::Special(code) => special_label(code).to_owned(),
+                Key::Modifier(m) => {
+                    set_class(&view.face, "zohara-osk-on", pad.held(m) == Hold::Once);
+                    set_class(&view.face, "zohara-osk-locked", pad.held(m) == Hold::Locked);
+                    modifier_label(m).to_owned()
+                }
+                Key::Page(Page::Symbols) => "123".to_owned(),
+                Key::Page(Page::Letters) => "ABC".to_owned(),
+                Key::Layout => mark.clone(),
+                Key::Hide => "Hide".to_owned(),
+                Key::Shape => self.shape.get().label().to_owned(),
+                Key::Gap => String::new(),
+            };
+            view.face.set_label(&text);
+        }
+        self.letters.set_visible(pad.page == Page::Letters);
+        self.symbols.set_visible(pad.page == Page::Symbols);
+    }
+}
+
+fn special_label(code: u32) -> &'static str {
+    match code {
+        osk::code::ESC => "Esc",
+        osk::code::BACKSPACE => "Back",
+        osk::code::TAB => "Tab",
+        osk::code::ENTER => "Enter",
+        osk::code::SPACE => "Space",
+        osk::code::LEFT => "\u{2190}",
+        osk::code::UP => "\u{2191}",
+        osk::code::RIGHT => "\u{2192}",
+        osk::code::DOWN => "\u{2193}",
+        _ => "",
+    }
+}
+
+fn modifier_label(m: Modifier) -> &'static str {
+    match m {
+        Modifier::Shift => "Shift",
+        Modifier::Ctrl => "Ctrl",
+        Modifier::Alt => "Alt",
+        Modifier::Super => "Super",
+    }
+}
+
+/// Puts a class on a widget or takes it off.
+fn set_class(widget: &impl gtk4::prelude::IsA<gtk4::Widget>, name: &str, on: bool) {
+    if on {
+        widget.add_css_class(name);
+    } else {
+        widget.remove_css_class(name);
+    }
+}
+
+/// The width of the first screen, for the floating keyboard's width. A default when none is known.
+fn screen_width() -> i32 {
+    gdk::Display::default()
+        .and_then(|display| display.monitors().item(0))
+        .and_then(|monitor| monitor.downcast::<gdk::Monitor>().ok())
+        .map_or(1280, |monitor| monitor.geometry().width())
+}
