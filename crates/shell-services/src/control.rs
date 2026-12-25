@@ -28,6 +28,17 @@ pub fn night_light() -> Option<bool> {
     parse_on_off(&std::fs::read_to_string(runtime_file("zohara-night-light")?).ok()?)
 }
 
+/// Whether the screens are held on from quick settings, as the compositor last wrote it. None when there is no
+/// compositor to say so.
+pub fn stay_awake() -> Option<bool> {
+    parse_on_off(&std::fs::read_to_string(runtime_file("zohara-stay-awake")?).ok()?)
+}
+
+/// Asks the compositor to keep the screens on while this shell runs, or to stop. False when it cannot be told.
+pub fn set_stay_awake(on: bool) -> bool {
+    send(if on { "stay-awake on" } else { "stay-awake off" })
+}
+
 /// The keyboard layout in use, as the compositor last wrote it. None when there is no compositor to say so.
 pub fn keyboard_layout() -> Option<KeyboardLayout> {
     parse_layout(&std::fs::read_to_string(runtime_file("zohara-layout")?).ok()?)
