@@ -141,9 +141,21 @@ fn change(what: &str) -> Option<Level> {
             });
         }
         "brightness-up" | "brightness-down" => {
+            let up = what == "brightness-up";
+            // no backlight to change: the compositor dims the screens in software, and shows the step it made
+            if !system::has_backlight() {
+                let now = shell_services::control::screen_dim_percent().unwrap_or(100);
+                let word = if up { "up" } else { "down" };
+                return shell_services::control::screen_dim(word).then(|| Level {
+                    kind: Kind::Brightness,
+                    percent: shell_services::control::screen_dim_step(now, up),
+                    muted: false,
+                    output: None,
+                });
+            }
             return Some(Level {
                 kind: Kind::Brightness,
-                percent: system::step_brightness(what == "brightness-up")?,
+                percent: system::step_brightness(up)?,
                 muted: false,
                 output: None,
             });
@@ -380,11 +392,32 @@ pub enum Notice {
     Desktop(String),
     /// The touchpad switched on or off by its key.
     Touchpad(bool),
+    /// The touch screen switched on or off for this session.
+    Touchscreen(bool),
+    /// Off was asked for with no mouse, touchpad or keyboard to use instead: the touch screen stays on.
+    TouchscreenRefused,
+    /// The screen keeps its turn while the laptop is turned (true), or follows it again.
+    RotationLock(bool),
     /// What a media key did: the player's state, and its title (empty when it gives none, and while locked).
     Media { state: MediaState, title: String },
     /// The modifiers sticky keys holds, in the order of `HELD`: for each, None when it does not, else whether it is
     /// locked. All None takes the notice away.
     Held([Option<bool>; 4]),
+    /// The battery runs out: the card says what the computer will do and in how many seconds (`None` takes it away).
+    /// The words are `sleep`, `hibernate` or `shutdown`.
+    Critical(Option<(String, u32)>),
+}
+
+/// The words after `critical-battery`: `off`, or the action and its seconds (1 to 3600).
+fn critical_from(words: &[&str]) -> Option<Option<(String, u32)>> {
+    match words {
+        ["off"] => Some(None),
+        [action @ ("sleep" | "hibernate" | "shutdown"), secs] => {
+            let secs: u32 = secs.parse().ok().filter(|s| (1..=3600).contains(s))?;
+            Some(Some(((*action).to_owned(), secs)))
+        }
+        _ => None,
+    }
 }
 
 /// The words the compositor uses for the modifiers sticky keys holds, and the names shown.
@@ -434,6 +467,17 @@ impl Notice {
         {
             return held_from(&rest.iter().map(String::as_str).collect::<Vec<_>>()).map(Self::Held);
         }
+        if let Some((first, rest)) = words.split_first()
+            && first == "critical-battery"
+        {
+            return critical_from(&rest.iter().map(String::as_str).collect::<Vec<_>>()).map(Self::Critical);
+        }
+        if let [kind, word] = words
+            && kind == "touchscreen"
+            && word == "refused"
+        {
+            return Some(Self::TouchscreenRefused);
+        }
         let [kind, state] = words else { return None };
         let on = match state.as_str() {
             "on" => true,
@@ -444,6 +488,8 @@ impl Notice {
             "caps" => Some(Self::Caps(on)),
             "num" => Some(Self::NumLock(on)),
             "touchpad" => Some(Self::Touchpad(on)),
+            "touchscreen" => Some(Self::Touchscreen(on)),
+            "rotation-lock" => Some(Self::RotationLock(on)),
             _ => None,
         }
     }
@@ -464,16 +510,27 @@ impl Notice {
             Self::Desktop(name) => format!("notice desktop {name}"),
             Self::Held(held) => format!("notice held {}", held_words(*held)),
             Self::Touchpad(on) => format!("notice touchpad {}", u8::from(*on)),
+            Self::Touchscreen(on) => format!("notice touchscreen {}", u8::from(*on)),
+            Self::TouchscreenRefused => "notice touchscreen refused".to_owned(),
+            Self::RotationLock(on) => format!("notice rotation-lock {}", u8::from(*on)),
             Self::Media { state, title } => format!("notice media {} {title}", state.word()).trim_end().to_owned(),
+            Self::Critical(None) => "notice critical-battery off".to_owned(),
+            Self::Critical(Some((action, secs))) => format!("notice critical-battery {action} {secs}"),
         }
     }
 
     pub fn from_line(line: &str) -> Option<Self> {
+        if line.trim() == "notice touchscreen refused" {
+            return Some(Self::TouchscreenRefused);
+        }
         if let Some(name) = line.strip_prefix("notice layout ") {
             return (!name.trim().is_empty()).then(|| Self::Layout(name.trim().to_owned()));
         }
         if let Some(name) = line.strip_prefix("notice desktop ") {
             return (!name.trim().is_empty()).then(|| Self::Desktop(name.trim().to_owned()));
+        }
+        if let Some(rest) = line.strip_prefix("notice critical-battery ") {
+            return critical_from(&rest.split_whitespace().collect::<Vec<_>>()).map(Self::Critical);
         }
         if let Some(rest) = line.strip_prefix("notice media ") {
             let (word, title) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -500,6 +557,8 @@ impl Notice {
             "caps" => Some(Self::Caps(on)),
             "num" => Some(Self::NumLock(on)),
             "touchpad" => Some(Self::Touchpad(on)),
+            "touchscreen" => Some(Self::Touchscreen(on)),
+            "rotation-lock" => Some(Self::RotationLock(on)),
             _ => None,
         }
     }
@@ -510,9 +569,13 @@ impl Notice {
             Self::Desktop(_) => "view-grid-symbolic",
             Self::Touchpad(true) => "input-touchpad-symbolic",
             Self::Touchpad(false) => "touchpad-disabled-symbolic",
+            Self::Touchscreen(_) | Self::TouchscreenRefused => "input-touchscreen-symbolic",
+            Self::RotationLock(true) => "rotation-locked-symbolic",
+            Self::RotationLock(false) => "rotation-allowed-symbolic",
             Self::Media { state: MediaState::Playing, .. } => "media-playback-start-symbolic",
             Self::Media { state: MediaState::Paused, .. } => "media-playback-pause-symbolic",
             Self::Media { state: MediaState::Stopped, .. } => "media-playback-stop-symbolic",
+            Self::Critical(_) => "battery-caution-symbolic",
             _ => "input-keyboard-symbolic",
         }
     }
@@ -525,6 +588,9 @@ impl Notice {
             Self::Layout(name) => format!("Keyboard: {name}"),
             Self::Desktop(name) => name.clone(),
             Self::Touchpad(on) => format!("Touchpad {}", state(*on)),
+            Self::Touchscreen(on) => format!("Touch screen {}", state(*on)),
+            Self::TouchscreenRefused => "No mouse or keyboard: the touch screen stays on".to_owned(),
+            Self::RotationLock(on) => format!("Rotation {}", if *on { "locked" } else { "unlocked" }),
             Self::Media { state, title } => {
                 let word = match state {
                     MediaState::Playing => "Playing",
@@ -541,6 +607,12 @@ impl Notice {
                     .collect();
                 format!("Held: {}", names.join(", "))
             }
+            Self::Critical(Some((action, secs))) => {
+                let verb = if action == "shutdown" { "shut down" } else { action.as_str() };
+                // two lines: the card cuts a line longer than 48 characters
+                format!("Battery critical: the computer will {verb}\nin {secs} seconds. Plug in the charger.")
+            }
+            Self::Critical(None) => String::new(),
         }
     }
 }
@@ -587,6 +659,15 @@ fn power_command(action: &str, session: Option<&str>) -> Option<Vec<String>> {
     Some(words.iter().map(|w| (*w).to_owned()).collect())
 }
 
+/// Runs one entry of the power menu now (sign_out calls it once the programs have closed, or at once).
+pub fn run_power(action: &str) {
+    let session = std::env::var("XDG_SESSION_ID").ok();
+    match power_command(action, session.as_deref()) {
+        Some(words) => start(&words),
+        None => eprintln!("zohara-shell: cannot do '{action}' here"),
+    }
+}
+
 fn start(words: &[String]) {
     let Some((program, rest)) = words.split_first() else {
         return;
@@ -607,9 +688,10 @@ fn start(words: &[String]) {
 pub fn menu_event(event: &str) {
     if let Some(action) = event.strip_prefix("power:") {
         let session = std::env::var("XDG_SESSION_ID").ok();
-        match power_command(action, session.as_deref()) {
-            Some(words) => start(&words),
-            None => eprintln!("zohara-shell: cannot do '{action}' here"),
+        // sign out, restart and shut down first ask the open programs to close (sign_out)
+        match shell_model::session_end::Action::from_word(action) {
+            Some(kind) if power_command(action, session.as_deref()).is_some() => crate::sign_out::request(kind),
+            _ => run_power(action),
         }
     } else if event == "settings:open" {
         start(&["zohara-settings".to_owned()]);
@@ -699,6 +781,31 @@ mod tests {
     }
 
     #[test]
+    fn the_rotation_lock_cards_are_read_written_and_named() {
+        let words = ["rotation-lock".to_owned(), "on".to_owned()];
+        assert_eq!(Notice::from_args(&words), Some(Notice::RotationLock(true)));
+        for on in [true, false] {
+            assert_eq!(Notice::from_line(&Notice::RotationLock(on).to_line()), Some(Notice::RotationLock(on)));
+        }
+        assert_eq!(Notice::RotationLock(true).text(), "Rotation locked");
+        assert_eq!(Notice::RotationLock(false).text(), "Rotation unlocked");
+    }
+
+    #[test]
+    fn the_touch_screen_cards_are_read_written_and_named() {
+        let words = |w: &[&str]| w.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
+        assert_eq!(Notice::from_args(&words(&["touchscreen", "off"])), Some(Notice::Touchscreen(false)));
+        assert_eq!(Notice::from_args(&words(&["touchscreen", "refused"])), Some(Notice::TouchscreenRefused));
+        assert_eq!(Notice::from_args(&words(&["touchscreen", "maybe"])), None);
+        assert_eq!(Notice::from_line(&Notice::Touchscreen(true).to_line()), Some(Notice::Touchscreen(true)));
+        assert_eq!(Notice::from_line(&Notice::TouchscreenRefused.to_line()), Some(Notice::TouchscreenRefused));
+        assert_eq!(Notice::from_line("notice touchscreen 2"), None);
+        assert_eq!(Notice::Touchscreen(false).text(), "Touch screen off");
+        assert_eq!(Notice::Touchscreen(true).text(), "Touch screen on");
+        assert_eq!(Notice::TouchscreenRefused.text(), "No mouse or keyboard: the touch screen stays on");
+    }
+
+    #[test]
     fn power_entries_have_their_commands() {
         assert_eq!(
             power_command("shutdown", None).unwrap(),
@@ -778,5 +885,26 @@ mod tests {
         assert_eq!(Notice::from_args(&words("held shift password")), None);
         assert_eq!(work.text(), "Work");
         assert_eq!(work.icon(), "view-grid-symbolic");
+    }
+
+    #[test]
+    fn a_critical_battery_card_survives_the_socket_and_goes_away() {
+        let words = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let card = Notice::Critical(Some(("sleep".to_owned(), 30)));
+        assert_eq!(card.to_line(), "notice critical-battery sleep 30");
+        assert_eq!(Notice::from_line(&card.to_line()), Some(card.clone()));
+        assert_eq!(Notice::from_args(&words("critical-battery sleep 30")), Some(card.clone()));
+        assert_eq!(card.text(), "Battery critical: the computer will sleep\nin 30 seconds. Plug in the charger.");
+        assert!(card.text().lines().all(|line| line.chars().count() <= 48), "nothing is cut off the card");
+        assert_eq!(Notice::Critical(Some(("shutdown".to_owned(), 30))).text(), "Battery critical: the computer will shut down\nin 30 seconds. Plug in the charger.");
+        assert_eq!(card.icon(), "battery-caution-symbolic");
+        let off = Notice::Critical(None);
+        assert_eq!(off.to_line(), "notice critical-battery off");
+        assert_eq!(Notice::from_line("notice critical-battery off"), Some(off.clone()));
+        assert_eq!(Notice::from_args(&words("critical-battery off")), Some(off));
+        for bad in ["notice critical-battery nothing 30", "notice critical-battery sleep 0", "notice critical-battery sleep 3601", "notice critical-battery sleep x", "notice critical-battery sleep 30 extra", "notice critical-battery"] {
+            assert_eq!(Notice::from_line(bad), None, "{bad}");
+        }
+        assert_eq!(Notice::from_args(&words("critical-battery hibernate")), None);
     }
 }

@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod bar;
+pub mod bar_menu;
 mod blur_ffi;
 pub mod clipboard;
 mod clipboard_watch;
@@ -18,6 +19,7 @@ pub mod privacy_dot;
 pub mod quick;
 pub mod run;
 pub mod shot_card;
+pub mod session_end;
 pub mod shot_edit;
 
 pub use bar::{BarSurface, SurfaceEventCallback, SurfaceManager};
@@ -31,6 +33,7 @@ pub use osd::Osd;
 pub use osk::Keyboard;
 pub use power::PowerMenu;
 pub use quick::QuickSettings;
+pub use session_end::SessionEndCard;
 pub use shot_card::ShotCard;
 
 use gdk4_wayland::prelude::*;

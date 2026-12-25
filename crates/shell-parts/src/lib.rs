@@ -6,6 +6,7 @@
 pub mod bluez_bus;
 pub mod icons;
 mod keyboard_layout;
+pub mod launch;
 pub mod launcher_bus;
 pub mod start_menu;
 mod status;
@@ -29,9 +30,9 @@ use std::rc::Rc;
 
 use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::{Box as GtkBox, Label, Orientation, Widget};
+use gtk4::{Align, Box as GtkBox, Image, Label, Orientation, Overlay, Spinner, Widget};
 use shell_adapter::{AppEntry, AppsService};
-use shell_model::preset::PartSpec;
+use shell_model::preset::{Edge, PartSpec};
 use shell_model::marks::{TaskMarks, attention_for, badge_for};
 use shell_model::{AppId, SurfaceRect, WindowId, WindowInfo, WorkspaceId, WorkspaceInfo};
 use ui_sizes::BarSizes;
@@ -64,6 +65,8 @@ pub struct PartContext {
     pub sizes: BarSizes,
     /// On a bar at the left or right side.
     pub vertical: bool,
+    /// The screen edge the bar sits on: where the running pill of a task button stands. None: the bottom.
+    pub edge: Option<Edge>,
     /// Opens or closes the list of notifications.
     pub on_notifications_click: Option<Rc<dyn Fn()>>,
     /// Opens or closes quick settings.
@@ -158,6 +161,7 @@ pub fn build_part_with_context(spec: &PartSpec, ctx: &PartContext) -> Widget {
         PartSpec::Island { .. } => build_island(ctx),
         PartSpec::Notifications { show_count } => build_notifications(*show_count, ctx),
         PartSpec::Drives => drives::build(ctx),
+        PartSpec::TaskView => build_task_view(ctx),
         PartSpec::QuickSettings { .. } => status::build(status::Shown::all(), ctx),
         PartSpec::Volume { .. } => status::build(status::Shown::volume(), ctx),
         PartSpec::Network { .. } => status::build(status::Shown::network(), ctx),
@@ -440,6 +444,21 @@ impl Known {
 /// Live task list synced from `ctx.windows` (or `[Tasks]` placeholder if no adapter wired). With more windows than
 /// the bar has room for, the list scrolls; it never pushes the rest of the bar off the screen.
 /// A thin strip at the end of the bar: a click minimises every window, or brings them back (the compositor decides).
+/// The Task View button: opens or closes the window overview, as Super+W does. Nothing happens behind the lock.
+fn build_task_view(ctx: &PartContext) -> Widget {
+    let button = gtk4::Button::new();
+    button.add_css_class("zohara-task-view");
+    button.set_focusable(false);
+    button.set_tooltip_text(Some("Task view (Super+W)"));
+    let icon = gtk4::Image::from_icon_name("view-grid-symbolic");
+    icon.set_pixel_size(ctx.icon("task-view", ICON));
+    button.set_child(Some(&icon));
+    button.connect_clicked(|_| {
+        shell_services::control::overview_toggle();
+    });
+    button.upcast()
+}
+
 fn build_show_desktop(ctx: &PartContext) -> Widget {
     let button = gtk4::Button::new();
     button.add_css_class("zohara-show-desktop");
@@ -536,7 +555,8 @@ fn room_beside(part: &Widget, vertical: bool) -> Option<i32> {
     let (mut used, mut others) = (0, 0);
     let mut child = bar.first_child();
     while let Some(c) = child {
-        if c != *part && c.is_visible() {
+        // a popover hung on the bar (its menu) takes no room on it
+        if c != *part && c.is_visible() && !c.is::<gtk4::Popover>() {
             used += c.measure(orientation, -1).1;
             others += 1;
         }
@@ -603,6 +623,8 @@ fn show_group(
 ) {
     let attention = windows.iter().any(|w| attention_for(marks, app_id, &w.title));
     tell_marks(ctx, group.mark.show(badge_for(marks, app_id), attention));
+    let in_use = windows.iter().any(|w| w.active);
+    tell_marks(ctx, group.mark.show_run(!windows.is_empty(), in_use, ctx.vertical, ctx.edge, true));
     *group.app.borrow_mut() = app_id.to_owned();
     *group.windows.borrow_mut() = windows.iter().map(|w| w.id.clone()).collect();
     while let Some(child) = group.content.first_child() {
@@ -687,8 +709,9 @@ fn tell_marks(ctx: &PartContext, told: Vec<String>) {
     }
 }
 
-/// What the task list was last made from: the windows (id, title, program) and the room there was for them.
-type Made = (Vec<(String, String, String)>, Option<i32>, TaskMarks);
+/// What the task list was last made from: the windows (id, title, app id, whether in use), the room there was for them,
+/// the marks, and the programs started here that wait for a window.
+type Made = (Vec<(String, String, String, bool)>, Option<i32>, TaskMarks, Vec<String>);
 
 /// `group`: the windows of one program may share a button when the bar is too full (the preset's `group`).
 fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails: bool) -> Widget {
@@ -715,10 +738,13 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
     // the pinned programs, each once; a button for each one that is not running, made the first time it is needed
     let pinned = pinned_programs(pinned);
     let pins: RefCell<Vec<Pin>> = RefCell::default();
+    // the programs started here that no pin's button stands for: a button of their own at the end of the list
+    let starts: RefCell<Vec<Starting>> = RefCell::default();
 
     let sync_box = move |target: &GtkBox| {
         let current: Vec<WindowInfo> = windows_ref.borrow().clone();
         let marks: TaskMarks = ctx.marks.as_ref().map(|m| m.borrow().clone()).unwrap_or_default();
+        let waiting = launch::pending(&current);
         // the list stands in a scrolled window (with a viewport between), and that stands on the bar beside the
         // other parts; the room changes when they do or the bar does, with the same windows
         let room = target
@@ -730,11 +756,12 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
                 .iter()
                 .map(|w| {
                     let app_id = w.app_id.as_ref().map_or("", |a| a.0.as_str());
-                    (w.id.0.clone(), w.title.clone(), app_id.to_owned())
+                    (w.id.0.clone(), w.title.clone(), app_id.to_owned(), w.active)
                 })
                 .collect(),
             room,
             marks.clone(),
+            waiting.iter().map(|p| p.app.clone()).collect(),
         );
         if last.borrow().as_ref() == Some(&made) {
             // the same buttons, which may have been laid out or moved since
@@ -801,6 +828,7 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
             let task = &mut tasks[at];
             *task.app.borrow_mut() = app_id.to_owned();
             tell_marks(&ctx, task.mark.show(badge_for(&marks, app_id), attention_for(&marks, app_id, &w.title)));
+            tell_marks(&ctx, task.mark.show_run(true, w.active, vertical, ctx.edge, false));
             known.borrow_mut().look_for(app_id, &ctx);
             let icon = icons::find(&known.borrow().apps, app_id).and_then(|a| a.icon.clone());
             let picture = format!("{app_id}\n{}", icon.as_deref().unwrap_or_default());
@@ -846,6 +874,34 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
             .filter(|(_, app)| !keys.contains(app))
             .map(|(rank, app)| (rank, pin_button(app, &ctx, &known, &pins, size)))
             .unzip();
+        // a program started here shows a spinner until its window does: on its pin, or on a button of its own
+        let mut waiting_keys: Vec<String> = Vec::new();
+        for launching in &waiting {
+            known.borrow_mut().look_for(&launching.app, &ctx);
+            waiting_keys.push(key(&launching.app));
+        }
+        for pin in pins.borrow().iter() {
+            show_waiting(&pin.spinner, waiting_keys.contains(&key(&pin.app)));
+        }
+        // a button of its own unless a pin's button stands for it: a pinned program that already runs has none, and a
+        // second window of a running program is waited for too
+        let wanted: Vec<String> = waiting_keys
+            .iter()
+            .filter(|k: &&String| !pin_keys.contains(k) || keys.contains(k))
+            .cloned()
+            .collect();
+        let mut placed = starts.borrow_mut();
+        placed.retain(|s| wanted.contains(&s.app));
+        for app in &wanted {
+            if !placed.iter().any(|s| s.app == *app) {
+                let (button, spinner) = starting_button(app, &known, size);
+                placed.push(Starting {
+                    app: app.clone(),
+                    button,
+                    spinner,
+                });
+            }
+        }
         // every button is measured on the bar, where the bar's style applies; those not shown leave it again below
         for button in &pin_buttons {
             let button = button.upcast_ref::<Widget>();
@@ -906,6 +962,10 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
         }
         // groups no longer needed are dropped, which takes their lists down
         groups.retain(|(app, _)| used.contains(app));
+        // the buttons of programs started here come last
+        for start in placed.iter() {
+            ranked.push((usize::MAX, start.button.clone().upcast()));
+        }
         // stable: the pinned programs first, in their order, then the rest in their windows' order
         ranked.sort_by_key(|(rank, _)| *rank);
         let shown: Vec<Widget> = ranked.into_iter().map(|(_, w)| w).collect();
@@ -970,6 +1030,8 @@ struct Pin {
     _menu: task_menu::Menu,
     app: String,
     button: gtk4::Button,
+    /// shown while the program started from this pin waits for its window
+    spinner: Spinner,
 }
 
 /// The button of a pinned program that is not running: its icon, its name as the tip, a click starts it, and its menu
@@ -994,7 +1056,8 @@ fn pin_button(
         )
     };
     let button = gtk4::Button::new();
-    button.set_child(Some(&icons::image(icon.as_deref(), app, size)));
+    let (picture, spinner) = with_spinner(&icons::image(icon.as_deref(), app, size), size);
+    button.set_child(Some(&picture));
     button.add_css_class("zohara-task-btn");
     button.add_css_class("zohara-pin-btn");
     button.set_tooltip_text(Some(&name));
@@ -1002,7 +1065,7 @@ fn pin_button(
     let id = app.to_owned();
     button.connect_clicked(move |_| {
         if let Some(apps) = &apps
-            && let Err(err) = apps.launch(&AppId::from(id.as_str()))
+            && let Err(err) = launch::start(&**apps, &AppId::from(id.as_str()), false)
         {
             eprintln!("zohara-shell: taskbar: {err}");
         }
@@ -1017,8 +1080,66 @@ fn pin_button(
         _menu: menu,
         app: app.to_owned(),
         button: button.clone(),
+        spinner,
     });
     button
+}
+
+/// A picture with a spinner in its lower corner, hidden until something waits on it.
+fn with_spinner(picture: &Image, size: i32) -> (Overlay, Spinner) {
+    let overlay = Overlay::new();
+    overlay.set_child(Some(picture));
+    // as large as the picture and no larger: as tall as the button, the spinner would hang down on the running pill
+    overlay.set_halign(Align::Center);
+    overlay.set_valign(Align::Center);
+    let spinner = Spinner::new();
+    spinner.set_size_request(size / 2, size / 2);
+    spinner.set_halign(Align::End);
+    spinner.set_valign(Align::End);
+    spinner.set_visible(false);
+    overlay.add_overlay(&spinner);
+    (overlay, spinner)
+}
+
+/// Shows the spinner while the program waits, and stops it otherwise (a spinning spinner redraws every frame).
+fn show_waiting(spinner: &Spinner, waiting: bool) {
+    spinner.set_visible(waiting);
+    spinner.set_spinning(waiting);
+}
+
+/// The button of a program started from the shell that no pin's button stands for: its icon, a spinner, and its
+/// name in the tip. It does nothing when clicked.
+fn starting_button(app: &str, known: &RefCell<Known>, size: i32) -> (gtk4::Button, Spinner) {
+    let (icon, name) = {
+        let known = known.borrow();
+        let found = icons::find(&known.apps, app);
+        (
+            found.and_then(|a| a.icon.clone()),
+            found.map_or_else(|| app.to_owned(), |a| a.name.clone()),
+        )
+    };
+    let button = gtk4::Button::new();
+    let (picture, spinner) = with_spinner(&icons::image(icon.as_deref(), app, size), size);
+    spinner.set_visible(true);
+    spinner.set_spinning(true);
+    button.set_child(Some(&picture));
+    button.add_css_class("zohara-task-btn");
+    button.add_css_class("zohara-starting-btn");
+    button.set_tooltip_text(Some(&format!("Starting {name}")));
+    (button, spinner)
+}
+
+/// The button of a started program that is waited for, with no pin's button. Dropping it stops its spinner.
+struct Starting {
+    app: String,
+    button: gtk4::Button,
+    spinner: Spinner,
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.spinner.set_spinning(false);
+    }
 }
 
 /// Tells where each window's button is, or its group's, where that is news. A window that is gone is forgotten.

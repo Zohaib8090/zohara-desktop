@@ -9,6 +9,7 @@ pub mod lock_notes;
 pub mod clipboard;
 pub mod emoji;
 pub mod focus;
+pub mod launching;
 pub mod marks;
 pub mod markup;
 pub mod osk;
@@ -21,6 +22,7 @@ pub mod quick_tiles;
 pub mod quiet;
 pub mod removable;
 pub mod screenshot;
+pub mod session_end;
 pub mod taskbar;
 pub mod thumbs;
 pub mod tray;
@@ -228,6 +230,7 @@ mod tests {
     fn f3_preset_v1_model_covers_all_parts() {
         let all_parts = vec![
             PartSpec::LauncherButton { icon: None },
+            PartSpec::TaskView,
             PartSpec::Tasks {
                 pinned: vec!["org.kde.dolphin".into(), "firefox".into()],
                 group: true,
@@ -285,7 +288,7 @@ mod tests {
                 show_memory: true,
             },
         ];
-        assert_eq!(all_parts.len(), 25);
+        assert_eq!(all_parts.len(), 26);
 
         let preset = Preset {
             schema: 1,
@@ -346,6 +349,6 @@ mod tests {
 
         assert_eq!(preset.schema, 1);
         assert_eq!(preset.bar.len(), 1);
-        assert_eq!(preset.bar[0].part.len(), 25);
+        assert_eq!(preset.bar[0].part.len(), 26);
     }
 }

@@ -15,6 +15,7 @@ use shell_adapter::AppsService;
 use shell_model::marks::TaskMarks;
 use shell_model::preset::{
     BarAlign, BarConfig, BarLength, BarScreen, BarVisibility, Edge, LookConfig, PART_NAMES, with_drive_button,
+    with_task_view,
 };
 
 use crate::apply_kwin_blur;
@@ -370,7 +371,7 @@ impl SurfaceManager {
         };
 
         let mut new_active = Vec::new();
-        for cfg in &with_drive_button(&self.bars) {
+        for cfg in &with_task_view(&with_drive_button(&self.bars)) {
             let cfg = &grown_bar(cfg, self.text);
             match cfg.screen {
                 BarScreen::Primary => {
@@ -513,7 +514,8 @@ fn bar_css(look: &LookConfig, bars: &[BarConfig]) -> String {
           min-width: 12px; padding: 0 3px; font-size: 6.75pt; font-weight: bold; }} \
           window.zohara-bar .zohara-task-progress trough {{ min-height: 3px; min-width: 0; background: rgba(127, 127, 127, 0.3); }} \
           window.zohara-bar .zohara-task-progress progress {{ min-height: 3px; min-width: 0; background: {accent}; }} \
-          window.zohara-bar button.zohara-task-attention {{ box-shadow: inset 0 -3px 0 {accent}; }}",
+          window.zohara-bar button.zohara-task-attention {{ box-shadow: inset 0 -3px 0 {accent}; }} \
+          window.zohara-bar .zohara-task-run {{ background: {accent}; border-radius: 2px; min-width: 0; min-height: 0; }}",
         accent = look.accent
     ));
     // tray icons stand close together; one that needs attention is lined like a task button
@@ -782,11 +784,11 @@ fn spawn_bar(
         content.set_width_request((thickness - 2 * padding).max(1));
     }
     win.set_child(Some(&content));
-
     // Populate bar content with parts from the config.
     let part_ctx = PartContext {
         sizes: cfg.sizes.clone(),
         vertical: !horiz,
+        edge: Some(cfg.edge),
         room: room(cfg),
         on_window_button: part_ctx.on_window_button.clone().map(|tell| {
             let bar = win.downgrade();
@@ -815,9 +817,13 @@ fn spawn_bar(
         }
     });
 
+    // what the bar menu calls when it closes with the pointer gone from an auto-hiding bar
+    let menu_events = on_event.clone();
+    let mut let_go: Option<std::rc::Weak<dyn Fn()>> = None;
     let (trigger_win, reveal_fn) = if cfg.visibility == BarVisibility::AutoHide {
         let (trig, hide_fn, reveal_fn) =
             setup_autohide(app, cfg, monitor, &win, on_event, Rc::clone(held));
+        let_go = Some(Rc::downgrade(&hide_fn));
         hide_hooks.borrow_mut().push(hide_fn);
         (Some(trig), Some(reveal_fn))
     } else {
@@ -832,6 +838,8 @@ fn spawn_bar(
         win.present();
         (None, None)
     };
+    // a right click or a held finger on the empty part of the bar opens its menu
+    crate::bar_menu::attach(&content, menu_events, Rc::clone(held), let_go);
 
     (
         BarSurface {
@@ -975,7 +983,8 @@ fn setup_autohide(
         });
     }
     {
-        let bar = bar_win.clone();
+        // weakly: the window's own controller would otherwise keep it, and its parts' timers, after a rebuild
+        let bar = bar_win.downgrade();
         let timer = Rc::clone(&hide_timer);
         let rev = Rc::clone(&revealed);
         let cb = on_event.clone();
@@ -984,7 +993,7 @@ fn setup_autohide(
             if let Some(src) = timer.borrow_mut().take() {
                 src.remove();
             }
-            let bar2 = bar.clone();
+            let Some(bar2) = bar.upgrade() else { return };
             let rev2 = Rc::clone(&rev);
             let cb2 = cb.clone();
             let id2 = id.clone();

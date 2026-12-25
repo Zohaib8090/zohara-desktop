@@ -25,6 +25,7 @@
 //!   --config-dir <path>      Override config directory (default: $XDG_CONFIG_HOME/zohara).
 
 mod admin_agent;
+mod sign_out;
 mod sizes_entry;
 mod sound_player;
 mod system;
@@ -121,6 +122,7 @@ fn fallback_preset() -> Preset {
             visibility: BarVisibility::Always,
             part: vec![
                 PartSpec::LauncherButton { icon: None },
+                PartSpec::TaskView,
                 PartSpec::Workspaces { show_names: false },
                 PartSpec::Tasks {
                     pinned: vec![],
@@ -391,11 +393,23 @@ fn main() {
             Rc::new(move || m.borrow().toggle())
         };
 
+        // the bar menu's entries act as the power menu's do (outside test mode they are only logged there)
+        let bar_cb: Option<SurfaceEventCallback> = if test_mode {
+            cb.clone()
+        } else {
+            let log = cb.clone();
+            Some(Rc::new(move |ev: &str| {
+                system::menu_event(ev);
+                if let Some(log) = &log {
+                    log(ev);
+                }
+            }))
+        };
         let mgr = SurfaceManager::new_with_launcher(
             app.clone(),
             initial_preset.bar.clone(),
             initial_preset.look.clone(),
-            cb.clone(),
+            bar_cb,
             Some(toggle_menu),
         );
 
@@ -425,6 +439,23 @@ fn main() {
             first_edge(&initial_preset),
             cb.clone(),
         );
+        // a click on a card brings the window of its program forward; the shell's own cards have no program
+        {
+            let adapter_card = Rc::clone(&adapter);
+            notices.set_on_program(Rc::new(move |entry: &str, app: &str| {
+                let snapshot = adapter_card.borrow().snapshot();
+                let listed: Vec<(shell_model::WindowId, &str)> = snapshot
+                    .windows
+                    .iter()
+                    .map(|w| (w.id.clone(), w.app_id.as_ref().map_or("", |a| a.0.as_str())))
+                    .collect();
+                let Some(id) = notifications::window_for(entry, app, &listed) else {
+                    return false;
+                };
+                let done = adapter_card.borrow().window(&id, WindowAction::Activate).is_ok();
+                done
+            }));
+        }
         // a sound with each notification, unless the preset turns it off or do not disturb is on
         let sounds_on = Rc::new(std::cell::Cell::new(initial_preset.sounds.notifications));
         {
@@ -537,6 +568,25 @@ fn main() {
             power_cb,
         );
 
+        // sign out, restart and shut down wait for the open programs to close, with a card that lists them
+        let sign_card = shell_surface::SessionEndCard::new(
+            app,
+            &initial_preset.look,
+            Rc::new(sign_out::go_back),
+            Rc::new(sign_out::anyway),
+        );
+        {
+            let adapter_list = Rc::clone(&adapter);
+            let adapter_close = Rc::clone(&adapter);
+            sign_out::install(
+                Rc::new(move || adapter_list.borrow().snapshot().windows),
+                Rc::new(move |wid: &shell_model::WindowId| {
+                    let _ = adapter_close.borrow().window(wid, WindowAction::Close);
+                }),
+                Rc::clone(&sign_card),
+            );
+        }
+
         // polkit's password dialog: only for the shell the compositor started, never under test
         if agent_here && !test_mode {
             admin_agent::start(app);
@@ -547,6 +597,21 @@ fn main() {
 
         if test_mode {
             mgr.borrow_mut().set_fixed_clock(Some("12:00".to_owned()));
+        }
+
+        // a program started from the shell shows its spinner, and a single-window program is brought forward
+        {
+            let adapter_list = Rc::clone(&adapter);
+            let adapter_show = Rc::clone(&adapter);
+            shell_parts::launch::install(
+                Rc::new(move || {
+                    let windows = adapter_list.borrow().snapshot().windows;
+                    windows
+                }),
+                Rc::new(move |wid: &shell_model::WindowId| {
+                    let _ = adapter_show.borrow().window(wid, WindowAction::Activate);
+                }),
+            );
         }
 
         {
@@ -604,7 +669,7 @@ fn main() {
             let ad_poll = Rc::clone(&adapter);
             let rx_events = ad_poll.borrow().subscribe();
             let mgr_poll = Rc::clone(&mgr);
-            type WinSig = Vec<(String, String)>;
+            type WinSig = Vec<(String, String, bool)>;
             let last_sig: Rc<RefCell<WinSig>> = Rc::new(RefCell::new(Vec::new()));
             let quiet_rules = Rc::clone(&quiet_rules);
             let privacy_dot = Rc::clone(&privacy_dot);
@@ -623,9 +688,10 @@ fn main() {
                 shell_services::system::set_quiet_automatic(shell_model::quiet::automatic(
                     schedule, minute, fullscreen, quiet_fullscreen,
                 ));
+                // which window is in use is part of it: the bar's long pill follows the focus
                 let sig: WinSig = wins
                     .iter()
-                    .map(|w| (w.id.0.clone(), w.title.clone()))
+                    .map(|w| (w.id.0.clone(), w.title.clone(), w.active))
                     .collect();
                 if *last_sig.borrow() != sig {
                     *last_sig.borrow_mut() = sig;
@@ -689,6 +755,7 @@ fn main() {
             let power_u = Rc::clone(&power);
             let shots_u = Rc::clone(&shots);
             let sounds_u = Rc::clone(&sounds_on);
+            let sign_u = Rc::clone(&sign_card);
             let notice_settings = notice_settings.clone();
             move |p: &Preset| {
                 notice_settings(&p.notifications);
@@ -699,6 +766,7 @@ fn main() {
                 clips_u.apply(&p.look, first_edge(p));
                 emoji_u.apply(&p.look);
                 clock_u.apply(&p.look, first_edge(p));
+                sign_u.apply(&p.look);
                 privacy_u.set_bars(&p.bar);
                 apps_u.set_gpu_preferences(p.gpu.apps.clone());
                 sounds_u.set(p.sounds.notifications);
@@ -792,7 +860,11 @@ fn main() {
                         "show"
                     }
                     Some(Program::Launch(app)) => {
-                        if let Err(err) = pick_apps.launch(&shell_model::AppId::from(app.as_str())) {
+                        if let Err(err) = shell_parts::launch::start(
+                            &*pick_apps,
+                            &shell_model::AppId::from(app.as_str()),
+                            false,
+                        ) {
                             eprintln!("zohara-shell: taskbar: {err}");
                         }
                         "launch"
@@ -852,6 +924,9 @@ fn main() {
                             system::Notice::Held(held) => {
                                 osd.show_held(notice.icon(), &notice.text(), system::any_locked(held))
                             }
+                            // the battery card stays up (no timer) until the compositor takes it away
+                            system::Notice::Critical(None) => osd.hide_battery(),
+                            system::Notice::Critical(Some(_)) => osd.show_battery(notice.icon(), &notice.text()),
                             _ => osd.show_text(notice.icon(), &notice.text()),
                         }
                         if let Some(log) = &log {
