@@ -1,6 +1,7 @@
 //! The shell's quick settings talk to the compositor through a socket in the person's runtime directory, named after
 //! this compositor's Wayland socket (a second one, nested or on another console, keeps its own): one line a
 //! datagram, `night-light on`, `night-light off` or `night-light toggle`, `show-desktop toggle`, `screenshot-area`,
+//! `pick-colour`,
 //! `screenshot 0`, `3` or `10` (our own shell alone, known by its process),
 //! `layout next`, `stay-awake on` or `off` (our own shell alone when we started one; held while the asker runs),
 //! `text-scale 1.25` (the text size of quick settings), or an accessibility switch (`sticky-keys on`, `magnifier in`,
@@ -57,6 +58,8 @@ pub enum Request {
     ShowDesktop,
     /// Starts the area pick of Super+Shift+S (the quick settings button).
     ScreenshotArea,
+    /// Opens the colour picker (the quick settings tile and `zohara-shell --pick-colour`).
+    PickColour,
     /// A picture of the screen after this many seconds (quick settings' camera button). Our own shell alone.
     Screenshot(u8),
     /// Takes the next keyboard layout, as Super+Space does (the bar's layout button).
@@ -85,6 +88,9 @@ pub fn parse(line: &str) -> Option<Request> {
     }
     let mut words = line.split_whitespace();
     let first = words.next()?;
+    if first == "pick-colour" {
+        return words.next().is_none().then_some(Request::PickColour);
+    }
     if first == "screenshot-area" {
         return words.next().is_none().then_some(Request::ScreenshotArea);
     }
@@ -198,6 +204,8 @@ impl State {
             }
             // start_pick does nothing behind the lock
             Request::ScreenshotArea => self.start_pick(),
+            // nor does the colour picker open there
+            Request::PickColour => self.start_colour_pick(),
             Request::Screenshot(seconds) => {
                 if let Some(wait) = shots::delay(seconds) {
                     self.screenshot_later(wait);
@@ -255,6 +263,15 @@ impl State {
         if self.awake_written != Some(on) {
             self.awake_written = Some(on);
             self.write_state("zohara-stay-awake", on);
+        }
+    }
+
+    /// Called every round: the shell's privacy sign names the programs that read the screen (one a line; none when no one).
+    pub fn sync_readers_file(&mut self) {
+        let text = crate::capture::readers_text(&self.listed_readers());
+        if self.readers_written.as_deref() != Some(text.as_str()) {
+            self.write_file("zohara-screen-readers", &text);
+            self.readers_written = Some(text);
         }
     }
 
