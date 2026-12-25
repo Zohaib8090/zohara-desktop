@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Runs as root INSIDE the test VM: presses a laptop's special keys on a virtual keyboard.
-   hotkey.py volumeup|volumedown|mute|brightnessup|brightnessdown ..."""
+   hotkey.py volumeup|volumedown|mute|brightnessup|brightnessdown|playpause ..."""
 import fcntl, os, struct, sys, time
-CODES = {"mute": 113, "volumedown": 114, "volumeup": 115, "brightnessdown": 224, "brightnessup": 225}
+CODES = {"mute": 113, "volumedown": 114, "volumeup": 115, "brightnessdown": 224, "brightnessup": 225, "playpause": 164}
 fd = os.open("/dev/uinput", os.O_WRONLY)
 fcntl.ioctl(fd, 0x40045564, 1)  # keys
 for code in CODES.values(): fcntl.ioctl(fd, 0x40045565, code)
