@@ -571,6 +571,11 @@ pub fn brightness() -> Option<u8> {
     level_of(&backlight()?.0)
 }
 
+/// Whether a backlight can be changed here. Without one the light is set in software (`control::screen_dim`).
+pub fn has_backlight() -> bool {
+    backlight().is_some()
+}
+
 /// The next brightness: a step of the range, never fully dark (a black screen looks like a broken one).
 fn brightness_step(now: u32, max: u32, up: bool) -> u32 {
     let step = (max * STEP / 100).max(1);

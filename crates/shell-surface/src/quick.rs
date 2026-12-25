@@ -70,6 +70,8 @@ struct Now {
     mode: Option<String>,
     volume: Option<(u8, bool)>,
     brightness: Option<u8>,
+    /// The light set in software where there is no backlight to change: None when there is one or no compositor.
+    dim: Option<u8>,
     battery: Option<Battery>,
     quiet: bool,
     outputs: Vec<system::Output>,
@@ -103,6 +105,10 @@ struct Now {
     access: Option<shell_services::control::Access>,
     /// Tablet mode and the touchscreen, as the compositor says them.
     tablet: Option<shell_services::control::Tablet>,
+    /// The rotation lock and whether a sensor turns the screen, as the compositor says them.
+    rotation: Option<shell_services::control::Rotation>,
+    /// The touch screen: on or off for the session, and whether there is one, as the compositor says them.
+    touchscreen: Option<shell_services::control::TouchScreen>,
     /// The programs using the microphone, the camera or the screen now: named when one does.
     privacy: shell_model::privacy::Users,
 }
@@ -130,6 +136,7 @@ fn read(page: Page, reveal: bool) -> Now {
         mode: system::power_mode(),
         volume: system::volume(SINK),
         brightness: system::brightness(),
+        dim: if system::has_backlight() { None } else { shell_services::control::screen_dim_percent() },
         battery: system::battery(),
         quiet: system::quiet(),
         outputs: system::outputs(),
@@ -160,6 +167,8 @@ fn read(page: Page, reveal: bool) -> Now {
         },
         access: shell_services::control::access(),
         tablet: shell_services::control::tablet(),
+        rotation: shell_services::control::rotation(),
+        touchscreen: shell_services::control::touchscreen(),
         privacy: shell_services::privacy::users(),
     }
 }
@@ -925,17 +934,24 @@ impl QuickSettings {
                 (row.upcast(), update)
             });
         }
-        if let Some(percent) = now.brightness {
+        // a backlight is set by the screen itself; without one the compositor dims in software
+        if let Some(percent) = now.brightness.or(now.dim) {
+            let software = now.brightness.is_none();
             sheet.live("brightness", "", || {
                 let icon = Image::from_icon_name("display-brightness-symbolic");
                 icon.set_margin_start(9);
                 icon.set_margin_end(9);
-                let level = slider(&icon, percent, |percent| {
-                    system::set_brightness(percent);
+                let level = slider(&icon, percent, move |percent| {
+                    if software {
+                        // the compositor takes 20 to 100 only
+                        shell_services::control::screen_dim(&percent.max(20).to_string());
+                    } else {
+                        system::set_brightness(percent);
+                    }
                 });
                 let row = level.row.clone();
                 let update: sheet::Update = Box::new(move |now: &Now| {
-                    if let Some(percent) = now.brightness {
+                    if let Some(percent) = now.brightness.or(now.dim) {
                         level.show(f64::from(percent), now.read);
                     }
                 });
