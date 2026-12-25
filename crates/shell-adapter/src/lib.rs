@@ -78,9 +78,24 @@ pub struct AppEntry {
     pub categories: Vec<String>,
 }
 
+/// An action a program's `.desktop` file offers, such as "New private window": its id and the name to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppAction {
+    pub id: String,
+    pub name: String,
+}
+
 pub trait AppsService: Send + Sync {
     fn list_apps(&self) -> Vec<AppEntry>;
     fn launch(&self, id: &AppId) -> AdapterResult<()>;
+    /// The actions the program's `.desktop` file offers, in the file's order. A service without them offers none.
+    fn actions(&self, _id: &AppId) -> Vec<AppAction> {
+        Vec::new()
+    }
+    /// Starts one of those actions. A service without actions cannot.
+    fn launch_action(&self, _id: &AppId, action: &str) -> AdapterResult<()> {
+        Err(AdapterError::NotFound(format!("action {action}")))
+    }
     /// Which graphics card each app prefers, by app id: "auto", "hybrid", "intel" or "nvidia". Replaces what was set
     /// before; a service that cannot start apps in a chosen way ignores it.
     fn set_gpu_preferences(&self, _preferences: std::collections::BTreeMap<String, String>) {}

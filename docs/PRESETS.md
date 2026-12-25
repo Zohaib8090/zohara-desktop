@@ -155,8 +155,15 @@ radius = 12                   # 0 .. 64; the look's radius when unset (12 if tha
 ```
 
 The shell answers `org.freedesktop.Notifications`. Where another program already does (Plasma), the shell leaves it
-alone. The list opens from the `notifications` part of a bar. It keeps the newest 50, in memory only. Text is shown as
-it is written (no markup); it is cut off at a limit, and nothing from it is run or opened.
+alone. The list opens from the `notifications` part of a bar. It keeps the newest 50, in memory only. Text is cut off at
+a limit and nothing from it is run. Of markup only bold, italic and `http`/`https` links are read, in the body; a link is
+opened only by a click.
+
+```toml
+[notifications]               # how they are shown
+popup_seconds = 5             # 1 .. 60: how long a pop-up stays when its program does not say
+hide_when_locked = true       # only the program's name while the screen is locked
+```
 
 **The window of sizes** ("Desktop sizes" in the start menu, `settings` on the shell's control pipe, or
 `zohara-shell --settings`) changes every size above, a bar's `size` and `margin`, and `launcher.width`, with sliders.
@@ -183,7 +190,7 @@ whole session, a card per monitor, and the Settings page with the switches.
 
 ## Parts (grows with the shell; each has typed options and a keyboard path)
 
-launcher-button, tasks, pinned-apps, spacer, separator, clock, calendar, tray, quick-settings, volume, network, battery, media, notifications, workspaces, window-title, app-menu, show-desktop, search, island, dock, dock-folder, weather, system-monitor.
+launcher-button, tasks, pinned-apps, spacer, separator, clock, calendar, tray, quick-settings, volume, network, battery, media, notifications, workspaces, window-title, app-menu, show-desktop, keyboard-layout, search, island, dock, dock-folder, weather, system-monitor.
 
 ## Stages
 

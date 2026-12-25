@@ -90,6 +90,12 @@ pub fn validate(preset: &Preset) -> Result<(), ValidationError> {
         .validate()
         .map_err(|e| ValidationError(e.to_string()))?;
     validate_gpu(&preset.gpu)?;
+    if !(1..=60).contains(&preset.notifications.popup_seconds) {
+        return Err(ValidationError(format!(
+            "notifications.popup_seconds is 1 to 60, not {}",
+            preset.notifications.popup_seconds
+        )));
+    }
 
     Ok(())
 }
@@ -410,6 +416,7 @@ fn validate_part(bar_id: &str, idx: usize, part: &PartSpec) -> Result<(), Valida
         | PartSpec::WindowTitle { .. }
         | PartSpec::AppMenu
         | PartSpec::ShowDesktop
+        | PartSpec::KeyboardLayout
         | PartSpec::Island { .. }
         | PartSpec::Weather { .. }
         | PartSpec::SystemMonitor { .. } => {}
@@ -473,7 +480,7 @@ fn validate_asset_path(path: &str, field: &str) -> Result<(), ValidationError> {
 
 // Known top-level keys in a preset TOML.
 const KNOWN_TOP_LEVEL: &[&str] = &[
-    "schema", "meta", "look", "windows", "bar", "launcher", "ui", "gpu",
+    "schema", "meta", "look", "windows", "bar", "launcher", "ui", "gpu", "sounds", "notifications",
 ];
 
 fn check_no_unknown_keys(val: &toml::Value) -> Result<(), ValidationError> {
@@ -500,7 +507,7 @@ mod tests {
     type TextSetter = fn(&mut Preset, &str);
     type OwnedTextSetter = fn(&mut Preset, String);
 
-    const MINIMAL: &str = r##"
+    pub(crate) const MINIMAL: &str = r##"
 schema = 1
 [meta]
 id = "my-preset"
@@ -552,6 +559,29 @@ recommended = true
                 .contains("gpu")
         );
         assert_eq!(parse(&toml::to_string(&preset).unwrap()).unwrap(), preset);
+    }
+
+    #[test]
+    fn the_notification_sound_can_be_switched_off() {
+        assert!(parse(MINIMAL).unwrap().sounds.notifications);
+        let text = format!("{MINIMAL}\n[sounds]\nnotifications = false\n");
+        let preset = parse(&text).expect("a preset with sounds must load");
+        assert!(!preset.sounds.notifications);
+        assert_eq!(parse(&toml::to_string(&preset).unwrap()).unwrap(), preset);
+        assert!(parse(&format!("{MINIMAL}\n[sounds]\nnotifications = 1\n")).is_err());
+        assert!(parse(&format!("{MINIMAL}\n[sounds]\nvolume = 1\n")).is_err());
+    }
+
+    #[test]
+    fn the_notification_settings_are_read_and_checked() {
+        let usual = parse(MINIMAL).unwrap().notifications;
+        assert!(usual.hide_when_locked && usual.popup_seconds == 5);
+        let set = format!("{MINIMAL}\n[notifications]\nhide_when_locked = false\npopup_seconds = 30\n");
+        let set = parse(&set).expect("a preset with notification settings must load").notifications;
+        assert!(!set.hide_when_locked && set.popup_seconds == 30);
+        for bad in ["popup_seconds = 0", "popup_seconds = 61", "popup_second = 5"] {
+            assert!(parse(&format!("{MINIMAL}\n[notifications]\n{bad}\n")).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -878,6 +908,7 @@ type = "alien-gadget"
             PartSpec::Tasks {
                 pinned: vec!["firefox".into()],
                 group: true,
+                thumbnails: true,
             },
             PartSpec::PinnedApps {
                 apps: vec!["org.kde.dolphin".into()],
@@ -938,6 +969,7 @@ type = "alien-gadget"
                     PartSpec::Tasks {
                         pinned: vec![ctrl.into()],
                         group: true,
+                        thumbnails: true,
                     },
                 ),
                 (
@@ -1039,6 +1071,7 @@ type = "alien-gadget"
             PartSpec::Tasks {
                 pinned: ok_list.clone(),
                 group: true,
+                thumbnails: true,
             },
             PartSpec::PinnedApps {
                 apps: ok_list.clone(),
@@ -1067,6 +1100,7 @@ type = "alien-gadget"
                 PartSpec::Tasks {
                     pinned: too_many.clone(),
                     group: true,
+                    thumbnails: true,
                 },
             ),
             (
@@ -1074,6 +1108,7 @@ type = "alien-gadget"
                 PartSpec::Tasks {
                     pinned: too_long_item.clone(),
                     group: true,
+                    thumbnails: true,
                 },
             ),
             (
@@ -1191,5 +1226,23 @@ type = "alien-gadget"
             preset.look.wallpaper = Some(bad.into());
             assert_field_rejected(&preset, "look.wallpaper");
         }
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_setting_tests {
+    use super::*;
+
+    /// The task list of a preset with one more bar, whose part is `extra` (a `tasks` part, with or without the setting).
+    fn tasks_of(extra: &str) -> PartSpec {
+        let text = format!("{}\n[[bar]]\nid = \"tasks-bar\"\nscreen = \"primary\"\nedge = \"bottom\"\nsize = 40\nlength = \"fill\"\nalign = \"center\"\nfloating = false\nmargin = 0\nvisibility = \"always\"\n[[bar.part]]\ntype = \"tasks\"\n{extra}", crate::tests::MINIMAL);
+        let preset = parse(&text).expect("a preset");
+        preset.bar.iter().flat_map(|b| b.part.clone()).find(|p| matches!(p, PartSpec::Tasks { .. })).expect("a tasks part")
+    }
+
+    #[test]
+    fn a_tasks_part_shows_cards_unless_turned_off() {
+        assert!(matches!(tasks_of(""), PartSpec::Tasks { thumbnails: true, .. }));
+        assert!(matches!(tasks_of("thumbnails = false\n"), PartSpec::Tasks { thumbnails: false, .. }));
     }
 }

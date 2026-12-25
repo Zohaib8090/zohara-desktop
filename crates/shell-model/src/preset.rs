@@ -21,6 +21,66 @@ pub struct Preset {
     /// Which graphics card apps prefer.
     #[serde(default, skip_serializing_if = "GpuConfig::is_empty")]
     pub gpu: GpuConfig,
+    /// The sounds the shell plays.
+    #[serde(default, skip_serializing_if = "SoundConfig::is_default")]
+    pub sounds: SoundConfig,
+    /// How notifications are shown.
+    #[serde(default, skip_serializing_if = "NoticeConfig::is_default")]
+    pub notifications: NoticeConfig,
+}
+
+/// `[notifications]`: how long a pop-up stays when its program does not say, and whether the text is left out while the
+/// screen is locked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoticeConfig {
+    #[serde(default = "default_true")]
+    pub hide_when_locked: bool,
+    /// 1 to 60.
+    #[serde(default = "default_popup_seconds")]
+    pub popup_seconds: u16,
+}
+
+fn default_popup_seconds() -> u16 {
+    5
+}
+
+impl Default for NoticeConfig {
+    fn default() -> Self {
+        Self {
+            hide_when_locked: true,
+            popup_seconds: default_popup_seconds(),
+        }
+    }
+}
+
+impl NoticeConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The sounds the shell plays. The notification sound is on unless the preset turns it off; it is silent in do not
+/// disturb whatever this says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoundConfig {
+    #[serde(default = "default_true")]
+    pub notifications: bool,
+}
+
+impl Default for SoundConfig {
+    fn default() -> Self {
+        Self {
+            notifications: true,
+        }
+    }
+}
+
+impl SoundConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The graphics card each app prefers on a laptop with two: app id (the name of its `.desktop` file without the
@@ -186,6 +246,9 @@ pub enum PartSpec {
         pinned: Vec<String>,
         #[serde(default = "default_true")]
         group: bool,
+        /// A card with a picture of each window opens when the pointer rests on its button (`thumbnails = false` turns it off).
+        #[serde(default = "default_true")]
+        thumbnails: bool,
     },
     PinnedApps {
         #[serde(default)]
@@ -201,6 +264,9 @@ pub enum PartSpec {
         show_date: bool,
         #[serde(default = "default_true")]
         use_24h: bool,
+        /// Extra time zones (IANA names such as `Europe/Berlin`), shown in the clock's tooltip.
+        #[serde(default)]
+        zones: Vec<String>,
     },
     Calendar {
         #[serde(default)]
@@ -244,6 +310,8 @@ pub enum PartSpec {
     },
     AppMenu,
     ShowDesktop,
+    /// The keyboard layout in use ("EN", "UR"), shown only with two or more; a click takes the next one.
+    KeyboardLayout,
     Search {
         #[serde(default)]
         placeholder: Option<String>,
@@ -295,6 +363,7 @@ pub const PART_NAMES: &[&str] = &[
     "window-title",
     "app-menu",
     "show-desktop",
+    "keyboard-layout",
     "search",
     "island",
     "dock",
@@ -325,6 +394,7 @@ impl PartSpec {
             Self::WindowTitle { .. } => "window-title",
             Self::AppMenu => "app-menu",
             Self::ShowDesktop => "show-desktop",
+            Self::KeyboardLayout => "keyboard-layout",
             Self::Search { .. } => "search",
             Self::Island { .. } => "island",
             Self::Dock { .. } => "dock",
