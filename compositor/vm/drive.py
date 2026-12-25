@@ -47,6 +47,8 @@ def prepare():
     lock = os.path.join(HERE, 'out', 'zohara-lock')
     if os.path.exists(lock):
         sh('cat > /tmp/zohara-lock && sudo install -m755 /tmp/zohara-lock /usr/local/bin/zohara-lock', open(lock, 'rb').read())
+        # package-test.sh takes the package's own away again, and without it the screen does not lock
+        sh('sudo tee /etc/pam.d/zohara-lock >/dev/null', open(os.path.join(HERE, '../../packaging/zohara-lock.pam'), 'rb').read())
     shell = os.path.join(HERE, 'out', 'zohara-shell')
     if os.path.exists(shell):
         sh('cat > /tmp/wmtest/zohara-shell && chmod 755 /tmp/wmtest/zohara-shell', open(shell, 'rb').read())
@@ -60,22 +62,36 @@ def prepare():
     if not wait_for(lambda: 'ok' in sh('test -p /tmp/finger.fifo && echo ok')):
         raise RuntimeError('the virtual touchscreen did not start')
 
-_prepared = False
+# set when an earlier run.py has already copied the programs into this VM
+_prepared = os.environ.get('ZVM_PREPARED') == '1'
 
-def session(run, env=()):
-    """A fresh compositor on console 3, running `run`; returns once its programs are on the screen."""
+# the arguments the compositor gives its own shell (`--shell`, see shell_proc.rs) in the tests that take it
+SHELL_ARGS = '--config-dir /tmp/wmtest/conf --event-log /tmp/wmtest/events.log --apps-dir /tmp/wmtest/apps --ctl-fifo /tmp/wmtest/ctl'
+
+def session(run, env=(), shell=False):
+    """A fresh compositor on console 3, running `run`; returns once its programs are on the screen. With `shell`, the
+    compositor starts zohara-shell itself (test 99 and 102), with the test's config and control pipe made here first."""
     global _prepared
     sh('sudo systemctl stop zt 2>/dev/null')
+    # a text size that an earlier test chose would move everything this one clicks
+    sh('rm -f ~/.local/state/zohara/text-size.toml; XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus '
+       'gsettings reset org.gnome.desktop.interface text-scaling-factor 2>/dev/null; true')
     if not _prepared:
         prepare()
         _prepared = True
+    flags = ''
+    if shell:
+        # made before the compositor starts, so the shell finds them whatever order the programs start in
+        sh('cd /tmp/wmtest && rm -f ctl && mkfifo ctl && rm -rf conf && mkdir -p conf && cp session.toml conf/desktop.toml')
+        flags = ' --shell' + ''.join(f' --shell-arg {a}' for a in SHELL_ARGS.split())
+        env = list(env) + ['GSK_RENDERER=cairo', 'GDK_BACKEND=wayland', 'NO_AT_BRIDGE=1']
     sh("sudo chvt 1; sleep 1; sudo systemctl reset-failed zt 2>/dev/null; rm -f /tmp/wmtest/*.log; "
        "sudo systemd-run --unit=zt --collect -p User=tester -p PAMName=zohara-test -p TTYPath=/dev/tty3 -p TTYReset=yes "
        "-p TTYVHangup=yes -p TTYVTDisallocate=yes -p StandardInput=tty-fail -p StandardOutput=journal -p StandardError=journal "
        "-E XDG_SESSION_TYPE=wayland -E LIBSEAT_BACKEND=logind -E RUST_BACKTRACE=1 "
        f"{'' if GPU else '-E MESA_LOADER_DRIVER_OVERRIDE=kms_swrast '}"
        + ''.join(f"-E '{e}' " for e in env) +
-       f"/usr/local/bin/zohara-session --drm --run '{run}' >/dev/null 2>&1; sleep 3; sudo chvt 3")
+       f"/usr/local/bin/zohara-session --drm{flags} --run '{run}' >/dev/null 2>&1; sleep 3; sudo chvt 3")
     if not wait_for(lambda: state('two') != {}, 40):
         raise RuntimeError('the test programs did not appear:\n' + sh('sudo journalctl -u zt --no-pager | tail -20'))
     if 'start2' in run and not wait_for(lambda: 'dock up' in last('dock', 'up'), 30):
@@ -84,6 +100,9 @@ def session(run, env=()):
     if not wait_for(lambda: state('two').get('active'), 30):
         raise RuntimeError('the front window never became active')
     nap(3)
+    # clicks are scaled by the size of the last picture, which may be left from a test that changed the screen
+    if not GPU:  # QEMU cannot take a picture of that card
+        shot('start')
 
 def log(n):
     return sh(f"grep -a '^[A-Za-z]* ' /tmp/wmtest/{n}.log").splitlines()

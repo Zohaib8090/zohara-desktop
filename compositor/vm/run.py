@@ -14,12 +14,14 @@ for path in sys.argv[1:]:
     start = first.split(':', 1)[1].strip() if first.startswith('# session:') else 'start.sh'
     # `# env: NAME=value` lines set the compositor's environment for that test
     env = [l.split(':', 1)[1].strip() for l in source.split('\n') if l.startswith('# env:')]
+    # `# shell: compositor` : the compositor starts zohara-shell itself, with pictures for its thumbnails
+    shell = any(l.strip() == '# shell: compositor' for l in source.split('\n'))
     print(f'== {path}', flush=True)
     drive.results.clear()
     scope = {k: getattr(drive, k) for k in dir(drive) if not k.startswith('__')}
     try:
         if start != 'none':
-            drive.session(f'sh /tmp/wmtest/{start}', env)
+            drive.session(f'sh /tmp/wmtest/{start}', env, shell=shell)
         exec(compile(source, path, 'exec'), scope)
     except Exception:
         traceback.print_exc()
