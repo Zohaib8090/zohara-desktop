@@ -27,6 +27,7 @@ fn tile_name(tile: Tile) -> &'static str {
         Tile::Keyboard => "Keyboard",
         Tile::Access => "Accessibility",
         Tile::Tablet => "Tablet mode",
+        Tile::ColourPicker => "Colour picker",
     }
 }
 
@@ -213,6 +214,20 @@ impl QuickSettings {
                     },
                     "Could not show the keyboard",
                 );
+            }
+            Tile::ColourPicker => {
+                // the panel closes first, so that its colours are not in the way
+                let button = super::tile_button("color-select-symbolic", "Colour picker", false);
+                let weak = Rc::downgrade(self);
+                button.connect_clicked(move |_| {
+                    if let Some(this) = weak.upgrade() {
+                        this.close();
+                        if !control::pick_colour() {
+                            eprintln!("shell-surface: could not ask the compositor for the colour picker");
+                        }
+                    }
+                });
+                row.append(&button);
             }
         }
         true

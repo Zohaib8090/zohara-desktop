@@ -23,10 +23,12 @@ pub enum Tile {
     Access,
     /// Tablet mode on or off. It draws nothing on a computer with no touchscreen.
     Tablet,
+    /// Opens the colour picker.
+    ColourPicker,
 }
 
 /// Every tile, in the default order.
-pub const ALL: [Tile; 12] = [
+pub const ALL: [Tile; 13] = [
     Tile::Wifi,
     Tile::Bluetooth,
     Tile::Power,
@@ -39,12 +41,13 @@ pub const ALL: [Tile; 12] = [
     Tile::Keyboard,
     Tile::Access,
     Tile::Tablet,
+    Tile::ColourPicker,
 ];
 
 /// Tiles that are hidden until the person shows them in the Edit page. The accessibility tile also shows by itself while
 /// one of the options that help is on (see `with_shown`).
-const HIDDEN_AT_START: [Tile; 5] =
-    [Tile::StayAwake, Tile::BatterySaver, Tile::TextSize, Tile::Keyboard, Tile::Access];
+const HIDDEN_AT_START: [Tile; 6] =
+    [Tile::StayAwake, Tile::BatterySaver, Tile::TextSize, Tile::Keyboard, Tile::Access, Tile::ColourPicker];
 
 impl Tile {
     /// The word a state file names the tile by.
@@ -62,6 +65,7 @@ impl Tile {
             Tile::Keyboard => "keyboard",
             Tile::Access => "accessibility",
             Tile::Tablet => "tablet",
+            Tile::ColourPicker => "colour-picker",
         }
     }
 
@@ -214,8 +218,8 @@ mod tests {
                 Tile::Tablet
             ]
         );
-        // the hidden ones: stay awake, battery saver, text size, the keyboard and the accessibility page
-        assert_eq!(list.iter().filter(|e| !e.shown).count(), 5);
+        // the hidden ones: stay awake, battery saver, text size, the keyboard, the accessibility page and the colour picker
+        assert_eq!(list.iter().filter(|e| !e.shown).count(), 6);
     }
 
     #[test]
