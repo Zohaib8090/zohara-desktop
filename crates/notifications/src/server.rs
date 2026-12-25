@@ -45,6 +45,8 @@ type Hook = Rc<dyn Fn()>;
 pub type OwnAction = Rc<dyn Fn(u32, &str)>;
 /// Called with the sound of each notification that has one.
 type SoundHook = Rc<dyn Fn(&sound::Cue)>;
+/// Called with the program's name for each new notification (not an update of one).
+type ArrivedHook = Rc<dyn Fn(&str)>;
 
 /// The notifications and the service that takes them in.
 #[derive(Default)]
@@ -55,6 +57,7 @@ pub struct Center {
     owned: Cell<bool>,
     changed: RefCell<Option<Hook>>,
     sound: RefCell<Option<SoundHook>>,
+    arrived: RefCell<Option<ArrivedHook>>,
     /// Told when a program leaves the bus.
     leavers: RefCell<Option<gio::SignalSubscription>>,
     /// The notifications the shell made itself and what their actions do. No other program hears of them.
@@ -168,6 +171,11 @@ impl Center {
         });
     }
 
+    /// Called with the name of the program each new notification comes from (the lock screen's count).
+    pub fn set_arrived(&self, hook: ArrivedHook) {
+        *self.arrived.borrow_mut() = Some(hook);
+    }
+
     /// Called with the sound each new notification asks for; whether it plays is for the hook to decide.
     pub fn set_sound(&self, hook: SoundHook) {
         *self.sound.borrow_mut() = Some(hook);
@@ -266,6 +274,11 @@ impl Center {
                     self.tell_closed(&gone, EXPIRED);
                 }
             }
+        }
+        if request.replaces == 0
+            && let Some(hook) = self.arrived.borrow().clone()
+        {
+            hook(request.app);
         }
         self.changed();
         // what was put away makes no sound either

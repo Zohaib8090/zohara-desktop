@@ -128,6 +128,12 @@ fn css(look: &LookConfig, sizes: &Sizes) -> String {
     )
 }
 
+/// Puts what the lock program may show in place, for the mode the settings chose.
+fn write_lock_notes(notes: &shell_model::lock_notes::Notes) {
+    let text = notes.render(shell_services::control::lock_notifications_mode());
+    shell_services::control::write_lock_notes(&text);
+}
+
 /// Whether a card says only which program sent it: the screen is locked, the preset hides texts then, and this
 /// program was not set to show its own.
 fn hides(locked: bool, hide_when_locked: bool, program: Program) -> bool {
@@ -651,6 +657,8 @@ pub struct NotificationsUi {
     hide_when_locked: Cell<bool>,
     /// The screen was locked at the last drawing or look.
     locked: Cell<bool>,
+    /// What came in while the screen is locked: the counts the lock program may show (no text).
+    lock_notes: Rc<RefCell<shell_model::lock_notes::Notes>>,
     /// Long ones the person opened.
     expanded: RefCell<HashSet<u32>>,
     /// The "5 min ago" labels on the screen and since when each counts.
@@ -726,6 +734,7 @@ impl NotificationsUi {
             count: Rc::default(),
             hide_when_locked: Cell::new(true),
             locked: Cell::new(false),
+            lock_notes: Rc::default(),
             expanded: RefCell::default(),
             ages: RefCell::default(),
             drafts: RefCell::default(),
@@ -783,6 +792,17 @@ impl NotificationsUi {
         ui.popup_list.add_controller(click);
 
         {
+            // a notification from a program while the screen is locked counts for the lock program
+            let notes = Rc::clone(&ui.lock_notes);
+            center.set_arrived(Rc::new(move |app: &str| {
+                if shell_services::control::locked() {
+                    let mut notes = notes.borrow_mut();
+                    notes.note(app);
+                    write_lock_notes(&notes);
+                }
+            }));
+        }
+        {
             let weak = Rc::downgrade(&ui);
             center.set_changed(Rc::new(move || {
                 if let Some(ui) = weak.upgrade() {
@@ -805,6 +825,11 @@ impl NotificationsUi {
             };
             let locked = shell_services::control::locked();
             if ui.locked.replace(locked) != locked {
+                // the counts belong to one lock: they start again after the unlock (not at the lock, which may already count)
+                if !locked {
+                    ui.lock_notes.borrow_mut().clear();
+                }
+                write_lock_notes(&ui.lock_notes.borrow());
                 ui.event(if locked {
                     "notifications:locked"
                 } else {
