@@ -112,7 +112,89 @@ pub fn create_hotspot(ssid: &str, password: &str) -> bool {
     // the old one goes first: its name is the same
     nm::delete_hotspot();
     let wifi = Wifi { uuid: &uuid, id: nm::HOTSPOT, ssid, password: Some(password), hotspot: true };
-    add(&wifi) && nm::up(&uuid)
+    // kept by UUID, so the hotspot is found again even if its name is changed
+    add(&wifi) && {
+        nm::remember_hotspot(&uuid);
+        nm::up(&uuid)
+    }
+}
+
+/// A connection's settings as NetworkManager gives and takes them: `a{sa{sv}}`.
+type Settings = HashMap<String, HashMap<String, Variant>>;
+
+/// The settings with a new network name or password. `secrets` are the ones the connection keeps, which its settings do
+/// not carry: an update without them would lose the password.
+fn changed(mut all: Settings, secrets: Settings, ssid: Option<&str>, password: Option<&str>) -> Settings {
+    for (name, values) in secrets {
+        all.entry(name).or_default().extend(values);
+    }
+    if let Some(ssid) = ssid {
+        all.entry("802-11-wireless".into()).or_default().insert("ssid".into(), ssid.as_bytes().to_variant());
+    }
+    if let Some(password) = password {
+        let secured = all.entry("802-11-wireless-security".into()).or_default();
+        let kind: Option<String> = secured.get("key-mgmt").and_then(Variant::get);
+        if !matches!(kind.as_deref(), Some("wpa-psk" | "sae")) {
+            secured.insert("key-mgmt".into(), "wpa-psk".to_variant());
+        }
+        secured.insert("psk".into(), password.to_variant());
+    }
+    all
+}
+
+/// One call to NetworkManager. An error is named without its text, which might repeat what was sent.
+fn call(bus: &gio::DBusConnection, path: &str, interface: &str, method: &str, parameters: Option<&Variant>) -> Option<Variant> {
+    bus.call_sync(
+        Some(NM),
+        path,
+        interface,
+        method,
+        parameters,
+        None,
+        gio::DBusCallFlags::NONE,
+        20_000,
+        gio::Cancellable::NONE,
+    )
+    .map_err(|e| {
+        let name = gio::DBusError::remote_error(&e).unwrap_or_default();
+        eprintln!("shell-parts: NetworkManager refused {method}: {name}");
+    })
+    .ok()
+}
+
+/// Saves the saved connection `uuid` with a new name or password, everything else kept.
+fn update(uuid: &str, ssid: Option<&str>, password: Option<&str>) -> Option<()> {
+    const SETTINGS: &str = "org.freedesktop.NetworkManager.Settings";
+    const CONNECTION: &str = "org.freedesktop.NetworkManager.Settings.Connection";
+    let bus = gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE).ok()?;
+    let found = call(&bus, "/org/freedesktop/NetworkManager/Settings", SETTINGS, "GetConnectionByUuid", Some(&(uuid,).to_variant()))?;
+    let path = found.child_value(0).str()?.to_owned();
+    let all: Settings = call(&bus, &path, CONNECTION, "GetSettings", None)?.child_value(0).get()?;
+    let secrets: Settings = if all.contains_key("802-11-wireless-security") {
+        let wanted = ("802-11-wireless-security",).to_variant();
+        call(&bus, &path, CONNECTION, "GetSecrets", Some(&wanted))?.child_value(0).get()?
+    } else {
+        Settings::new()
+    };
+    let new = changed(all, secrets, ssid, password);
+    call(&bus, &path, CONNECTION, "Update", Some(&(new,).to_variant()))?;
+    Some(())
+}
+
+/// Gives the hotspot a new network name, a new password, or both. It is started again when it was on, so that the change
+/// holds at once. The password goes over D-Bus, never on a command line.
+pub fn change_hotspot(ssid: Option<&str>, password: Option<&str>) -> bool {
+    if ssid.is_some_and(|s| !nm::valid_ssid(s)) || password.is_some_and(|p| !nm::valid_password(p)) {
+        return false;
+    }
+    let Some(uuid) = nm::hotspot_uuid() else {
+        return false;
+    };
+    let on = nm::is_up(&uuid);
+    if update(&uuid, ssid, password).is_none() {
+        return false;
+    }
+    !on || nm::up(&uuid)
 }
 
 #[cfg(test)]
@@ -162,11 +244,39 @@ mod tests {
     }
 
     #[test]
+    fn a_change_keeps_the_rest_and_the_password_that_is_kept() {
+        let part = |pairs: &[(&str, Variant)]| pairs.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect::<HashMap<_, _>>();
+        let all: Settings = [
+            ("802-11-wireless".to_owned(), part(&[("ssid", b"Old".as_slice().to_variant()), ("mode", "ap".to_variant()), ("band", "a".to_variant())])),
+            ("802-11-wireless-security".to_owned(), part(&[("key-mgmt", "wpa-psk".to_variant())])),
+        ]
+        .into();
+        let secrets: Settings = [("802-11-wireless-security".to_owned(), part(&[("psk", "kept-password".to_variant())]))].into();
+
+        let renamed = (changed(all.clone(), secrets.clone(), Some("New"), None),).to_variant();
+        assert_eq!(renamed.type_().as_str(), "(a{sa{sv}})");
+        let ssid: Option<Vec<u8>> = value(&renamed, "802-11-wireless", "ssid").and_then(|v| v.get());
+        assert_eq!(ssid.as_deref(), Some(b"New".as_slice()));
+        assert_eq!(text(&renamed, "802-11-wireless", "band").as_deref(), Some("a"), "the rest is kept");
+        assert_eq!(text(&renamed, "802-11-wireless-security", "psk").as_deref(), Some("kept-password"));
+
+        let new_password = (changed(all, secrets, None, Some("another-one")),).to_variant();
+        assert_eq!(text(&new_password, "802-11-wireless-security", "psk").as_deref(), Some("another-one"));
+        let ssid: Option<Vec<u8>> = value(&new_password, "802-11-wireless", "ssid").and_then(|v| v.get());
+        assert_eq!(ssid.as_deref(), Some(b"Old".as_slice()));
+
+        let open = (changed(Settings::new(), Settings::new(), None, Some("another-one")),).to_variant();
+        assert_eq!(text(&open, "802-11-wireless-security", "key-mgmt").as_deref(), Some("wpa-psk"), "an open hotspot is secured");
+    }
+
+    #[test]
     fn a_bad_name_or_password_is_refused_before_anything_is_asked() {
         assert!(!connect_hidden("", None));
         assert!(!connect_hidden(&"s".repeat(33), None));
         assert!(!connect_hidden("home", Some("short")));
         assert!(!create_hotspot("Zohara", "short"));
         assert!(!create_hotspot("", "long-enough-1"));
+        assert!(!change_hotspot(Some(""), None));
+        assert!(!change_hotspot(None, Some("short")));
     }
 }

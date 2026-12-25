@@ -2,7 +2,7 @@
 //! by name, the VPN connections, and the hotspot with its password on request. The changes are asked of NetworkManager
 //! in `shell_services::network`; this page asks and draws.
 
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 use gtk4::{
     Box as GtkBox, Button, Entry as NameEntry, Image, Label, Orientation, PasswordEntry, PolicyType,
@@ -11,77 +11,102 @@ use gtk4::{
 use shell_parts::nm_bus;
 use shell_services::{network as nm, system::WifiNetwork};
 
-use super::{Now, QuickSettings, heading, shown};
+use super::{HotStep, Now, QuickSettings, heading, sheet::Sheet, sheet::Update, shown};
 
 /// The longest a Wi-Fi name may be, in characters: the entries stop there.
 const NAME_CHARS: i32 = 32;
 
+/// The icon for a network's strength, in percent.
+fn signal_icon(signal: u8) -> &'static str {
+    match signal {
+        0..=33 => "network-wireless-signal-weak-symbolic",
+        34..=66 => "network-wireless-signal-good-symbolic",
+        _ => "network-wireless-signal-excellent-symbolic",
+    }
+}
+
 impl QuickSettings {
     /// The network page: the Wi-Fi networks, a hidden one by name, the VPN connections and the hotspot.
-    pub(super) fn draw_network(self: &Rc<Self>, now: &Now) {
-        let head = GtkBox::new(Orientation::Horizontal, 8);
-        head.append(&self.back());
-        let title = Label::new(Some("Networks"));
-        title.set_hexpand(true);
-        title.set_xalign(0.0);
-        head.append(&title);
-        self.body.append(&head);
+    pub(super) fn draw_network(self: &Rc<Self>, sheet: &mut Sheet, now: &Now) {
+        sheet.still("head", "", || Self::head(&self.back(), "Networks"));
 
-        self.body.append(&heading("Wi-Fi"));
+        sheet.still("wifi", "", || heading("Wi-Fi"));
         if now.network.wifi_on == Some(false) {
-            self.body.append(&Label::new(Some("Wi-Fi is off")));
-        } else if now.networks.is_empty() {
-            self.body.append(&Label::new(Some("No networks found yet")));
+            sheet.still("wifi-off", "", || Label::new(Some("Wi-Fi is off")));
+        } else if now.networks.is_empty() && self.asking.borrow().is_none() {
+            sheet.still("no-networks", "", || Label::new(Some("No networks found yet")));
         } else {
-            self.body.append(&self.all_networks(&now.networks));
+            sheet.live("networks", "", || self.all_networks());
         }
-        self.body.append(&self.hidden_network());
+        sheet.still("hidden", "", || self.hidden_network());
 
-        self.body.append(&heading("VPN"));
+        sheet.still("vpn", "", || heading("VPN"));
         if now.vpns.is_empty() {
-            self.body.append(&Label::new(Some("No VPN connections")));
+            sheet.still("no-vpn", "", || Label::new(Some("No VPN connections")));
         }
         for (place, vpn) in now.vpns.iter().enumerate() {
-            let row = self.vpn_row(vpn);
-            if let Some(switch) = row.last_child() {
-                switch.set_widget_name(&format!("qs-vpn-{place}"));
-            }
-            self.body.append(&row);
+            let key = format!("{:?}", (place, &vpn.name, vpn.on));
+            sheet.still(&format!("vpn-{}", vpn.uuid), &key, || {
+                let row = self.vpn_row(vpn);
+                if let Some(switch) = row.last_child() {
+                    switch.set_widget_name(&format!("qs-vpn-{place}"));
+                }
+                row
+            });
         }
 
-        self.body.append(&heading("Hotspot"));
-        self.body.append(&self.hotspot_card(now));
-
-        if let Some(note) = self.note.borrow().as_ref() {
-            let label = Label::new(Some(note));
-            label.set_wrap(true);
-            self.body.append(&label);
-        }
+        sheet.still("hotspot", "", || heading("Hotspot"));
+        self.hotspot_parts(sheet, now);
+        self.note_part(sheet);
     }
 
     /// Every network the scan has seen, the strongest first, in a list that scrolls.
-    fn all_networks(self: &Rc<Self>, networks: &[WifiNetwork]) -> ScrolledWindow {
+    fn all_networks(self: &Rc<Self>) -> (gtk4::Widget, Update) {
         let list = GtkBox::new(Orientation::Vertical, 4);
-        for net in networks {
-            list.append(&self.network_row(net));
-        }
         let scroll = ScrolledWindow::new();
         scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
         scroll.set_propagate_natural_height(true);
         scroll.set_max_content_height(260);
         scroll.set_child(Some(&list));
-        scroll
+        let weak = Rc::downgrade(self);
+        let rows = RefCell::new(Vec::new());
+        let update: Update = Box::new(move |now: &Now| {
+            let Some(this) = weak.upgrade() else { return };
+            let mut sheet = Sheet::new(list.clone(), rows.take(), Some(now));
+            for (place, net) in this.listed(&now.networks, usize::MAX).iter().enumerate() {
+                this.network_part(&mut sheet, place, net);
+            }
+            *rows.borrow_mut() = sheet.finish().0;
+        });
+        (scroll.upcast(), update)
     }
 
-    /// One network: a button to join it, or, for the one in use, Disconnect and Forget (Forget asks first).
-    fn network_row(self: &Rc<Self>, net: &WifiNetwork) -> GtkBox {
+    /// One network of a list. Its strength is set in place: a password being typed under it stays.
+    pub(super) fn network_part(self: &Rc<Self>, sheet: &mut Sheet, place: usize, net: &WifiNetwork) {
+        let asking = self.asking.borrow().as_ref().is_some_and(|a| a.name == net.name);
+        let forgetting = self.net_forget.borrow().as_deref() == Some(net.name.as_str());
+        // while its password is typed, nothing that changes in a scan builds the row anew
+        let key = if asking {
+            "asking".to_owned()
+        } else {
+            format!("{:?}", (place, net.secured, net.in_use, forgetting))
+        };
+        sheet.live(&format!("net-{}", net.name), &key, || self.network_row(place, net, asking, forgetting));
+    }
+
+    /// One network: a button to join it (and the field for its password while that is asked), or, on the network page,
+    /// for the one in use, Disconnect and Forget (Forget asks first).
+    fn network_row(
+        self: &Rc<Self>,
+        place: usize,
+        net: &WifiNetwork,
+        asking: bool,
+        forgetting: bool,
+    ) -> (gtk4::Widget, Update) {
         let holder = GtkBox::new(Orientation::Vertical, 4);
         let row = GtkBox::new(Orientation::Horizontal, 8);
-        row.append(&Image::from_icon_name(match net.signal {
-            0..=33 => "network-wireless-signal-weak-symbolic",
-            34..=66 => "network-wireless-signal-good-symbolic",
-            _ => "network-wireless-signal-excellent-symbolic",
-        }));
+        let strength = Image::from_icon_name(signal_icon(net.signal));
+        row.append(&strength);
         let name = Label::new(Some(&shown(&net.name)));
         name.set_hexpand(true);
         name.set_xalign(0.0);
@@ -90,7 +115,13 @@ impl QuickSettings {
         if net.secured {
             row.append(&Image::from_icon_name("system-lock-screen-symbolic"));
         }
-        if net.in_use {
+        let ssid = net.name.clone();
+        let update: Update = Box::new(move |now: &Now| {
+            if let Some(net) = now.networks.iter().find(|n| n.name == ssid) {
+                strength.set_icon_name(Some(signal_icon(net.signal)));
+            }
+        });
+        if net.in_use && self.page.get() == super::Page::Network {
             let disconnect = Button::with_label("Disconnect");
             disconnect.set_widget_name("qs-net-disconnect");
             let weak = Rc::downgrade(self);
@@ -111,32 +142,37 @@ impl QuickSettings {
             let wanted = net.name.clone();
             forget.connect_clicked(move |_| {
                 if let Some(this) = weak.upgrade() {
-                    this.asking.borrow_mut().take();
                     *this.net_forget.borrow_mut() = Some(wanted.clone());
                     this.refresh();
                 }
             });
             row.append(&forget);
             holder.append(&row);
-            if self.net_forget.borrow().as_deref() == Some(net.name.as_str()) {
+            if forgetting {
                 holder.append(&self.forget_network_question(&net.name));
             }
-            return holder;
+            return (holder.upcast(), update);
         }
         let button = Button::new();
         button.set_child(Some(&row));
+        button.set_widget_name(&format!("qs-join-{place}"));
+        if net.in_use {
+            button.add_css_class("on");
+        }
         let weak = Rc::downgrade(self);
-        let net = net.clone();
-        let slot = holder.clone();
+        let wanted = net.clone();
         button.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade()
-                && this.asking.borrow().is_none()
+                && !wanted.in_use
             {
-                this.pick(&slot, &net);
+                this.pick(&wanted);
             }
         });
         holder.append(&button);
-        holder
+        if asking {
+            holder.append(&self.password_entry(net));
+        }
+        (holder.upcast(), update)
     }
 
     /// Asked before a network is forgotten: Forget or Keep.
@@ -168,7 +204,6 @@ impl QuickSettings {
         let weak = Rc::downgrade(self);
         keep.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
-                this.asking.borrow_mut().take();
                 this.net_forget.borrow_mut().take();
                 this.refresh();
             }
@@ -204,9 +239,18 @@ impl QuickSettings {
             let secret = (!secret.is_empty()).then_some(secret);
             // one join at a time
             join.set_sensitive(false);
-            this.then_refresh(
+            let (join, name, password) = (join.clone(), typed_name.clone(), typed_password.clone());
+            this.then_do(
                 move || nm_bus::connect_hidden(&ssid, secret.as_deref()),
                 "Could not join that network. Check its name and password.",
+                move |_, joined| {
+                    join.set_sensitive(true);
+                    // joined: nothing typed stays. Not joined: it stays, to be put right
+                    if joined {
+                        name.set_text("");
+                        password.set_text("");
+                    }
+                },
             );
         });
         card.append(&name);
@@ -243,50 +287,73 @@ impl QuickSettings {
         row
     }
 
-    /// The hotspot: when there is one, its name, its switch and its password on request; when not, a form that makes
-    /// one with a password made here (typed out only when asked to see it).
-    fn hotspot_card(self: &Rc<Self>, now: &Now) -> GtkBox {
-        let card = GtkBox::new(Orientation::Vertical, 6);
+    /// The hotspot. When there is none, a form that makes one with a password made here (shown only when asked). When
+    /// there is one: its name and switch, its password on request, and renaming it, a new password and removing it.
+    fn hotspot_parts(self: &Rc<Self>, sheet: &mut Sheet, now: &Now) {
         let Some(spot) = &now.hotspot else {
-            card.append(&Label::new(Some("No hotspot yet.")));
-            let name = NameEntry::new();
-            name.set_text("Zohara");
-            name.set_placeholder_text(Some("Hotspot name"));
-            name.set_max_length(NAME_CHARS);
-            let password = PasswordEntry::new();
-            password.set_show_peek_icon(true);
-            password.set_placeholder_text(Some("Password, 8 to 63 characters"));
-            if let Some(made) = nm::new_password() {
-                password.set_text(&made);
-            }
-            let make = Button::with_label("Make and turn on");
-            make.set_widget_name("qs-hotspot-make");
-            let weak = Rc::downgrade(self);
-            let (typed_name, typed_password) = (name.clone(), password.clone());
-            make.connect_clicked(move |make| {
-                if let Some(this) = weak.upgrade() {
-                    let ssid = typed_name.text().to_string();
-                    let secret = typed_password.text().to_string();
-                    // two at once would leave two profiles of the same name
-                    make.set_sensitive(false);
-                    this.then_refresh(
-                        move || nm_bus::create_hotspot(&ssid, &secret),
-                        "Could not make the hotspot. Check the name and password, and that Wi-Fi is on.",
-                    );
-                }
-            });
-            card.append(&name);
-            card.append(&password);
-            card.append(&make);
-            return card;
+            self.hot_step.set(HotStep::Shown);
+            sheet.still("hot-new", "", || self.new_hotspot());
+            return;
         };
+        let on = spot.on;
+        sheet.live("hot-head", &format!("{on}"), || self.hotspot_head(on));
+
+        let reveal = self.reveal.get();
+        // the password itself is in no key: it is kept nowhere but in the label that shows it
+        let key = format!("{:?}", (reveal, now.secret.is_some()));
+        sheet.live("hot-secret", &key, || self.hotspot_secret(reveal, now.secret.is_some()));
+
+        sheet.still("hot-actions", "", || self.hotspot_actions());
+        let step = self.hot_step.get();
+        if step != HotStep::Shown {
+            sheet.still("hot-step", &format!("{step:?}"), || self.hotspot_step(step, &spot.ssid));
+        }
+    }
+
+    fn new_hotspot(self: &Rc<Self>) -> GtkBox {
+        let card = GtkBox::new(Orientation::Vertical, 6);
+        card.append(&Label::new(Some("No hotspot yet.")));
+        let name = NameEntry::new();
+        name.set_text("Zohara");
+        name.set_placeholder_text(Some("Hotspot name"));
+        name.set_max_length(NAME_CHARS);
+        let password = PasswordEntry::new();
+        password.set_show_peek_icon(true);
+        password.set_placeholder_text(Some("Password, 8 to 63 characters"));
+        if let Some(made) = nm::new_password() {
+            password.set_text(&made);
+        }
+        let make = Button::with_label("Make and turn on");
+        make.set_widget_name("qs-hotspot-make");
+        let weak = Rc::downgrade(self);
+        let (typed_name, typed_password) = (name.clone(), password.clone());
+        make.connect_clicked(move |make| {
+            if let Some(this) = weak.upgrade() {
+                let ssid = typed_name.text().to_string();
+                let secret = typed_password.text().to_string();
+                // two at once would leave two profiles of the same name
+                make.set_sensitive(false);
+                let make = make.clone();
+                this.then_do(
+                    move || nm_bus::create_hotspot(&ssid, &secret),
+                    "Could not make the hotspot. Check the name and password, and that Wi-Fi is on.",
+                    move |_, _| make.set_sensitive(true),
+                );
+            }
+        });
+        card.append(&name);
+        card.append(&password);
+        card.append(&make);
+        card
+    }
+
+    fn hotspot_head(self: &Rc<Self>, on: bool) -> (gtk4::Widget, Update) {
         let row = GtkBox::new(Orientation::Horizontal, 8);
-        let name = Label::new(Some(&format!("Name: {}", shown(&spot.ssid))));
+        let name = Label::new(None);
         name.set_hexpand(true);
         name.set_xalign(0.0);
         name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         row.append(&name);
-        let on = spot.on;
         let switch = Button::with_label(if on { "On" } else { "Off" });
         switch.set_widget_name("qs-hotspot-switch");
         if on {
@@ -302,42 +369,155 @@ impl QuickSettings {
             }
         });
         row.append(&switch);
-        card.append(&row);
+        let update: Update = Box::new(move |now: &Now| {
+            if let Some(spot) = &now.hotspot {
+                name.set_text(&format!("Name: {}", shown(&spot.ssid)));
+            }
+        });
+        (row.upcast(), update)
+    }
 
-        if self.reveal.get() {
-            let shown_secret = match &now.secret {
-                Some(secret) => Label::new(Some(&format!("Password: {secret}"))),
-                None => Label::new(Some("The hotspot has no password kept.")),
-            };
-            shown_secret.set_selectable(true);
-            shown_secret.set_wrap(true);
-            // a password has no spaces to break at, and must not widen the panel
-            shown_secret.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-            shown_secret.set_xalign(0.0);
-            card.append(&shown_secret);
-            let hide = Button::with_label("Hide password");
-            let weak = Rc::downgrade(self);
-            hide.connect_clicked(move |_| {
-                if let Some(this) = weak.upgrade() {
-                    this.asking.borrow_mut().take();
-                    this.reveal.set(false);
-                    this.refresh();
-                }
-            });
-            card.append(&hide);
-        } else {
+    /// "Show password", or the password with a button that hides it.
+    fn hotspot_secret(self: &Rc<Self>, reveal: bool, kept: bool) -> (gtk4::Widget, Update) {
+        let card = GtkBox::new(Orientation::Vertical, 6);
+        if !reveal {
             let show = Button::with_label("Show password");
             show.set_widget_name("qs-hotspot-show");
             let weak = Rc::downgrade(self);
             show.connect_clicked(move |_| {
                 if let Some(this) = weak.upgrade() {
-                    this.asking.borrow_mut().take();
                     this.reveal.set(true);
                     this.refresh();
                 }
             });
             card.append(&show);
+            return (card.upcast(), Box::new(|_| {}));
         }
+        let label = Label::new(Some("The hotspot has no password kept."));
+        label.set_selectable(true);
+        label.set_wrap(true);
+        // a password has no spaces to break at, and must not widen the panel
+        label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        label.set_xalign(0.0);
+        card.append(&label);
+        let hide = Button::with_label("Hide password");
+        hide.set_widget_name("qs-hotspot-hide");
+        let weak = Rc::downgrade(self);
+        hide.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.reveal.set(false);
+                this.refresh();
+            }
+        });
+        card.append(&hide);
+        let update: Update = Box::new(move |now: &Now| {
+            if kept && let Some(secret) = &now.secret {
+                label.set_text(&format!("Password: {secret}"));
+            }
+        });
+        (card.upcast(), update)
+    }
+
+    /// Rename, New password and Remove.
+    fn hotspot_actions(self: &Rc<Self>) -> GtkBox {
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.set_homogeneous(true);
+        for (label, id, step) in [
+            ("Rename", "qs-hotspot-rename", HotStep::Rename),
+            ("New password", "qs-hotspot-newpass", HotStep::Password),
+            ("Remove", "qs-hotspot-remove", HotStep::Remove),
+        ] {
+            let button = Button::with_label(label);
+            button.set_widget_name(id);
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.hot_step.set(step);
+                    this.refresh();
+                }
+            });
+            row.append(&button);
+        }
+        row
+    }
+
+    /// What one of the three buttons asks for: a field with Save, or the question before removing.
+    fn hotspot_step(self: &Rc<Self>, step: HotStep, ssid: &str) -> GtkBox {
+        let card = GtkBox::new(Orientation::Vertical, 6);
+        let yes = Button::with_label(if step == HotStep::Remove { "Remove" } else { "Save" });
+        let weak = Rc::downgrade(self);
+        match step {
+            HotStep::Rename => {
+                let name = NameEntry::new();
+                name.set_text(ssid);
+                name.set_max_length(NAME_CHARS);
+                name.set_widget_name("qs-hotspot-name");
+                card.append(&name);
+                yes.set_widget_name("qs-hotspot-rename-save");
+                yes.connect_clicked(move |yes| {
+                    if let Some(this) = weak.upgrade() {
+                        let ssid = name.text().to_string();
+                        this.change_hotspot(yes, move || nm_bus::change_hotspot(Some(&ssid), None));
+                    }
+                });
+            }
+            HotStep::Password => {
+                let password = PasswordEntry::new();
+                password.set_show_peek_icon(true);
+                password.set_placeholder_text(Some("Password, 8 to 63 characters"));
+                password.set_widget_name("qs-hotspot-password");
+                if let Some(made) = nm::new_password() {
+                    password.set_text(&made);
+                }
+                card.append(&password);
+                yes.set_widget_name("qs-hotspot-newpass-save");
+                yes.connect_clicked(move |yes| {
+                    if let Some(this) = weak.upgrade() {
+                        let secret = password.text().to_string();
+                        this.change_hotspot(yes, move || nm_bus::change_hotspot(None, Some(&secret)));
+                    }
+                });
+            }
+            HotStep::Remove => {
+                let question = Label::new(Some("Remove the hotspot? Devices that joined it cannot join again."));
+                question.set_wrap(true);
+                question.set_xalign(0.0);
+                card.append(&question);
+                yes.set_widget_name("qs-hotspot-remove-yes");
+                yes.connect_clicked(move |yes| {
+                    if let Some(this) = weak.upgrade() {
+                        this.change_hotspot(yes, nm::delete_hotspot);
+                    }
+                });
+            }
+            HotStep::Shown => {}
+        }
+        let keep = Button::with_label(if step == HotStep::Remove { "Keep" } else { "Cancel" });
+        keep.set_widget_name("qs-hotspot-keep");
+        let weak = Rc::downgrade(self);
+        keep.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.hot_step.set(HotStep::Shown);
+                this.refresh();
+            }
+        });
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.append(&yes);
+        row.append(&keep);
+        card.append(&row);
         card
+    }
+
+    /// Does a change to the hotspot. When it worked its form goes, and a shown password is no longer shown.
+    fn change_hotspot(self: &Rc<Self>, button: &Button, what: impl FnOnce() -> bool + Send + 'static) {
+        button.set_sensitive(false);
+        let button = button.clone();
+        self.then_do(what, "Could not change the hotspot.", move |this, done| {
+            button.set_sensitive(true);
+            if done {
+                this.hot_step.set(HotStep::Shown);
+                this.reveal.set(false);
+            }
+        });
     }
 }
