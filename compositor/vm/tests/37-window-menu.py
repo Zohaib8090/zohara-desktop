@@ -15,7 +15,7 @@ def open_foot():
     sh(ENV + " rm -f /tmp/wmtest/typed; setsid foot --title=FRAMED -- sh -c 'cat >> /tmp/wmtest/typed' > foot.log 2>&1 < /dev/null &"); nap(4)
 typed = lambda: sh('cat /tmp/wmtest/typed')
 # the menu opens just below and right of the point; entries are 32 high under an edge of 6
-MIN, MAX, FULL, LEFT, RIGHT, MOVE, RESIZE, ABOVE, ALL, CLOSE = range(10)
+MIN, MAX, FULL, LEFT, RIGHT, MOVE, RESIZE, ABOVE, ALL, SMALL, CLOSE = range(11)
 row = lambda at, i: (at[0] + 101, at[1] + 7 + 32 * i + 16)
 def is_open(at, name):
     shot(name); return pixel(name, at[0] + 180, at[1] + 7 + 32 * CLOSE + 4) == ACTIVE[1:]
