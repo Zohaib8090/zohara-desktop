@@ -193,6 +193,7 @@ impl State {
             self.cursor_status = CursorImageStatus::Named(CursorIcon::Crosshair);
         }
         self.window_menu_motion(location);
+        self.desktop_menu_motion(location);
         self.maximise_hover();
         self.layout_motion(location);
     }
@@ -212,17 +213,31 @@ impl State {
         if let Some(action) = self.config.corners.get(spot).action() {
             self.end_key_move(true);
             self.close_window_menu();
+            self.close_desktop_menu();
             self.act(action);
         }
     }
 
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        // a touch screen switched off: its touches are dropped before anything hears of them, so they wake nothing and
+        // do not count as a finger for the on-screen keyboard (the device is disabled too, where it can be)
+        if self.touch.off
+            && matches!(
+                event,
+                InputEvent::TouchDown { .. } | InputEvent::TouchMotion { .. } | InputEvent::TouchUp { .. } | InputEvent::TouchFrame { .. } | InputEvent::TouchCancel { .. }
+            )
+        {
+            return;
+        }
         self.note_input(&event);
         if !matches!(event, InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. } | InputEvent::SwitchToggle { .. }) {
             self.someone_is_here();
         }
         // a press ends a peek, also when the shell that asked for it is gone
-        if matches!(event, InputEvent::Keyboard { .. } | InputEvent::PointerButton { .. } | InputEvent::TouchDown { .. }) {
+        // the switcher's own peek stays while its keys are used: it ends it itself, when the choice moves or it closes
+        if matches!(event, InputEvent::Keyboard { .. } | InputEvent::PointerButton { .. } | InputEvent::TouchDown { .. })
+            && self.switcher.as_ref().is_none_or(|s| s.peeked().is_none())
+        {
             self.peek = None;
         }
         if matches!(
@@ -327,6 +342,8 @@ impl State {
                 touch.frame(self);
                 self.frame_motion(Some(event.slot()), location);
                 self.window_menu_motion(location);
+                self.desktop_menu_motion(location);
+                self.desktop_hold_motion(event.slot(), location);
             }
             InputEvent::TouchUp { event } => {
                 if self.edge_touch_up(event.slot()) {
@@ -337,9 +354,16 @@ impl State {
                     self.pick_done(Some(event.slot()));
                     return;
                 }
+                // a tap on the ground with every window minimised brings one back now: it did not when the finger landed
+                if let Some(at) = self.desktop_hold_end(event.slot()) {
+                    if self.space.elements().next().is_none() {
+                        self.focus_at(at);
+                    }
+                }
                 if let Some(at) = self.fingers.iter().find(|(slot, _)| *slot == event.slot()).map(|f| f.1) {
                     self.frame_release(Some(event.slot()), at);
                     self.window_menu_release(at, Some(event.slot()));
+                    self.desktop_menu_release(at, Some(event.slot()));
                 }
                 self.fingers.retain(|(slot, _)| *slot != event.slot());
                 let touch = self.seat.get_touch().unwrap();
@@ -474,6 +498,12 @@ impl State {
             let sym = handle.modified_sym();
             // the letter on the key without Shift or Caps Lock
             let plain = handle.raw_latin_sym_or_raw_current_sym().unwrap_or(sym);
+            // the machine's power button, before every panel, chooser and program that takes keys, and whatever modifiers
+            // are held: logind is held off for it, so a press that got lost here would do nothing at all
+            if plain == Keysym::XF86_PowerOff && state.config.action_for(&ModifiersState::default(), plain) == Some(Action::PowerButton) {
+                state.suppressed_keys.insert(code);
+                return FilterResult::Intercept(Shortcut::Do(Action::PowerButton));
+            }
             // a window picked for force close: Escape gives the pick up, and that key goes no further
             if state.close_pick && !state.lock.locked && sym == Keysym::Escape {
                 state.end_close_pick();
@@ -522,7 +552,7 @@ impl State {
                 return FilterResult::Intercept(Shortcut::Nothing);
             }
             // an open window menu takes the keys meant for programs
-            if let Some(key) = state.window_menu.is_some().then(|| crate::frame::MenuKey::of(sym)).flatten() {
+            if let Some(key) = (state.window_menu.is_some() || state.desktop_menu.open.is_some()).then(|| crate::frame::MenuKey::of(sym)).flatten() {
                 if !mods.ctrl && !mods.alt && !mods.logo {
                     state.suppressed_keys.insert(code);
                     return FilterResult::Intercept(Shortcut::Menu(key));
@@ -634,7 +664,7 @@ impl State {
                     FilterResult::Intercept(action)
                 }
                 // other keys are not typed into the window behind a menu (modifiers are no harm)
-                None if (state.window_menu.is_some() || state.key_move.is_some()) && !sym.is_modifier_key() => {
+                None if (state.window_menu.is_some() || state.desktop_menu.open.is_some() || state.key_move.is_some()) && !sym.is_modifier_key() => {
                     state.suppressed_keys.insert(code);
                     FilterResult::Intercept(Shortcut::Nothing)
                 }
@@ -660,6 +690,7 @@ impl State {
         }
         if super_alone {
             self.close_snap_assist();
+            self.close_desktop_menu();
             self.act(Action::StartMenu);
         }
         if switched {
@@ -688,12 +719,18 @@ impl State {
                 if !action.view_only() {
                     self.end_key_move(true);
                 }
-                let had_menu = !action.view_only() && self.close_window_menu();
+                let had_menu = !action.view_only() && (self.close_window_menu() | self.close_desktop_menu());
                 if !(had_menu && action == Action::WindowMenu) {
                     self.act(action);
                 }
             }
-            Some(Shortcut::Menu(key)) => self.window_menu_key(key),
+            Some(Shortcut::Menu(key)) => {
+                if self.desktop_menu.open.is_some() {
+                    self.desktop_menu_key(key);
+                } else {
+                    self.window_menu_key(key);
+                }
+            }
             Some(Shortcut::Arrange(key)) => self.key_move_key(key),
             Some(Shortcut::Open(held, backward)) => {
                 self.close_overview();
@@ -810,6 +847,14 @@ impl State {
             }
             return;
         }
+        // the desktop menu takes the presses on it; a press elsewhere closes it and goes no further
+        if button_state == ButtonState::Pressed && self.desktop_menu.open.is_some() {
+            if !self.desktop_menu_press(self.pointer_location, None) {
+                self.close_desktop_menu();
+                self.swallowed_button = Some(code);
+            }
+            return;
+        }
         let mut in_menu = false;
         if button_state == ButtonState::Pressed {
             // what is under the pointer may have appeared or moved since the mouse last did, or the mouse may
@@ -831,7 +876,12 @@ impl State {
                 self.dismiss_popups();
             }
             if !in_menu && !pointer.is_grabbed() {
-                self.focus_at(at);
+                // with everything minimised a press on empty ground brings a window back, over the place where the
+                // desktop menu is asked for: a right press for the menu does not
+                let for_menu = code == BTN_RIGHT && self.config.windows.desktop_menu() && self.space.elements().next().is_none() && self.hit(at).is_none();
+                if !for_menu {
+                    self.focus_at(at);
+                }
                 let logo = self.seat.get_keyboard().is_some_and(|k| k.modifier_state().logo);
                 if code == BTN_LEFT && !logo {
                     if let Some((window, part)) = self.frame_at(at) {
@@ -851,11 +901,18 @@ impl State {
             .then(|| self.title_at(self.pointer_location))
             .flatten()
             .filter(|_| stretch.is_none());
+        // a right button on bare wallpaper: its release opens the desktop menu
+        if code == BTN_RIGHT && button_state == ButtonState::Pressed {
+            self.desktop_menu_right_down(self.pointer_location, pointer.is_grabbed() || held);
+        }
         self.tell_modifiers();
         pointer.button(self, &ButtonEvent { button: code, state: button_state, serial, time: time });
         pointer.frame(self);
         if let Some(window) = open {
             self.open_window_menu(window, self.pointer_location);
+        }
+        if button_state == ButtonState::Released && code == BTN_RIGHT {
+            self.desktop_menu_right_up(self.pointer_location);
         }
         if let Some(window) = stretch {
             let axis = if code == BTN_MIDDLE { Stretch::Vertical } else { Stretch::Horizontal };
@@ -863,6 +920,7 @@ impl State {
         }
         if button_state == ButtonState::Released {
             self.window_menu_release(self.pointer_location, None);
+            self.desktop_menu_release(self.pointer_location, None);
             if code == BTN_LEFT {
                 self.frame_release(None, self.pointer_location);
                 self.frame_cursor();
@@ -920,11 +978,30 @@ impl State {
         if first && self.popup_grab.is_some() && !self.surface_under(location).is_some_and(|(s, _)| self.in_popup(&s) || self.on_keyboard(&s)) {
             self.dismiss_popups();
         }
+        // the desktop menu takes the finger on it; a finger elsewhere closes it and goes no further
+        if self.desktop_menu.open.is_some() {
+            if !self.desktop_menu_press(location, Some(slot)) {
+                self.close_desktop_menu();
+                return;
+            }
+            in_menu = true;
+        }
         let under = self.surface_under(location);
+        // one finger alone on bare wallpaper may hold the desktop menu open; a second finger cancels that
+        let mut holding = false;
+        if !self.fingers.is_empty() {
+            self.desktop_hold_cancel();
+        } else if !in_menu && !self.lock.locked && self.config.windows.desktop_menu() && self.hit(location).is_none() {
+            self.desktop_hold_start(slot, location);
+            holding = true;
+        }
         self.fingers.retain(|(s, _)| *s != slot);
         self.fingers.push((slot, location));
         // only the first finger moves the focus: later ones belong to the same gesture
-        if first && !in_menu && !self.seat.get_keyboard().unwrap().is_grabbed() {
+        // (with every window minimised the ground brings one back, over the menu being asked for: only a tap does that,
+        // when it lifts)
+        let waits = holding && self.space.elements().next().is_none();
+        if first && !in_menu && !waits && !self.seat.get_keyboard().unwrap().is_grabbed() {
             self.focus_at(location);
         }
         let touch = self.seat.get_touch().unwrap();
@@ -1009,6 +1086,8 @@ impl State {
             Action::TouchpadToggle => self.set_touchpad_off(!self.touchpad_off),
             Action::TouchpadOn => self.set_touchpad_off(false),
             Action::TouchpadOff => self.set_touchpad_off(true),
+            Action::TouchscreenToggle => self.set_touchscreen(None),
+            Action::RotationLock => self.set_rotation_lock(None),
             Action::NextLayout => self.next_layout(),
             Action::WindowMenu => self.window_menu_by_key(),
             // the shell's own start menu, asked through its socket
@@ -1018,6 +1097,7 @@ impl State {
             Action::Accessibility => self.spawn("exec zohara-shell --toggle accessibility"),
             Action::Taskbar(n) => self.spawn(&format!("exec zohara-shell --taskbar {}", n + 1)),
             Action::PowerMenu => self.spawn("exec zohara-shell --toggle power-menu"),
+            Action::PowerButton => self.power_button(),
             Action::Notifications => self.spawn("exec zohara-shell --toggle notifications"),
             Action::Clipboard => self.spawn("exec zohara-shell --toggle clipboard"),
             Action::Emoji => self.spawn("exec zohara-shell --toggle emoji"),
@@ -1089,6 +1169,7 @@ impl State {
     /// Takes every finger back: programs are told their touches did not count.
     pub fn cancel_touches(&mut self) {
         self.frames.let_go_of_fingers();
+        self.desktop_hold_cancel();
         let fingers = std::mem::take(&mut self.fingers);
         let touch = self.seat.get_touch().unwrap();
         // Smithay cancels only fingers with something not yet sent, so each is given a movement to where it is
