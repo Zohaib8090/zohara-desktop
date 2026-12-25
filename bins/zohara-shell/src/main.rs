@@ -23,9 +23,11 @@
 //!   --apps-dir <path>        Override .desktop directory.
 //!   --config-dir <path>      Override config directory (default: $XDG_CONFIG_HOME/zohara).
 
+mod admin_agent;
 mod sizes_entry;
 mod sound_player;
 mod system;
+mod tablet_css;
 
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
@@ -233,12 +235,15 @@ fn main() {
     shell_parts::guard::keep_picture_connection(&args);
     shell_parts::guard::keep_keys_connection(&args);
     let test_mode = args.iter().any(|a| a == "--test-mode");
+    // the compositor starts the shell with its picture connection: only that shell is polkit's agent
+    let agent_here = args.iter().any(|a| a == shell_parts::guard::PICTURES_ARG);
     let event_log = arg_val(&args, "--event-log");
     let ctl_fifo = arg_val(&args, "--ctl-fifo");
     let apps_dir = arg_val(&args, "--apps-dir");
     // a sound or screen-light key: do it and leave, without opening anything
     if let Some(at) = args.iter().position(|a| a == "--media") {
-        let done = args.get(at + 1).is_some_and(|what| system::media_key(what));
+        let quiet = args.iter().any(|a| a == "--quiet");
+        let done = args.get(at + 1).is_some_and(|what| system::media_key(what, quiet));
         std::process::exit(i32::from(!done));
     }
     // a key that names Caps Lock or Num Lock on the screen: `--notice caps on`
@@ -509,6 +514,14 @@ fn main() {
             first_edge(&initial_preset),
             power_cb,
         );
+
+        // polkit's password dialog: only for the shell the compositor started, never under test
+        if agent_here && !test_mode {
+            admin_agent::start(app);
+        }
+
+        // larger targets in tablet mode
+        tablet_css::watch();
 
         if test_mode {
             mgr.borrow_mut().set_fixed_clock(Some("12:00".to_owned()));
@@ -783,6 +796,7 @@ fn main() {
                     }
                     // Caps Lock and Num Lock named on the screen
                     if let Some(notice) = system::Notice::from_line(line) {
+                        let notice = if shell_services::control::locked() { notice.when_locked() } else { notice };
                         match notice {
                             system::Notice::Held(held) if held == [None; 4] => osd.hide_held(),
                             system::Notice::Held(held) => {
@@ -967,7 +981,10 @@ fn main() {
     });
 
     // discovery and the Bluetooth agent stop with the shell
-    app.connect_shutdown(|_| shell_parts::bluez_bus::Bluez::shut_down());
+    app.connect_shutdown(|_| {
+        shell_parts::bluez_bus::Bluez::shut_down();
+        admin_agent::shut_down();
+    });
     app.run_with_args::<String>(&[]);
 }
 

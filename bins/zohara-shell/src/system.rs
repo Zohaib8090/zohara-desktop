@@ -7,7 +7,11 @@ use std::{
     process::{Command, Stdio},
 };
 
-use shell_services::system::{self, SINK, SOURCE};
+use shell_model::polkit::clean_text;
+use shell_services::{
+    media,
+    system::{self, SINK, SOURCE},
+};
 
 /// What to show on the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +33,7 @@ pub enum Kind {
     Brightness,
     /// The virtual desktop now shown; `percent` is its number.
     Desktop,
+    KeyboardLight,
 }
 
 impl Level {
@@ -37,6 +42,7 @@ impl Level {
         match self.kind {
             Kind::Brightness => "display-brightness-symbolic",
             Kind::Desktop => "view-grid-symbolic",
+            Kind::KeyboardLight => "keyboard-brightness-symbolic",
             Kind::Mic if self.muted => "microphone-sensitivity-muted-symbolic",
             Kind::Mic => "audio-input-microphone-symbolic",
             Kind::Volume if self.muted || self.percent == 0 => "audio-volume-muted-symbolic",
@@ -52,6 +58,7 @@ impl Level {
             Kind::Mic => "mic",
             Kind::Brightness => "brightness",
             Kind::Desktop => "desktop",
+            Kind::KeyboardLight => "keyboard-light",
         };
         let line = format!("osd {kind} {} {}", self.percent, u8::from(self.muted));
         match self.output.as_deref().map(output_text).filter(|t| !t.is_empty()) {
@@ -70,6 +77,7 @@ impl Level {
             "mic" => Kind::Mic,
             "brightness" => Kind::Brightness,
             "desktop" => Kind::Desktop,
+            "keyboard-light" => Kind::KeyboardLight,
             _ => return None,
         };
         let percent: u8 = words.next()?.parse().ok()?;
@@ -123,6 +131,15 @@ fn change(what: &str) -> Option<Level> {
         "volume-down" => system::step_volume(SINK, false),
         "volume-mute" => system::toggle_muted(SINK),
         "mic-mute" => system::toggle_muted(SOURCE),
+        "kbd-light-up" | "kbd-light-down" | "kbd-light-toggle" => {
+            let now = system::keyboard_light_level()?;
+            return Some(Level {
+                kind: Kind::KeyboardLight,
+                percent: system::set_keyboard_light(next_light(now, what))?,
+                muted: false,
+                output: None,
+            });
+        }
         "brightness-up" | "brightness-down" => {
             return Some(Level {
                 kind: Kind::Brightness,
@@ -144,6 +161,76 @@ fn change(what: &str) -> Option<Level> {
             output: system::default_output_name(),
             ..level
         })
+    }
+}
+
+/// The keyboard light after its key: a third up or down, or off and fully on. A light has few steps, so a third always
+/// reaches the next one.
+fn next_light(now: u8, what: &str) -> u8 {
+    match what {
+        "kbd-light-up" => now.saturating_add(34).min(100),
+        "kbd-light-down" => now.saturating_sub(34),
+        _ if now == 0 => 100,
+        _ => 0,
+    }
+}
+
+/// The most of a track's title and artist a card shows, in characters.
+const TITLE_CHARS: usize = 80;
+/// How long a player is given to act on a key before it is asked what plays now.
+const PLAYER_PAUSE: std::time::Duration = std::time::Duration::from_millis(350);
+
+fn media_control(what: &str) -> Option<media::Control> {
+    Some(match what {
+        "media-play-pause" => media::Control::PlayPause,
+        "media-pause" => media::Control::Pause,
+        "media-next" => media::Control::Next,
+        "media-previous" => media::Control::Previous,
+        "media-stop" => media::Control::Stop,
+        _ => return None,
+    })
+}
+
+/// A player's title and artist made one bounded line: they are the player's own text.
+fn track_words(title: &str, artist: &str) -> String {
+    let both = if artist.is_empty() || title.is_empty() { title.to_owned() } else { format!("{title} - {artist}") };
+    clean_text(&both, TITLE_CHARS)
+}
+
+/// A media key: the player that plays is told, and then asked what it plays. None when there is no player.
+fn play(control: media::Control) -> Option<Notice> {
+    let player = media::key_player()?;
+    if !media::control(&player, control) {
+        return None;
+    }
+    std::thread::sleep(PLAYER_PAUSE);
+    Some(match media::track_of(&player) {
+        Some(track) => Notice::Media {
+            state: if track.playing { MediaState::Playing } else { MediaState::Paused },
+            title: track_words(&track.title, &track.artist),
+        },
+        None => Notice::Media { state: MediaState::Stopped, title: String::new() },
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaState {
+    Playing,
+    Paused,
+    Stopped,
+}
+
+impl MediaState {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Playing => "playing",
+            Self::Paused => "paused",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    fn parse(word: &str) -> Option<Self> {
+        [Self::Playing, Self::Paused, Self::Stopped].into_iter().find(|s| s.word() == word)
     }
 }
 
@@ -185,15 +272,22 @@ pub fn socket_path() -> Option<PathBuf> {
     Some(dir.join(format!("zohara-shell-{display}.sock")))
 }
 
-/// `zohara-shell --media WHAT`: makes the change and tells the running shell, if there is one.
-pub fn media_key(what: &str) -> bool {
-    let Some(level) = change(what) else {
+/// `zohara-shell --media WHAT [--quiet]`: makes the change and, unless quiet, tells the running shell, if there is one.
+pub fn media_key(what: &str, quiet: bool) -> bool {
+    let line = match media_control(what) {
+        Some(control) => play(control).map(|notice| notice.to_line()),
+        None => change(what).map(|level| level.to_line()),
+    };
+    let Some(line) = line else {
         eprintln!("zohara-shell: could not do {what}");
         return false;
     };
+    if quiet {
+        return true;
+    }
     if let (Some(path), Ok(socket)) = (socket_path(), UnixDatagram::unbound()) {
         // no shell listening means nothing to show; the change itself is made
-        let _ = socket.send_to(level.to_line().as_bytes(), path);
+        let _ = socket.send_to(line.as_bytes(), path);
     }
     true
 }
@@ -284,6 +378,10 @@ pub enum Notice {
     Layout(String),
     /// The desktop now shown, by its name.
     Desktop(String),
+    /// The touchpad switched on or off by its key.
+    Touchpad(bool),
+    /// What a media key did: the player's state, and its title (empty when it gives none, and while locked).
+    Media { state: MediaState, title: String },
     /// The modifiers sticky keys holds, in the order of `HELD`: for each, None when it does not, else whether it is
     /// locked. All None takes the notice away.
     Held([Option<bool>; 4]),
@@ -345,7 +443,16 @@ impl Notice {
         match kind.as_str() {
             "caps" => Some(Self::Caps(on)),
             "num" => Some(Self::NumLock(on)),
+            "touchpad" => Some(Self::Touchpad(on)),
             _ => None,
+        }
+    }
+
+    /// The same, without a title: nothing of what plays is said on a locked screen.
+    pub fn when_locked(self) -> Self {
+        match self {
+            Self::Media { state, .. } => Self::Media { state, title: String::new() },
+            other => other,
         }
     }
 
@@ -356,6 +463,8 @@ impl Notice {
             Self::Layout(name) => format!("notice layout {name}"),
             Self::Desktop(name) => format!("notice desktop {name}"),
             Self::Held(held) => format!("notice held {}", held_words(*held)),
+            Self::Touchpad(on) => format!("notice touchpad {}", u8::from(*on)),
+            Self::Media { state, title } => format!("notice media {} {title}", state.word()).trim_end().to_owned(),
         }
     }
 
@@ -365,6 +474,11 @@ impl Notice {
         }
         if let Some(name) = line.strip_prefix("notice desktop ") {
             return (!name.trim().is_empty()).then(|| Self::Desktop(name.trim().to_owned()));
+        }
+        if let Some(rest) = line.strip_prefix("notice media ") {
+            let (word, title) = rest.split_once(' ').unwrap_or((rest, ""));
+            // any program may write to this socket: the title is bounded again
+            return MediaState::parse(word).map(|state| Self::Media { state, title: clean_text(title, TITLE_CHARS) });
         }
         let mut words = line.split_whitespace();
         if words.next()? != "notice" {
@@ -385,6 +499,7 @@ impl Notice {
         match kind {
             "caps" => Some(Self::Caps(on)),
             "num" => Some(Self::NumLock(on)),
+            "touchpad" => Some(Self::Touchpad(on)),
             _ => None,
         }
     }
@@ -393,6 +508,11 @@ impl Notice {
     pub fn icon(&self) -> &'static str {
         match self {
             Self::Desktop(_) => "view-grid-symbolic",
+            Self::Touchpad(true) => "input-touchpad-symbolic",
+            Self::Touchpad(false) => "touchpad-disabled-symbolic",
+            Self::Media { state: MediaState::Playing, .. } => "media-playback-start-symbolic",
+            Self::Media { state: MediaState::Paused, .. } => "media-playback-pause-symbolic",
+            Self::Media { state: MediaState::Stopped, .. } => "media-playback-stop-symbolic",
             _ => "input-keyboard-symbolic",
         }
     }
@@ -404,6 +524,15 @@ impl Notice {
             Self::NumLock(on) => format!("Num Lock {}", state(*on)),
             Self::Layout(name) => format!("Keyboard: {name}"),
             Self::Desktop(name) => name.clone(),
+            Self::Touchpad(on) => format!("Touchpad {}", state(*on)),
+            Self::Media { state, title } => {
+                let word = match state {
+                    MediaState::Playing => "Playing",
+                    MediaState::Paused => "Paused",
+                    MediaState::Stopped => "Stopped",
+                };
+                if title.is_empty() { word.to_owned() } else { format!("{word}: {title}") }
+            }
             Self::Held(held) => {
                 let names: Vec<String> = held
                     .iter()
@@ -537,6 +666,36 @@ mod tests {
         assert_eq!(cut.output.as_ref().map(|s| s.chars().count()), Some(OUTPUT_CHARS));
         let mic = Level::from_line("osd mic 10 0 Some Mic").expect("a level");
         assert!(mic.output.is_none(), "only the volume has a name");
+    }
+
+    #[test]
+    fn a_media_notice_keeps_its_title_only_while_unlocked() {
+        let playing = Notice::Media { state: MediaState::Playing, title: "Night Drive - Someone".to_owned() };
+        assert_eq!(Notice::from_line(&playing.to_line()), Some(playing.clone()));
+        assert_eq!(playing.text(), "Playing: Night Drive - Someone");
+        assert_eq!(playing.when_locked().text(), "Playing");
+        let stopped = Notice::Media { state: MediaState::Stopped, title: String::new() };
+        assert_eq!(stopped.to_line(), "notice media stopped");
+        assert_eq!(Notice::from_line(&stopped.to_line()), Some(stopped));
+        assert_eq!(Notice::from_line("notice media loud x"), None);
+        let long = format!("notice media paused {}", "n".repeat(500));
+        assert!(Notice::from_line(&long).is_some_and(|n| n.text().chars().count() <= TITLE_CHARS + 8));
+        assert_eq!(track_words("a\nb", "c\u{202e}"), "a b - c");
+        assert_eq!(track_words("", "c"), "");
+        assert_eq!(media_control("media-next"), Some(media::Control::Next));
+        assert_eq!(media_control("volume-up"), None);
+    }
+
+    #[test]
+    fn the_keyboard_light_steps_and_the_touchpad_is_named() {
+        assert_eq!((next_light(0, "kbd-light-up"), next_light(68, "kbd-light-up"), next_light(100, "kbd-light-down")), (34, 100, 66));
+        assert_eq!((next_light(0, "kbd-light-toggle"), next_light(50, "kbd-light-toggle")), (100, 0));
+        let level = Level { kind: Kind::KeyboardLight, percent: 66, muted: false, output: None };
+        assert_eq!(Level::from_line(&level.to_line()), Some(level));
+        let words = vec!["touchpad".to_owned(), "off".to_owned()];
+        assert_eq!(Notice::from_args(&words), Some(Notice::Touchpad(false)));
+        assert_eq!(Notice::from_line(&Notice::Touchpad(true).to_line()), Some(Notice::Touchpad(true)));
+        assert_eq!(Notice::Touchpad(false).text(), "Touchpad off");
     }
 
     #[test]

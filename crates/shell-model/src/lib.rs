@@ -3,12 +3,14 @@
 
 pub mod bluez;
 pub mod calc;
+pub mod lock_notes;
 pub mod clipboard;
 pub mod emoji;
 pub mod marks;
 pub mod osk;
 pub mod osk_auto;
 pub mod osk_shape;
+pub mod polkit;
 pub mod preset;
 pub mod quick_tiles;
 pub mod quiet;

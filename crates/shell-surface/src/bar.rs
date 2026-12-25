@@ -641,6 +641,28 @@ mod place_tests {
     }
 }
 
+/// Keeps as much room free as the bar really takes: large text or tablet mode can make it thicker than its setting, and
+/// it would then cover the edge of a maximised window.
+fn reserve_real_size(win: &ApplicationWindow, horiz: bool, least: i32) {
+    win.connect_realize(move |win| {
+        let Some(surface) = win.surface() else { return };
+        let (win, zone) = (win.downgrade(), Rc::new(Cell::new(least)));
+        surface.connect_layout(move |_, width, height| {
+            let real = if horiz { height } else { width }.max(least);
+            if zone.replace(real) == real {
+                return;
+            }
+            // not while the surface is being laid out
+            let win = win.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(win) = win.upgrade() {
+                    win.set_exclusive_zone(real);
+                }
+            });
+        });
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_bar(
     app: &Application,
@@ -722,6 +744,9 @@ fn spawn_bar(
         BarVisibility::AutoHide | BarVisibility::DodgeWindows => 0,
     };
     win.set_exclusive_zone(reserved);
+    if reserved > 0 {
+        reserve_real_size(&win, horiz, reserved);
+    }
 
     win.add_css_class("zohara-bar");
     win.add_css_class(&format!("zohara-bar-{}", cfg.id));

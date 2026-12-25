@@ -18,6 +18,7 @@ mod tray_bus;
 mod thumbs;
 pub mod guard;
 pub mod nm_bus;
+pub mod polkit_bus;
 pub mod thumbs_bus;
 
 use std::cell::{Cell, RefCell};

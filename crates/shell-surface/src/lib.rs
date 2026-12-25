@@ -1,5 +1,6 @@
 //! Layer-shell surface management and KWin backdrop blur integration.
 
+pub mod admin;
 pub mod bar;
 mod blur_ffi;
 pub mod clipboard;
