@@ -38,6 +38,7 @@ pub enum Control {
     Pause,
     Next,
     Previous,
+    Stop,
 }
 
 impl Control {
@@ -48,6 +49,7 @@ impl Control {
             Self::Pause => "Pause",
             Self::Next => "Next",
             Self::Previous => "Previous",
+            Self::Stop => "Stop",
         }
     }
 }
@@ -161,6 +163,21 @@ fn read_track(player: &str) -> Option<Track> {
     let position = property(player, "Position").unwrap_or_default();
     let metadata = property(player, "Metadata").unwrap_or_default();
     track_from(player, &status, &can_seek, &position, &metadata)
+}
+
+/// The player a media key is for: the one with the track shown (`now_playing`), else the first there is (a stopped one
+/// still takes Play).
+pub fn key_player() -> Option<String> {
+    if let Some(track) = now_playing() {
+        return Some(track.player);
+    }
+    let list = output("busctl", &["--user", "--no-legend", "--no-pager", "list"])?;
+    parse_players(&list).into_iter().next()
+}
+
+/// This player's track now; None when it is stopped or gone.
+pub fn track_of(player: &str) -> Option<Track> {
+    read_track(player)
 }
 
 /// The track to show: a playing player first, then a paused one. None when no player has one.
