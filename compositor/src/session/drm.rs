@@ -190,6 +190,8 @@ pub fn init(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> Re
                 }
                 // another console is in front: nothing of ours is seen, so a waiting lock is in effect
                 state.lock_screens_dark();
+                // a swipe or a held finger does not go on behind another console
+                state.drop_gesture();
             }
             SessionEvent::ActivateSession => {
                 b.paused = false;
@@ -1512,7 +1514,12 @@ fn draw(b: &mut DrmBackend, state: &State, node: DrmNode, crtc: crtc::Handle) ->
     };
     let (output, screen) = d.screens.get_mut(&crtc)?;
     let shown = picture_of(state, &b.mirrors, output);
-    let elements = render::elements(&mut renderer, state, &shown, true);
+    let filter = state.colour_filter.get();
+    let elements = if filter == crate::colour::Filter::Off {
+        render::elements(&mut renderer, state, &shown, true)
+    } else {
+        render::filter::or_plain(&mut renderer, state, &shown, filter)
+    };
     let result = match screen.render_frame(&mut renderer, &elements, render::background(state), FrameFlags::DEFAULT) {
         Ok(r) => r,
         Err(e) => return Some(Err(format!("drawing failed: {e}"))),
