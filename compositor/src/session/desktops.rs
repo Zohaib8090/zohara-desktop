@@ -359,8 +359,10 @@ impl State {
         self.send_window_states();
         // dynamic desktops: the empty ones left go, and the number of the one shown may change with them
         self.settle_desktops();
-        let name = self.layout.label(self.desktop);
-        self.spawn(&format!("exec zohara-shell --notice desktop {}", key_hints::quote(&name)));
+        if self.config.notices.desktop {
+            let name = self.layout.label(self.desktop);
+            self.spawn(&format!("exec zohara-shell --notice desktop {}", key_hints::quote(&name)));
+        }
     }
 
     /// The window and the dialogs under it, however deep, shown, minimised or on another desktop. They move together.
