@@ -1,6 +1,10 @@
 //! The small card that shows the volume or the screen's light for a moment after a key.
 
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, CssProvider, Image, Label, Orientation,
@@ -18,7 +22,11 @@ pub struct Osd {
     icon: Image,
     bar: ProgressBar,
     number: Label,
+    /// Under the bar: the output a volume is of, when one is named.
+    detail: Label,
     hide: RefCell<Option<glib::SourceId>>,
+    /// The card now names the held modifiers, so that letting them go may take it away.
+    held: Cell<bool>,
 }
 
 impl Osd {
@@ -58,8 +66,16 @@ impl Osd {
         let number = Label::new(None);
         number.set_width_chars(4);
         number.set_xalign(1.0);
+        let detail = Label::new(None);
+        detail.set_xalign(0.0);
+        detail.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        detail.set_max_width_chars(24);
+        detail.set_visible(false);
+        let column = GtkBox::new(Orientation::Vertical, 2);
+        column.append(&bar);
+        column.append(&detail);
         card.append(&icon);
-        card.append(&bar);
+        card.append(&column);
         card.append(&number);
         win.set_child(Some(&card));
 
@@ -68,17 +84,28 @@ impl Osd {
             icon,
             bar,
             number,
+            detail,
             hide: RefCell::new(None),
+            held: Cell::new(false),
         })
     }
 
     /// Shows `percent` with a named icon, and hides again after a moment.
     pub fn show(self: &Rc<Self>, icon: &str, percent: u8) {
+        self.show_with_output(icon, percent, None);
+    }
+
+    /// Shows `percent` and, when given, the name of the output it is of (a device's name, cut by the caller).
+    pub fn show_with_output(self: &Rc<Self>, icon: &str, percent: u8, output: Option<&str>) {
         self.icon.set_icon_name(Some(icon));
         self.bar.set_fraction(f64::from(percent.min(100)) / 100.0);
         self.number.set_text(&format!("{percent}%"));
         self.number.set_width_chars(4);
         self.bar.set_visible(true);
+        self.held.set(false);
+        // set as text, never as markup: the name comes from a device
+        self.detail.set_text(output.unwrap_or_default());
+        self.detail.set_visible(output.is_some_and(|o| !o.is_empty()));
         self.appear();
     }
 
@@ -88,7 +115,25 @@ impl Osd {
         self.number.set_text(text);
         self.number.set_width_chars(-1);
         self.bar.set_visible(false);
+        self.held.set(false);
+        self.detail.set_visible(false);
         self.appear();
+    }
+
+    /// Names the modifiers sticky keys holds.
+    pub fn show_held(self: &Rc<Self>, icon: &str, text: &str) {
+        self.show_text(icon, text);
+        self.held.set(true);
+    }
+
+    /// Takes away the card of held modifiers, if it is the one up: another card stays.
+    pub fn hide_held(&self) {
+        if self.held.replace(false) {
+            if let Some(timer) = self.hide.borrow_mut().take() {
+                timer.remove();
+            }
+            self.win.set_visible(false);
+        }
     }
 
     fn appear(self: &Rc<Self>) {

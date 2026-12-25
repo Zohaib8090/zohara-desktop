@@ -6,9 +6,9 @@ use std::{
 };
 
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, EventControllerKey,
-    GestureClick, Image, Label, Orientation, PasswordEntry, PolicyType, Scale, ScrolledWindow, gdk,
-    gio, glib, prelude::*,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, DropDown,
+    EventControllerKey, GestureClick, Image, Label, Orientation, PasswordEntry, PolicyType, Scale,
+    ScrolledWindow, gdk, gio, glib, prelude::*,
 };
 use gtk4_layer_shell::{Edge as LayerEdge, KeyboardMode, Layer, LayerShell};
 use shell_model::screenshot::DELAYS;
@@ -16,9 +16,15 @@ use shell_model::bluez::{Ask, STOPPED, Search, ask_sentence, icon_names};
 use shell_model::preset::{Edge, LookConfig, ThemeMode};
 use shell_parts::bluez_bus::{Bluez, Question};
 use shell_services::media::{self, Control, Track};
-use shell_services::system::{self, Battery, Device, Network, SINK, SOURCE, WifiNetwork};
+use shell_services::system::{self, Battery, Device, Network, Program, SINK, SOURCE, WifiNetwork};
+
+use shell_model::quick_tiles::{self, Entry, Tile};
+use shell_services::network as nm;
 
 use crate::SurfaceEventCallback;
+
+mod tiles_page;
+mod wifi_page;
 
 /// Which page of the panel is drawn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -28,6 +34,12 @@ enum Page {
     Bluetooth,
     /// The search for devices to pair, and the questions BlueZ asks while one is paired.
     Pairing,
+    /// The programs that play, each with its level and output; the outputs and microphones with their ports.
+    Sound,
+    /// Every Wi-Fi network, a hidden one by name, the VPN connections and the hotspot.
+    Network,
+    /// The tiles: which are shown, and in which order.
+    Edit,
 }
 
 struct Now {
@@ -42,6 +54,8 @@ struct Now {
     outputs: Vec<system::Output>,
     /// The night light, as the compositor says it: None when there is no compositor to ask.
     night: Option<bool>,
+    /// Whether the compositor holds the screens on: None when there is no compositor to ask.
+    awake: Option<bool>,
     /// The paired devices: read only while their page is open.
     devices: Vec<Device>,
     /// The microphones.
@@ -54,15 +68,32 @@ struct Now {
     text: Option<shell_services::control::TextSize>,
     /// What plays, where a player does.
     media: Option<Track>,
+    /// The programs that play sound: read only while the sound page is open.
+    programs: Vec<Program>,
+    /// The tiles the person chose, in their order, the hidden ones too.
+    tiles: Vec<Entry>,
+    /// The VPN connections: read only while the network page is open.
+    vpns: Vec<nm::Vpn>,
+    /// The hotspot, if there is one: read while the network page is open or a network is in use.
+    hotspot: Option<nm::Hotspot>,
+    /// The hotspot's password: read only when the person asked to see it.
+    secret: Option<String>,
 }
 
-fn read(page: Page) -> Now {
+fn read(page: Page, reveal: bool) -> Now {
     let network = system::network();
     let networks = if network.wifi_on == Some(true) {
         system::wifi_list()
     } else {
         Vec::new()
     };
+    // asked for on the network page, and when a network is in use: that may be the hotspot itself
+    let hotspot = if page == Page::Network || networks.iter().any(|n| n.in_use) {
+        nm::hotspot()
+    } else {
+        None
+    };
+    let networks = nm::without_own_hotspot(networks, hotspot.as_ref());
     Now {
         network,
         networks,
@@ -74,6 +105,7 @@ fn read(page: Page) -> Now {
         quiet: system::quiet(),
         outputs: system::outputs(),
         night: shell_services::control::night_light(),
+        awake: shell_services::control::stay_awake(),
         devices: if page == Page::Bluetooth {
             system::bluetooth_devices()
         } else {
@@ -84,7 +116,60 @@ fn read(page: Page) -> Now {
         keyboard: system::keyboard_light_level(),
         text: shell_services::control::text_size(),
         media: media::now_playing(),
+        programs: if page == Page::Sound {
+            system::programs()
+        } else {
+            Vec::new()
+        },
+        tiles: shell_services::tiles::load(),
+        vpns: if page == Page::Network { nm::vpns() } else { Vec::new() },
+        hotspot,
+        secret: if page == Page::Network && reveal {
+            nm::hotspot_password()
+        } else {
+            None
+        },
     }
+}
+
+/// What the sound page lists, as text: a change in it draws the page again. The levels are not part of it, so a
+/// slider is not drawn again while it is moved.
+fn sound_key(
+    programs: &[Program],
+    outputs: &[system::Output],
+    sources: &[system::Output],
+) -> String {
+    let streams: Vec<_> = programs
+        .iter()
+        .map(|p| (p.index, p.name.as_str(), p.sink, p.muted))
+        .collect();
+    format!(
+        "{streams:?}{:?}{:?}",
+        device_keys(outputs),
+        device_keys(sources)
+    )
+}
+
+/// The devices of `sound_key`: number, names, the one in use, and the ports.
+fn device_keys(list: &[system::Output]) -> Vec<(u32, &str, &str, bool, Option<&str>, Vec<&str>)> {
+    list.iter()
+        .map(|o| {
+            let ports: Vec<&str> = o.ports.iter().map(|p| p.id.as_str()).collect();
+            (
+                o.index,
+                o.id.as_str(),
+                o.name.as_str(),
+                o.in_use,
+                o.port.as_deref(),
+                ports,
+            )
+        })
+        .collect()
+}
+
+/// The same as `sound_key`, read now (off the thread that draws).
+fn sound_now() -> String {
+    sound_key(&system::programs(), &system::outputs(), &system::sources())
 }
 
 /// A name or a title from a device or a program, made safe to show.
@@ -178,6 +263,14 @@ pub struct QuickSettings {
     /// The camera button was pressed: its choices are shown.
     shot_choices: Cell<bool>,
     on_delay: RefCell<Option<Rc<dyn Fn(u8)>>>,
+    /// What the sound page showed last (see `sound_key`): it is drawn again only when that changes.
+    sound_key: RefCell<String>,
+    /// The network page shows the hotspot's password: the person asked for it.
+    reveal: Cell<bool>,
+    /// The Wi-Fi network whose forgetting waits for the person's yes.
+    net_forget: RefCell<Option<String>>,
+    /// The tile moved last in the Edit page: it keeps the keyboard focus when the page is drawn again.
+    focus_tile: Cell<Option<Tile>>,
 }
 
 fn css(look: &LookConfig) -> String {
@@ -236,7 +329,12 @@ impl QuickSettings {
         card.set_hexpand(true);
         card.set_vexpand(true);
         let body = GtkBox::new(Orientation::Vertical, 10);
-        card.append(&body);
+        // as tall as what is in it, and no taller than the screen: many programs or VPNs would push the top away
+        let scroll = ScrolledWindow::new();
+        scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
+        scroll.set_propagate_natural_height(true);
+        scroll.set_child(Some(&body));
+        card.append(&scroll);
         let backdrop = GtkBox::new(Orientation::Vertical, 0);
         backdrop.append(&card);
         win.set_child(Some(&backdrop));
@@ -259,6 +357,10 @@ impl QuickSettings {
             drawn: RefCell::default(),
             shot_choices: Cell::new(false),
             on_delay: RefCell::default(),
+            sound_key: RefCell::default(),
+            reveal: Cell::new(false),
+            net_forget: RefCell::default(),
+            focus_tile: Cell::new(None),
         });
         this.apply(look, bar_edge);
 
@@ -324,6 +426,8 @@ impl QuickSettings {
     pub fn open(self: &Rc<Self>) {
         self.asking.borrow_mut().take();
         self.note.borrow_mut().take();
+        self.reveal.set(false);
+        self.net_forget.borrow_mut().take();
         self.stop_search();
         self.page.set(Page::Main);
         self.shot_choices.set(false);
@@ -340,7 +444,7 @@ impl QuickSettings {
                 let Some(this) = weak.upgrade() else {
                     return;
                 };
-                if !this.win.is_visible() || this.asking.borrow().is_some() {
+                if !this.win.is_visible() || this.asking.borrow().is_some() || this.typing() {
                     return;
                 }
                 this.refresh();
@@ -363,7 +467,22 @@ impl QuickSettings {
                     return;
                 }
                 let asked = this.page.get() == Page::Main && this.asking.borrow().is_none();
+                let sounding = this.page.get() == Page::Sound;
                 drop(this);
+                if sounding {
+                    // a program or an output that comes or goes draws the sound page again
+                    let now = gio::spawn_blocking(sound_now).await.ok();
+                    let Some(this) = weak.upgrade() else {
+                        return;
+                    };
+                    if this.session.get() == session
+                        && this.page.get() == Page::Sound
+                        && now.is_some_and(|key| key != *this.sound_key.borrow())
+                    {
+                        this.refresh();
+                    }
+                    continue;
+                }
                 if asked {
                     let now = gio::spawn_blocking(media::now_playing).await.ok().flatten();
                     let Some(this) = weak.upgrade() else {
@@ -405,10 +524,47 @@ impl QuickSettings {
             return;
         }
         self.turn.set(self.turn.get() + 1);
-        self.asking.borrow_mut().take();
+        let asked = self.asking.borrow_mut().take().is_some();
         self.stop_search();
         self.win.set_visible(false);
+        // what was typed or shown as a password does not stay in the panel, to be seen at its next opening
+        self.reveal.set(false);
+        if asked || self.page.get() == Page::Network {
+            self.clear();
+        }
         self.event("quick:closed");
+    }
+
+    /// Takes everything off the panel.
+    fn clear(&self) {
+        while let Some(child) = self.body.first_child() {
+            self.body.remove(&child);
+        }
+        *self.media_view.borrow_mut() = None;
+    }
+
+    /// Whether the keyboard is in a field that is being typed in.
+    fn typing(&self) -> bool {
+        gtk4::prelude::RootExt::focus(&self.win).is_some_and(|w| w.is::<gtk4::Text>())
+    }
+
+    /// For the tests: where the named controls are, told once they have their places. Only with an event log.
+    fn tell_places(self: &Rc<Self>) {
+        if self.on_event.is_none() {
+            return;
+        }
+        let (weak, turn) = (Rc::downgrade(self), self.turn.get());
+        glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            if !this.win.is_visible() || this.turn.get() != turn {
+                return;
+            }
+            let mut found = Vec::new();
+            places(this.body.upcast_ref(), this.win.upcast_ref(), &mut found);
+            this.event(&format!("quick:at {}", found.join(" ")));
+        });
     }
 
     /// Leaves the search for devices: discovery stops, BlueZ is no longer answered, and what is held is refused.
@@ -456,8 +612,9 @@ impl QuickSettings {
         let turn = self.turn.get();
         let weak = Rc::downgrade(self);
         let page = self.page.get();
+        let reveal = self.reveal.get();
         glib::spawn_future_local(async move {
-            let Ok(now) = gio::spawn_blocking(move || read(page)).await else {
+            let Ok(now) = gio::spawn_blocking(move || read(page, reveal)).await else {
                 return;
             };
             if let Some(this) = weak.upgrade()
@@ -466,6 +623,7 @@ impl QuickSettings {
             {
                 this.draw(&now);
                 this.event("quick:drawn");
+                this.tell_places();
             }
         });
     }
@@ -507,78 +665,32 @@ impl QuickSettings {
             self.draw_bluetooth(now);
             return;
         }
-        let tiles = GtkBox::new(Orientation::Horizontal, 8);
-        tiles.set_homogeneous(true);
-        if let Some(on) = now.network.wifi_on {
-            self.tile(
-                &tiles,
-                "network-wireless-signal-excellent-symbolic",
-                "Wi-Fi",
-                on,
-                move || system::set_wifi(!on),
-                "Could not switch Wi-Fi",
-            );
+        if self.page.get() == Page::Sound {
+            self.draw_sound(now);
+            return;
         }
-        if let Some(on) = now.bluetooth {
-            self.page_tile(&tiles, "bluetooth-active-symbolic", "Bluetooth", on, Page::Bluetooth);
+        if self.page.get() == Page::Network {
+            self.draw_network(now);
+            return;
         }
-        if let Some(mode) = &now.mode {
-            let name = match mode.as_str() {
-                "performance" => "Performance",
-                "power-saver" => "Saver",
-                _ => "Balanced",
-            };
-            self.tile(
-                &tiles,
-                "power-profile-balanced-symbolic",
-                name,
-                mode == "performance",
-                system::cycle_power_mode,
-                "Could not change the power mode",
-            );
+        if self.page.get() == Page::Edit {
+            self.draw_tiles(now);
+            return;
         }
-        let quiet = now.quiet;
-        self.tile(
-            &tiles,
-            "notifications-disabled-symbolic",
-            "Quiet",
-            quiet,
-            move || system::set_quiet(!quiet),
-            "Could not change do not disturb",
-        );
-        if tiles.first_child().is_some() {
-            self.body.append(&tiles);
-        }
-        // a second row: airplane mode and the night light
-        let more = GtkBox::new(Orientation::Horizontal, 8);
-        more.set_homogeneous(true);
-        if let Some(on) = airplane_on(system::airplane_began(), now.network.wifi_on, now.bluetooth) {
-            self.tile(
-                &more,
-                "airplane-mode-symbolic",
-                "Airplane",
-                on,
-                move || system::set_airplane_mode(!on),
-                "Could not change airplane mode",
-            );
-        }
-        if let Some(on) = now.night {
-            self.tile(
-                &more,
-                "night-light-symbolic",
-                "Night light",
-                on,
-                // the compositor writes the file back; a moment is given for it
-                move || {
-                    let sent = shell_services::control::set_night_light(Some(!on));
-                    std::thread::sleep(std::time::Duration::from_millis(80));
-                    sent
-                },
-                "The compositor did not change the night light",
-            );
-        }
-        if more.first_child().is_some() {
-            self.body.append(&more);
+        // the tiles in the order the person chose, four in a row; a tile with nothing to show now is left out
+        for tiles in quick_tiles::rows(&now.tiles) {
+            let line = GtkBox::new(Orientation::Horizontal, 8);
+            line.set_homogeneous(true);
+            for tile in tiles {
+                if self.tile_for(&line, tile, now)
+                    && let Some(button) = line.last_child()
+                {
+                    button.set_widget_name(&format!("qs-tile-{}", tile.id()));
+                }
+            }
+            if line.first_child().is_some() {
+                self.body.append(&line);
+            }
         }
 
         if let Some(track) = &now.media {
@@ -611,9 +723,21 @@ impl QuickSettings {
                     this.then_refresh(|| system::toggle_muted(SINK), "Could not mute");
                 }
             });
-            self.body.append(&slider(&mute, level, |percent| {
+            let row = slider(&mute, level, |percent| {
                 system::set_volume(SINK, percent);
-            }));
+            });
+            // a chevron opens the page of programs and outputs
+            let more = Button::from_icon_name("go-next-symbolic");
+            more.set_tooltip_text(Some("Programs and outputs"));
+            more.set_widget_name("qs-chevron");
+            let weak = Rc::downgrade(self);
+            more.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.open_page(Page::Sound);
+                }
+            });
+            row.append(&more);
+            self.body.append(&row);
         }
         // a choice only where there is one to make
         if now.outputs.len() > 1 {
@@ -672,6 +796,29 @@ impl QuickSettings {
         );
         battery.set_hexpand(true);
         battery.set_xalign(0.0);
+        // cut, never wrapped: a second line would move every row above the foot
+        battery.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        // at the left: the buttons on the right keep their places
+        let nets = Button::from_icon_name("network-wireless-symbolic");
+        nets.set_tooltip_text(Some("Networks, VPN and hotspot"));
+        nets.set_widget_name("qs-net");
+        let weak = Rc::downgrade(self);
+        nets.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.open_page(Page::Network);
+            }
+        });
+        foot.append(&nets);
+        let edit = Button::from_icon_name("document-edit-symbolic");
+        edit.set_tooltip_text(Some("Choose the tiles"));
+        edit.set_widget_name("qs-edit");
+        let weak = Rc::downgrade(self);
+        edit.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.open_page(Page::Edit);
+            }
+        });
+        foot.append(&edit);
         foot.append(&battery);
         let shot = Button::from_icon_name("camera-photo-symbolic");
         shot.set_tooltip_text(Some("Screenshot"));
@@ -777,14 +924,37 @@ impl QuickSettings {
         row.append(&button);
     }
 
+    /// Opens a page of the panel from another: nothing of the last page is kept.
+    fn open_page(self: &Rc<Self>, to: Page) {
+        self.asking.borrow_mut().take();
+        self.note.borrow_mut().take();
+        self.reveal.set(false);
+        self.net_forget.borrow_mut().take();
+        self.page.set(to);
+        self.refresh();
+    }
+
+    /// The button that goes back to the main page.
+    fn back(self: &Rc<Self>) -> Button {
+        let back = Button::from_icon_name("go-previous-symbolic");
+        back.set_tooltip_text(Some("Back"));
+        back.set_widget_name("qs-back");
+        let weak = Rc::downgrade(self);
+        back.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.open_page(Page::Main);
+            }
+        });
+        back
+    }
+
     /// A tile that opens a page of the panel instead of changing a setting.
     fn page_tile(self: &Rc<Self>, row: &GtkBox, icon: &str, name: &str, on: bool, to: Page) {
         let button = tile_button(icon, name, on);
         let weak = Rc::downgrade(self);
         button.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
-                this.page.set(to);
-                this.refresh();
+                this.open_page(to);
             }
         });
         row.append(&button);
@@ -901,6 +1071,156 @@ impl QuickSettings {
             }
         });
         button
+    }
+
+    /// The sound page: back, each program that plays (its level, mute and output), then the outputs and the
+    /// microphones, each with the ports of the one in use.
+    fn draw_sound(self: &Rc<Self>, now: &Now) {
+        *self.sound_key.borrow_mut() = sound_key(&now.programs, &now.outputs, &now.sources);
+        let head = GtkBox::new(Orientation::Horizontal, 8);
+        head.append(&self.back());
+        let title = Label::new(Some("Sound"));
+        title.set_hexpand(true);
+        title.set_xalign(0.0);
+        head.append(&title);
+        self.body.append(&head);
+
+        self.body.append(&heading("Programs"));
+        if now.programs.is_empty() {
+            self.body.append(&Label::new(Some("Nothing is playing sound")));
+        }
+        for (place, program) in now.programs.iter().enumerate() {
+            self.body.append(&self.program_row(place, program, &now.outputs));
+        }
+
+        self.body.append(&heading("Output"));
+        // each device with its ports under it
+        for device in &now.outputs {
+            self.choices(std::slice::from_ref(device), system::use_output, "Could not switch the sound");
+            self.ports(device, system::use_output_port, "Could not switch the port");
+        }
+        if !now.sources.is_empty() {
+            self.body.append(&heading("Microphone"));
+            for device in &now.sources {
+                self.choices(std::slice::from_ref(device), system::use_source, "Could not switch the microphone");
+                self.ports(device, system::use_source_port, "Could not switch the port");
+            }
+        }
+        if let Some(note) = self.note.borrow().as_ref() {
+            let label = Label::new(Some(note));
+            label.set_wrap(true);
+            self.body.append(&label);
+        }
+    }
+
+    /// One program that plays: its icon and name, its output (a choice when there is more than one), then its
+    /// level with a mute button at the left.
+    fn program_row(self: &Rc<Self>, place: usize, program: &Program, outputs: &[system::Output]) -> GtkBox {
+        let card = GtkBox::new(Orientation::Vertical, 6);
+        let head = GtkBox::new(Orientation::Horizontal, 8);
+        head.append(&Image::from_icon_name(
+            program.icon.as_deref().unwrap_or("audio-x-generic-symbolic"),
+        ));
+        let name = Label::new(Some(&shown(&program.name)));
+        name.set_hexpand(true);
+        name.set_xalign(0.0);
+        name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        head.append(&name);
+        card.append(&head);
+        let index = program.index;
+        let here = program
+            .sink
+            .and_then(|sink| outputs.iter().position(|o| o.index == sink));
+        match here {
+            Some(position) if outputs.len() > 1 => {
+                // cut: a drop-down is as wide as its longest name, and would widen the panel
+                let names: Vec<String> = outputs.iter().map(|o| system::plain(&o.name, PICK_CHARS)).collect();
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                let pick = DropDown::from_strings(&names);
+                pick.set_widget_name(&format!("qs-program-output-{place}"));
+                // set before the handler is connected: showing the place is not a choice
+                pick.set_selected(position as u32);
+                let sinks: Vec<u32> = outputs.iter().map(|o| o.index).collect();
+                let weak = Rc::downgrade(self);
+                pick.connect_selected_notify(move |dropdown| {
+                    let chosen = dropdown.selected() as usize;
+                    if chosen == position {
+                        return;
+                    }
+                    let Some(&sink) = sinks.get(chosen) else {
+                        return;
+                    };
+                    if let Some(this) = weak.upgrade() {
+                        this.then_refresh(
+                            move || system::move_program(index, sink),
+                            "Could not move the program",
+                        );
+                    }
+                });
+                // on its own line, so that the program's name keeps its room
+                card.append(&pick);
+            }
+            Some(position) => {
+                let label = Label::new(Some(&shown(&outputs[position].name)));
+                label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                head.append(&label);
+            }
+            None => {}
+        }
+
+        let muted = program.muted;
+        let mute = Button::from_icon_name(if muted {
+            "audio-volume-muted-symbolic"
+        } else {
+            "audio-volume-high-symbolic"
+        });
+        mute.set_tooltip_text(Some(if muted { "Unmute" } else { "Mute" }));
+        mute.set_widget_name(&format!("qs-program-mute-{place}"));
+        let weak = Rc::downgrade(self);
+        mute.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.then_refresh(
+                    move || system::set_program_muted(index, !muted),
+                    "Could not mute the program",
+                );
+            }
+        });
+        let level = slider(&mute, program.volume, move |percent| {
+            system::set_program_volume(index, percent);
+        });
+        if let Some(scale) = mute.next_sibling() {
+            scale.set_widget_name(&format!("qs-program-level-{place}"));
+        }
+        card.append(&level);
+        card
+    }
+
+    /// The ports of a device, one button each, set in under it, the one in use marked. A device with one port has none
+    /// to show.
+    fn ports(self: &Rc<Self>, device: &system::Output, set: fn(&str, &str) -> bool, failed: &'static str) {
+        if device.ports.len() < 2 {
+            return;
+        }
+        for port in &device.ports {
+            let label = Label::new(Some(&port.name));
+            label.set_xalign(0.0);
+            label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            let button = Button::new();
+            button.set_child(Some(&label));
+            button.set_margin_start(24);
+            if device.port.as_deref() == Some(port.id.as_str()) {
+                button.add_css_class("on");
+            }
+            let weak = Rc::downgrade(self);
+            let (device_id, port_id) = (device.id.clone(), port.id.clone());
+            button.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    let (device_id, port_id) = (device_id.clone(), port_id.clone());
+                    this.then_refresh(move || set(&device_id, &port_id), failed);
+                }
+            });
+            self.body.append(&button);
+        }
     }
 
     /// The Bluetooth page: back, the switch, and each paired device with its battery and a connect or disconnect button.
@@ -1301,6 +1621,33 @@ impl QuickSettings {
     }
 }
 
+/// Longest output name in a program's drop-down.
+const PICK_CHARS: usize = 32;
+
+/// The widgets under `from` named `qs-...` that are shown, as `name=x,y,width,height` in the window.
+fn places(from: &gtk4::Widget, window: &gtk4::Widget, found: &mut Vec<String>) {
+    let mut child = from.first_child();
+    while let Some(widget) = child {
+        let name = widget.widget_name();
+        if name.starts_with("qs-")
+            && widget.is_mapped()
+            && let Some(b) = widget.compute_bounds(window)
+        {
+            found.push(format!("{name}={:.0},{:.0},{:.0},{:.0}", b.x(), b.y(), b.width(), b.height()));
+        }
+        places(&widget, window, found);
+        child = widget.next_sibling();
+    }
+}
+
+/// A small heading over a part of a page.
+fn heading(text: &str) -> Label {
+    let label = Label::new(Some(text));
+    label.set_xalign(0.0);
+    label.add_css_class("dim-label");
+    label
+}
+
 /// A tile: an icon over its name, marked when it is on.
 fn tile_button(icon: &str, name: &str, on: bool) -> Button {
     let content = GtkBox::new(Orientation::Vertical, 4);
@@ -1384,8 +1731,41 @@ fn level_slider(
 
 #[cfg(test)]
 mod tests {
-    use super::{airplane_on, clock, clock_text, play_icon, seconds};
+    use super::{airplane_on, clock, clock_text, play_icon, seconds, sound_key};
     use shell_services::media::Track;
+    use shell_services::system::{Output, Port, Program};
+
+    fn stream(index: u32, volume: u8) -> Program {
+        Program {
+            index,
+            name: "Player".into(),
+            icon: None,
+            volume,
+            muted: false,
+            sink: Some(0),
+        }
+    }
+
+    fn device(index: u32, in_use: bool) -> Output {
+        Output {
+            id: format!("dev{index}"),
+            name: "Speakers".into(),
+            in_use,
+            index,
+            ports: vec![Port { id: "p".into(), name: "Jack".into() }],
+            port: Some("p".into()),
+        }
+    }
+
+    #[test]
+    fn the_sound_page_is_drawn_again_for_a_program_or_output_that_changes_only() {
+        let outputs = [device(0, true)];
+        let base = sound_key(&[stream(1, 40)], &outputs, &[]);
+        assert_eq!(base, sound_key(&[stream(1, 90)], &outputs, &[]), "a level is not listed");
+        assert_ne!(base, sound_key(&[stream(1, 40), stream(2, 40)], &outputs, &[]), "a program comes");
+        assert_ne!(base, sound_key(&[stream(1, 40)], &[device(0, false)], &[]), "the output in use changes");
+        assert_ne!(base, sound_key(&[stream(1, 40)], &outputs, &[device(3, true)]), "a microphone comes");
+    }
 
     fn track(position: i64, length: i64) -> Track {
         Track {

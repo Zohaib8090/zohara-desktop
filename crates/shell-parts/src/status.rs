@@ -62,6 +62,8 @@ struct State {
     battery: Option<Battery>,
     /// Do not disturb is on.
     quiet: bool,
+    /// It came on without the person having asked (schedule, full screen).
+    by_itself: bool,
     /// Airplane mode was switched on by the shell and not ended.
     airplane: bool,
 }
@@ -72,7 +74,17 @@ fn read() -> State {
         volume: system::volume(SINK),
         battery: system::battery(),
         quiet: system::quiet(),
+        by_itself: system::quiet_by_itself(),
         airplane: system::airplane_began(),
+    }
+}
+
+/// What stands beside the moon: "auto" while it is on by itself, and how many are kept.
+fn beside_moon(by_itself: bool, count: usize) -> String {
+    match (by_itself, count) {
+        (true, 0) => "auto".to_owned(),
+        (true, n) => format!("auto {n}"),
+        (false, n) => n.to_string(),
     }
 }
 
@@ -247,8 +259,8 @@ pub(crate) fn build(shown: Shown, ctx: &PartContext) -> Widget {
         percent.set_visible(battery.is_visible());
         let count = count_of.as_ref().map_or(0, |c| c.get());
         moon.set_visible(shown.quiet && state.quiet);
-        kept.set_visible(moon.is_visible() && count > 0);
-        kept.set_text(&count.to_string());
+        kept.set_visible(moon.is_visible() && (count > 0 || state.by_itself));
+        kept.set_text(&beside_moon(state.by_itself, count));
         vpn.set_visible(shown.network && state.network.vpn);
         let flying = shown.network && shows_airplane(state.airplane, state.network.wifi_on);
         airplane.set_visible(flying);
@@ -267,9 +279,10 @@ pub(crate) fn build(shown: Shown, ctx: &PartContext) -> Widget {
             }
         }
         if shown.quiet && state.quiet {
+            let name = if state.by_itself { "Do not disturb, on by itself" } else { "Do not disturb" };
             tip.push(match count {
-                0 => "Do not disturb".to_owned(),
-                n => format!("Do not disturb, {n} kept"),
+                0 => name.to_owned(),
+                n => format!("{name}, {n} kept"),
             });
         }
         if flying {
@@ -314,6 +327,13 @@ pub(crate) fn build(shown: Shown, ctx: &PartContext) -> Widget {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_moon_says_when_it_came_on_by_itself() {
+        assert_eq!(super::beside_moon(true, 0), "auto");
+        assert_eq!(super::beside_moon(true, 2), "auto 2");
+        assert_eq!(super::beside_moon(false, 2), "2");
+    }
+
     use super::*;
 
     #[test]

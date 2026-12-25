@@ -27,7 +27,7 @@ pub(crate) fn output(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn done(program: &str, args: &[&str]) -> bool {
+pub(crate) fn done(program: &str, args: &[&str]) -> bool {
     output(program, args).is_some()
 }
 
@@ -72,6 +72,41 @@ pub fn toggle_muted(id: &str) -> bool {
     done("wpctl", &["set-mute", id, "toggle"])
 }
 
+/// A name from a program or a device, made safe to show: no control characters, at most `max` characters.
+pub fn plain(text: &str, max: usize) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    clean.trim().chars().take(max).collect()
+}
+
+/// A name that is passed to `pactl` as an argument: one word, never a flag, not too long.
+fn word(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 256
+        && !text.starts_with('-')
+        && text.chars().all(|c| !c.is_control() && !c.is_whitespace())
+}
+
+/// A port's name as an argument. Unlike a device's it may have spaces (`[Out] Speaker`, as ALSA's use-case profiles
+/// name them); it is one argument all the same, and never a flag.
+fn port_id(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 256
+        && !text.starts_with('-')
+        && text.chars().all(|c| !c.is_control())
+}
+
+/// A port of a device: a headphone jack, the speakers, a front microphone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Port {
+    /// What `pactl` calls it (`analog-output-speaker`): what the calls name.
+    pub id: String,
+    /// What a person calls it.
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
     /// What `pactl` calls it.
@@ -79,26 +114,84 @@ pub struct Output {
     /// What a person calls it.
     pub name: String,
     pub in_use: bool,
+    /// The device's number (`Sink #3`): what a program's stream is moved to.
+    pub index: u32,
+    pub ports: Vec<Port>,
+    /// The port in use, if pactl says.
+    pub port: Option<String>,
 }
 
-/// From `pactl list sinks` (in English): each sink's `Name:` and `Description:`.
+/// `analog-output-speaker: Speakers (type: Speaker, priority: 10000, availability unknown)`, one port of a device.
+fn parse_port(line: &str) -> Option<Port> {
+    let (id, rest) = line.split_once(": ")?;
+    if !port_id(id) {
+        return None;
+    }
+    let name = plain(rest.split(" (type:").next().unwrap_or(rest), 80);
+    Some(Port {
+        id: id.to_owned(),
+        name: if name.is_empty() { id.to_owned() } else { name },
+    })
+}
+
+/// Keeps a device that has a name pactl can use, and says whether it is the one in use.
+fn finish_device(found: &mut Vec<Output>, device: Option<Output>, current: &str) {
+    if let Some(mut device) = device.filter(|d| word(&d.id)) {
+        device.in_use = device.id == current.trim();
+        if device.name.is_empty() {
+            device.name = device.id.clone();
+        }
+        found.push(device);
+    }
+}
+
+/// From `pactl list sinks` or `pactl list sources` (in English): each device's number, `Name:`, `Description:`,
+/// its ports and the one in use. A device's ports are the lines indented under its `Ports:` line.
 fn parse_outputs(list: &str, current: &str) -> Vec<Output> {
     let mut found = Vec::new();
-    let mut id = None;
-    for line in list.lines() {
-        let line = line.trim();
-        if let Some(name) = line.strip_prefix("Name: ") {
-            id = Some(name.to_owned());
-        } else if let Some(text) = line.strip_prefix("Description: ")
-            && let Some(id) = id.take()
-        {
-            found.push(Output {
-                in_use: id == current.trim(),
-                name: text.to_owned(),
-                id,
+    let mut device: Option<Output> = None;
+    // the indentation of `Ports:` while its list goes on
+    let mut ports_at: Option<usize> = None;
+    for raw in list.lines() {
+        let line = raw.trim();
+        let indent = raw.len() - raw.trim_start().len();
+        if let Some(at) = ports_at {
+            if indent > at && !line.is_empty() {
+                if let (Some(device), Some(port)) = (device.as_mut(), parse_port(line)) {
+                    device.ports.push(port);
+                }
+                continue;
+            }
+            ports_at = None;
+        }
+        if line.starts_with("Sink #") || line.starts_with("Source #") {
+            finish_device(&mut found, device.take(), current);
+            let number = line.rsplit('#').next().and_then(|n| n.trim().parse().ok());
+            device = number.map(|index| Output {
+                id: String::new(),
+                name: String::new(),
+                in_use: false,
+                index,
+                ports: Vec::new(),
+                port: None,
             });
+        } else if let Some(name) = line.strip_prefix("Name: ") {
+            if let Some(device) = device.as_mut() {
+                device.id = name.trim().to_owned();
+            }
+        } else if let Some(text) = line.strip_prefix("Description: ") {
+            if let Some(device) = device.as_mut() {
+                device.name = plain(text, 120);
+            }
+        } else if line == "Ports:" {
+            ports_at = Some(indent);
+        } else if let Some(port) = line.strip_prefix("Active Port: ") {
+            if let Some(device) = device.as_mut() {
+                device.port = Some(port.trim().to_owned()).filter(|p| port_id(p));
+            }
         }
     }
+    finish_device(&mut found, device.take(), current);
     found
 }
 
@@ -110,8 +203,26 @@ pub fn outputs() -> Vec<Output> {
         .unwrap_or_default()
 }
 
+/// The name of the output that sound plays on now: the notice of a volume key says which one is meant.
+pub fn default_output_name() -> Option<String> {
+    outputs().into_iter().find(|o| o.in_use).map(|o| o.name)
+}
+
 pub fn use_output(id: &str) -> bool {
-    !id.starts_with('-') && done("pactl", &["set-default-sink", id])
+    word(id) && done("pactl", &["set-default-sink", id])
+}
+
+/// Sets the port of an output or a microphone (`set-sink-port` or `set-source-port`).
+fn use_port(command: &str, device: &str, port: &str) -> bool {
+    word(device) && port_id(port) && done("pactl", &[command, device, port])
+}
+
+pub fn use_output_port(device: &str, port: &str) -> bool {
+    use_port("set-sink-port", device, port)
+}
+
+pub fn use_source_port(device: &str, port: &str) -> bool {
+    use_port("set-source-port", device, port)
 }
 
 /// Where sound comes from: the microphones. A sink's monitor (what a program hears back) is not one.
@@ -130,7 +241,150 @@ pub fn sources() -> Vec<Output> {
 }
 
 pub fn use_source(id: &str) -> bool {
-    !id.starts_with('-') && done("pactl", &["set-default-source", id])
+    word(id) && done("pactl", &["set-default-source", id])
+}
+
+/// A program that plays sound: one stream (`pactl list sink-inputs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    /// pactl's number for the stream: what the calls name.
+    pub index: u32,
+    /// What the program calls itself, or its track.
+    pub name: String,
+    /// The icon's name in the icon theme, when the program gave one that is safe to look up.
+    pub icon: Option<String>,
+    pub volume: u8,
+    pub muted: bool,
+    /// The number of the output it plays on.
+    pub sink: Option<u32>,
+}
+
+/// How many programs are listed at most: a long list is cut, not drawn.
+const MAX_PROGRAMS: usize = 64;
+
+/// The first channel's level in `Volume:` text: `front-left: 65536 / 40% / -20.00 dB, ...`.
+fn percent_in(text: &str) -> Option<u8> {
+    let value: u32 = text
+        .split('/')
+        .map(str::trim)
+        .find_map(|part| part.strip_suffix('%'))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(value.min(100) as u8)
+}
+
+/// An icon name is letters, digits, `-`, `_` and `.`: anything else is not looked up.
+fn icon_name(text: &str) -> Option<String> {
+    let ok = (1..=64).contains(&text.len())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    ok.then(|| text.to_owned())
+}
+
+/// A property's value in `pactl` output: `application.name = "VLC"`.
+fn property(line: &str, key: &str) -> Option<String> {
+    let value = line.strip_prefix(key)?.strip_prefix(" = ")?;
+    Some(value.trim().trim_matches('"').to_owned())
+}
+
+type Stream = (Program, Option<String>, Option<String>);
+
+fn finish_stream(found: &mut Vec<Program>, stream: Option<Stream>) {
+    let Some((mut program, app, track)) = stream else {
+        return;
+    };
+    if found.len() >= MAX_PROGRAMS {
+        return;
+    }
+    let name = plain(&app.or(track).unwrap_or_default(), 80);
+    program.name = if name.is_empty() {
+        "Program".to_owned()
+    } else {
+        name
+    };
+    found.push(program);
+}
+
+/// The streams in `pactl list sink-inputs`: each one's number, its output, level, mute and the program's name and icon.
+fn parse_programs(list: &str) -> Vec<Program> {
+    let mut found = Vec::new();
+    let mut now: Option<Stream> = None;
+    for raw in list.lines() {
+        let line = raw.trim();
+        if let Some(number) = line.strip_prefix("Sink Input #") {
+            finish_stream(&mut found, now.take());
+            now = number.trim().parse().ok().map(|index| {
+                let program = Program {
+                    index,
+                    name: String::new(),
+                    icon: None,
+                    volume: 0,
+                    muted: false,
+                    sink: None,
+                };
+                (program, None, None)
+            });
+            continue;
+        }
+        let Some((program, app, track)) = now.as_mut() else {
+            continue;
+        };
+        if let Some(sink) = line.strip_prefix("Sink: ") {
+            program.sink = sink.trim().parse().ok();
+        } else if let Some(value) = line.strip_prefix("Mute: ") {
+            program.muted = value.trim() == "yes";
+        } else if let Some(text) = line.strip_prefix("Volume: ") {
+            program.volume = percent_in(text).unwrap_or(program.volume);
+        } else if let Some(value) = property(line, "application.name") {
+            *app = Some(value);
+        } else if let Some(value) = property(line, "media.name") {
+            *track = Some(value);
+        } else if let Some(value) = property(line, "application.icon_name") {
+            program.icon = icon_name(&value);
+        }
+    }
+    finish_stream(&mut found, now.take());
+    found
+}
+
+/// The programs that play sound now, in the order pactl lists them.
+pub fn programs() -> Vec<Program> {
+    output("pactl", &["list", "sink-inputs"])
+        .map(|list| parse_programs(&list))
+        .unwrap_or_default()
+}
+
+/// Sets one program's level. Only a number is passed: a name from a program never reaches a command.
+pub fn set_program_volume(index: u32, percent: u8) -> bool {
+    done(
+        "pactl",
+        &[
+            "set-sink-input-volume",
+            &index.to_string(),
+            &format!("{}%", percent.min(100)),
+        ],
+    )
+}
+
+pub fn set_program_muted(index: u32, muted: bool) -> bool {
+    done(
+        "pactl",
+        &[
+            "set-sink-input-mute",
+            &index.to_string(),
+            if muted { "1" } else { "0" },
+        ],
+    )
+}
+
+/// Moves one program to another output, by the outputs' numbers.
+pub fn move_program(index: u32, sink: u32) -> bool {
+    done(
+        "pactl",
+        &["move-sink-input", &index.to_string(), &sink.to_string()],
+    )
 }
 
 /// One line for each program that is recording (`pactl list short source-outputs`).
@@ -358,7 +612,7 @@ pub struct Network {
 }
 
 /// One line of `nmcli -t`: fields split at `:`, with `\:` and `\\` standing for themselves.
-fn fields(line: &str) -> Vec<String> {
+pub(crate) fn fields(line: &str) -> Vec<String> {
     let mut all = vec![String::new()];
     let mut chars = line.chars();
     while let Some(c) = chars.next() {
@@ -536,21 +790,50 @@ fn quiet_file() -> Option<PathBuf> {
     Some(state.join("zohara/do-not-disturb"))
 }
 
-pub fn quiet() -> bool {
+/// The automatic state (schedule, full screen) and a hand's "off" over it, for all of the shell.
+static DND: std::sync::Mutex<shell_model::quiet::Dnd> = std::sync::Mutex::new(shell_model::quiet::Dnd::new());
+
+fn dnd() -> std::sync::MutexGuard<'static, shell_model::quiet::Dnd> {
+    DND.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The person's own "on": the file.
+fn quiet_by_hand() -> bool {
     quiet_file().is_some_and(|f| f.exists())
+}
+
+/// Do not disturb, by the person's hand or by itself.
+pub fn quiet() -> bool {
+    let hand = quiet_by_hand();
+    dnd().on(hand)
+}
+
+/// On without the person having asked.
+pub fn quiet_by_itself() -> bool {
+    let hand = quiet_by_hand();
+    dnd().by_itself(hand)
+}
+
+/// What the schedule and the windows say now. The person's "on" (the file) is never touched from here.
+pub fn set_quiet_automatic(automatic: bool) {
+    dnd().update(automatic);
 }
 
 pub fn set_quiet(on: bool) -> bool {
     let Some(file) = quiet_file() else {
         return false;
     };
-    if on {
+    let done = if on {
         file.parent()
             .is_some_and(|d| std::fs::create_dir_all(d).is_ok())
             && std::fs::write(file, "").is_ok()
     } else {
         std::fs::remove_file(&file).is_ok() || !file.exists()
+    };
+    if done {
+        dnd().choose(on);
     }
+    done
 }
 
 // ---------------------------------------------------------------------------
@@ -807,6 +1090,11 @@ pub fn cycle_power_mode() -> bool {
     next_mode(&now, &list).is_some_and(|next| done("powerprofilesctl", &["set", next]))
 }
 
+/// Sets the power mode to one of the two the battery saver tile uses. Any other name is refused.
+pub fn set_power_mode(mode: &str) -> bool {
+    matches!(mode, "power-saver" | "balanced") && done("powerprofilesctl", &["set", mode])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,6 +1162,72 @@ mod tests {
                 ("hdmi", "TV", true)
             ]
         );
+    }
+
+    #[test]
+    fn reads_the_ports_of_the_devices() {
+        let list = "Sink #0\n\tState: RUNNING\n\tName: alsa.speakers\n\tDescription: Built-in Audio\n\tMute: no\n\tProperties:\n\t\tdevice.description = \"x\"\n\tPorts:\n\t\tanalog-output-headphones: Headphones (type: Headphones, priority: 9000, availability unknown)\n\t\tanalog-output-speaker: Speakers (type: Speaker, priority: 10000, availability unknown)\n\tActive Port: analog-output-speaker\n\tFormats:\n\t\tpcm\nSink #1\n\tName: hdmi\n\tDescription: TV\n\tPorts:\n\t\thdmi-output-0: HDMI / DP (type: HDMI, priority: 5900)\n\tActive Port: hdmi-output-0\n";
+        let all = parse_outputs(list, "alsa.speakers");
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].index, all[0].in_use), (0, true));
+        assert_eq!(all[0].port.as_deref(), Some("analog-output-speaker"));
+        let ports: Vec<_> = all[0].ports.iter().map(|p| (p.id.as_str(), p.name.as_str())).collect();
+        assert_eq!(
+            ports,
+            [("analog-output-headphones", "Headphones"), ("analog-output-speaker", "Speakers")]
+        );
+        assert_eq!(all[1].ports.len(), 1, "the ports of the next device are its own");
+        assert_eq!(all[1].index, 1);
+        assert!(!all[1].in_use);
+    }
+
+    #[test]
+    fn a_port_with_a_space_in_its_name_is_kept() {
+        let list = "Sink #2\n\tName: alsa_output.hifi\n\tDescription: Speaker\n\tPorts:\n\t\t[Out] Speaker: Speaker (type: Speaker, priority: 100, available)\n\t\t[Out] Headphones: Headphones (type: Headphones, priority: 200)\n\tActive Port: [Out] Speaker\n";
+        let found = parse_outputs(list, "alsa_output.hifi");
+        assert_eq!(found[0].ports.len(), 2);
+        assert_eq!(found[0].ports[0].id, "[Out] Speaker");
+        assert_eq!(found[0].port.as_deref(), Some("[Out] Speaker"));
+        assert!(!port_id("-x"));
+    }
+
+    #[test]
+    fn a_hostile_device_name_is_cut_and_its_bad_ports_dropped() {
+        let long = "x".repeat(300);
+        let list = format!(
+            "Sink #4\n\tName: good\n\tDescription: a\u{7}b{long}\n\tPorts:\n\t\t--evil: nope (type: x)\n\t\tok-port: Fine\n\tActive Port: --flag\n"
+        );
+        let found = parse_outputs(&list, "");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].name.chars().count() <= 120 && !found[0].name.contains('\u{7}'));
+        assert_eq!(found[0].ports.len(), 1, "a port that starts like a flag is not kept");
+        assert_eq!(found[0].port, None, "an active port that is a flag is not kept");
+        assert!(parse_outputs("Sink #x\n\tName: n\n", "").is_empty(), "no number, no device");
+    }
+
+    #[test]
+    fn reads_the_programs_that_play() {
+        let list = "Sink Input #42\n\tDriver: protocol-native.c\n\tSink: 1\n\tCorked: no\n\tMute: yes\n\tVolume: front-left: 65536 / 40% / -20.00 dB,   front-right: 65536 / 40% / -20.00 dB\n\t        balance 0.00\n\tProperties:\n\t\tmedia.name = \"Night Drive\"\n\t\tapplication.name = \"VLC media player\"\n\t\tapplication.icon_name = \"vlc\"\nSink Input #43\n\tSink: 0\n\tMute: no\n\tVolume: front-left: 90000 / 137% / 1.00 dB\n\tProperties:\n\t\tmedia.name = \"Track\"\n\t\tapplication.icon_name = \"bad icon; rm\"\n";
+        let found = parse_programs(list);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].index, 42);
+        assert_eq!(found[0].name, "VLC media player");
+        assert_eq!(found[0].icon.as_deref(), Some("vlc"));
+        assert_eq!((found[0].volume, found[0].muted, found[0].sink), (40, true, Some(1)));
+        assert_eq!(found[1].name, "Track", "no application name: the track's name");
+        assert_eq!(found[1].icon, None, "an icon name with spaces is not looked up");
+        assert_eq!((found[1].volume, found[1].muted), (100, false), "above 100% is shown as 100%");
+    }
+
+    #[test]
+    fn the_level_of_a_program_is_read_from_its_first_channel() {
+        assert_eq!(percent_in("front-left: 0 / 0% / -inf dB"), Some(0));
+        assert_eq!(percent_in("nothing here"), None);
+        assert_eq!(icon_name("firefox"), Some("firefox".to_owned()));
+        assert_eq!(icon_name(""), None);
+        assert_eq!(plain("  a\nb  ", 10), "a b");
+        assert!(!word("--set"));
+        assert!(word("alsa_output.pci-0000.analog-stereo"));
     }
 
     #[test]
