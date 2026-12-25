@@ -68,13 +68,15 @@ _prepared = os.environ.get('ZVM_PREPARED') == '1'
 # the arguments the compositor gives its own shell (`--shell`, see shell_proc.rs) in the tests that take it
 SHELL_ARGS = '--config-dir /tmp/wmtest/conf --event-log /tmp/wmtest/events.log --apps-dir /tmp/wmtest/apps --ctl-fifo /tmp/wmtest/ctl'
 
-def session(run, env=(), shell=False):
+def session(run, env=(), shell=False, keep_choices=False):
     """A fresh compositor on console 3, running `run`; returns once its programs are on the screen. With `shell`, the
     compositor starts zohara-shell itself (test 99 and 102), with the test's config and control pipe made here first."""
     global _prepared
     sh('sudo systemctl stop zt 2>/dev/null')
     # a text size that an earlier test chose would move everything this one clicks
-    sh('rm -f ~/.local/state/zohara/text-size.toml; XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus '
+    # the accessibility choices of an earlier test (sticky keys, a magnifier) would stay on; test 118 keeps them itself
+    choices = '' if keep_choices else ' ~/.local/state/zohara/access.toml'
+    sh(f'rm -f ~/.local/state/zohara/text-size.toml{choices}; XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus '
        'gsettings reset org.gnome.desktop.interface text-scaling-factor 2>/dev/null; true')
     if not _prepared:
         prepare()
