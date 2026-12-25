@@ -1,0 +1,8 @@
+# Up while the Zohara session runs, and with it graphical-session.target, which may not be started by itself: the portal
+# service (file dialogs, light or dark, screen sharing) refuses to start without it. zohara-session-start starts it once
+# the services know the display, and stops it at the end.
+[Unit]
+Description=Zohara session
+BindsTo=graphical-session.target
+Wants=graphical-session-pre.target
+After=graphical-session-pre.target graphical-session.target

@@ -198,6 +198,10 @@ impl State {
         if !self.pending_run.is_empty() || self.x11.to_start() || self.x11.holds_programs() {
             return;
         }
+        // the portal service refuses a shell older than itself, and may have to be started again for screen sharing
+        if !self.share.settled(now) {
+            return;
+        }
         if self.shell.program.is_none() {
             eprintln!("zohara-session: no {SHELL} found; the shell is not started");
             self.shell.give_up();

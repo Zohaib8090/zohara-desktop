@@ -17,7 +17,9 @@ depends=('glibc' 'libgcc' 'libglvnd' 'libinput' 'libxkbcommon' 'mesa' 'pam' 'sea
     # choosing the sound output (pactl), the low-battery warning (notify-send)
     'libpulse' 'libnotify'
     # a screenshot also goes on the clipboard
-    'wl-clipboard')
+    'wl-clipboard'
+    # screen sharing in calls and OBS
+    'xdg-desktop-portal-wlr')
 makedepends=('cargo')
 optdepends=(
     'grim: Print Screen saves a picture (1.5 or later for Alt+Print, one window)'
@@ -54,6 +56,8 @@ package() {
     install -Dm644 "$root/packaging/zohara-lock.pam" "$pkgdir/etc/pam.d/zohara-lock"
     install -Dm644 "$root/packaging/zohara.desktop" "$pkgdir/usr/share/wayland-sessions/zohara.desktop"
     install -Dm644 "$root/packaging/zohara-portals.conf" "$pkgdir/usr/share/xdg-desktop-portal/zohara-portals.conf"
+    install -Dm644 "$root/packaging/share-portal.conf" "$pkgdir/usr/share/zohara/share-portal.conf"
+    install -Dm644 "$root/packaging/zohara-session.target" "$pkgdir/usr/lib/systemd/user/zohara-session.target"
     install -Dm644 "$root/compositor/SESSION.md" "$pkgdir/usr/share/doc/$pkgname/SESSION.md"
     install -Dm644 "$root/THIRD-PARTY-LICENSES.md" "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-LICENSES.md"
 }

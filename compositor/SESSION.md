@@ -919,12 +919,37 @@ click outside closes it. With no search, the emoji used in this session come fir
 rest in table order. The table is built in (`shell-model/src/emoji.rs`, about 150 emoji with English names); GTK's own
 emoji chooser is not used because it keeps its recent list on disk. Nothing of the picker is written anywhere.
 
+## Screen sharing
+
+A call or OBS asks to show the screen; a picker comes up with the screens and the windows (with small pictures), and the
+program gets the one that is chosen. Nothing is chosen beforehand, Share works a moment after the picker shows, and Escape,
+Cancel or a click beside it is a no. It asks every time: "remember this choice" of a program is not kept.
+
+* **Path:** program, `xdg-desktop-portal` (D-Bus), `xdg-desktop-portal-wlr`, compositor (`ext-image-copy-capture`), and the
+  pictures go to the program through PipeWire. The compositor starts `xdg-desktop-portal-wlr` itself (`--sharing`, given by
+  `zohara-session-start` when the compositor starts the shell), on a connection of its own, with the settings in
+  `/usr/share/zohara/share-portal.conf`; the person's own settings file for it is not read.
+* **Who decides:** that program runs `zohara-session --choose-share`, which asks the compositor (`share-pick` on the control
+  socket); the shell shows the picker and answers (`share-answer`). The answer is taken from the shell the compositor
+  started alone, only for what was offered, and is good for one share within a minute. A program that talks to
+  `xdg-desktop-portal-wlr` directly and names a screen itself gets no picture.
+* **What is sent:** at most 30 pictures a second, and only when something changed. A share waits while the screen is dark or
+  another console is in front, and goes on afterwards. Behind the lock a shared screen shows the lock screen; a shared
+  window sends nothing. A window is shared alone, also when covered, minimised or on another desktop, and the share takes
+  its new size when it has kept it for 0.3 s. It ends when the window closes or the screen goes.
+* Windows with `hide_from_capture` are not offered and are dark on a shared screen; the picker, the screenshot card and the
+  password dialog are left out of it.
+* `zohara-session.target` is up while the session runs: the portal service (1.21 and later) starts only in a graphical
+  session, file dialogs of the portals included.
+* Not there: pictures without a copy through memory (dma-buf), sharing a part of the screen or several things at once, the
+  pointer as a picture of its own, remote control, and a sign in the bar that something is shared.
+
 ## For programs and bars
 
 * Copy and paste, middle-click paste, drag and drop and clipboard tools work.
 * Programs set the pointer shape; the theme comes from `XCURSOR_THEME` (the login script takes it from Plasma's setting).
 * Games can lock or confine the pointer; this ends when the keyboard moves to another program.
-* Only the screenshot command (the keys above and the shell's delayed picture) may read the screen. `ZOHARA_ALLOW_CAPTURE=1` opens it to every program. The shell alone may read a window's picture for its taskbar thumbnails (see "Taskbar thumbnails").
+* Only the screenshot command (the keys above and the shell's delayed picture) may read the screen, and a program the person shares it with (see "Screen sharing"). `ZOHARA_ALLOW_CAPTURE=1` opens it to every program. The shell alone may read a window's picture for its taskbar thumbnails (see "Taskbar thumbnails").
 * Bars get the list of windows (`wlr-foreign-toplevel-management`, `ext-foreign-toplevel-list`). As on other
   compositors with these protocols, every program may use them and the clipboard tools' protocols.
 * Small protocols (Smithay's own modules): `xdg-foreign` v2 (a portal dialog is placed over its parent),

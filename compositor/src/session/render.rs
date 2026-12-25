@@ -167,6 +167,17 @@ where
     draw(renderer, state, output, with_pointer, true)
 }
 
+/// The pointer alone, for a program's picture of one window: `place` is where the window lies on the screens.
+#[cfg(feature = "drm")]
+pub fn pointer_in<R>(renderer: &mut R, state: &State, output: &Output, place: Rectangle<i32, Logical>, scale: f64, out: &mut Drawn<R>)
+where
+    R: rounded::Shade + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
+    let pixels = place.size.to_physical_precise_round(scale);
+    pointer::draw(renderer, state, &Screen { output, area: place, pixels, scale, capture: true }, out);
+}
+
 fn draw<R>(renderer: &mut R, state: &State, output: &Output, with_pointer: bool, capture: bool) -> Drawn<R>
 where
     R: rounded::Shade + ImportAll + ImportMem,

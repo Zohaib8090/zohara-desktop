@@ -546,7 +546,10 @@ fn main() {
         }
 
         // the pictures for the cards of the task buttons; without them the cards are not made
-        mgr.borrow_mut().set_thumbs(shell_parts::thumbs_bus::ThumbBus::start());
+        let pictures = shell_parts::thumbs_bus::ThumbBus::start();
+        mgr.borrow_mut().set_thumbs(pictures.clone());
+        // the picker for screen sharing, when the compositor asks for it
+        let share = shell_surface::SharePicker::new(app, &initial_preset.look, pictures, cb.clone());
 
         {
             let adapter_close = Rc::clone(&adapter);
@@ -661,6 +664,7 @@ fn main() {
             let emoji_u = Rc::clone(&emoji);
             let power_u = Rc::clone(&power);
             let shots_u = Rc::clone(&shots);
+            let share_u = Rc::clone(&share);
             let sounds_u = Rc::clone(&sounds_on);
             let notice_settings = notice_settings.clone();
             move |p: &Preset| {
@@ -669,6 +673,7 @@ fn main() {
                 quick_u.apply(&p.look, first_edge(p));
                 power_u.apply(&p.look, first_edge(p));
                 shots_u.apply(&p.look, first_edge(p));
+                share_u.apply(&p.look);
                 clips_u.apply(&p.look, first_edge(p));
                 emoji_u.apply(&p.look);
                 apps_u.set_gpu_preferences(p.gpu.apps.clone());
@@ -728,6 +733,7 @@ fn main() {
             let keyboard_keys = Rc::clone(&keyboard);
             let notices_keys = Rc::clone(&notices);
             let shots_keys = Rc::clone(&shots);
+            let share_keys = Rc::clone(&share);
             // whose word a screenshot's report is
             let compositor = shell_parts::guard::compositor_pid();
             let pick_adapter = Rc::clone(&adapter);
@@ -787,6 +793,24 @@ fn main() {
                         } else if let Some(log) = &log {
                             log("shot:refused");
                         }
+                        continue;
+                    }
+                    // which screen or window to share: from the compositor alone, as above
+                    if let Some(asked) = shell_model::share::Asked::from_line(line) {
+                        if sender.is_none() || sender != compositor {
+                            if let Some(log) = &log {
+                                log("share:refused");
+                            }
+                            continue;
+                        }
+                        // a menu that is open would hold the keyboard
+                        menu_keys.borrow().close();
+                        quick_keys.close();
+                        notices_keys.set_open(false);
+                        clips_keys.close();
+                        emoji_keys.close();
+                        power_keys.close();
+                        share_keys.tell(asked);
                         continue;
                     }
                     // a program of the taskbar, by its place (Super+Alt+N)

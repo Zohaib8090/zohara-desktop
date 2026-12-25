@@ -15,6 +15,7 @@ mod panel;
 pub mod power;
 pub mod quick;
 pub mod run;
+pub mod share;
 pub mod shot_card;
 
 pub use bar::{BarSurface, SurfaceEventCallback, SurfaceManager};
@@ -26,6 +27,7 @@ pub use osd::Osd;
 pub use osk::Keyboard;
 pub use power::PowerMenu;
 pub use quick::QuickSettings;
+pub use share::SharePicker;
 pub use shot_card::ShotCard;
 
 use gdk4_wayland::prelude::*;

@@ -5,7 +5,7 @@
 //! `layout next`, `stay-awake on` or `off` (our own shell alone when we started one; held while the asker runs),
 //! `text-scale 1.25` (the text size of quick settings), or an accessibility switch (`sticky-keys on`, `magnifier in`,
 //! `colour-filter next`, see `access::Change`), `tablet on`, `off`, `auto` or `toggle`. Those change what the keys and
-//! the settings change, nothing else. The
+//! the settings change, nothing else. `share-pick` and `share-answer` belong to screen sharing (`share.rs`). The
 //! compositor writes the night light state and whether
 //! the screen is locked back to files there (`on` or `off`), and the keyboard layout in use (`layout_text`), which the
 //! shell reads. Only programs of this person can reach the directory. The shell's side is `shell-services/src/control.rs`:
@@ -27,7 +27,7 @@ use smithay::{
     utils::IsAlive,
 };
 
-use crate::{access, shots, state::State, tablet, text_size, thumbs};
+use crate::{access, share, shots, state::State, tablet, text_size, thumbs};
 
 /// Windows listed as asking for attention, and the longest program id or title written. The shell caps the same way
 /// (`shell_model::marks`).
@@ -45,7 +45,7 @@ fn named(dir: &Path, name: &str, display: &OsStr) -> PathBuf {
     dir.join(file)
 }
 
-fn runtime_file(name: &str, display: &OsStr) -> Option<PathBuf> {
+pub(crate) fn runtime_file(name: &str, display: &OsStr) -> Option<PathBuf> {
     Some(named(Path::new(&std::env::var_os("XDG_RUNTIME_DIR")?), name, display))
 }
 
@@ -73,12 +73,22 @@ pub enum Request {
     Animations(bool),
     /// Tablet mode on, off, the other way, or as the settings and the lid switch say.
     Tablet(tablet::Ask),
+    /// The screen sharing program asks what to share: the picker is shown (`share`).
+    SharePick,
+    /// The picker's answer, by its number. Our own shell alone.
+    ShareAnswer(u64, Option<share::Target>),
 }
 
 /// A request line, or None when it is not one.
 pub fn parse(line: &str) -> Option<Request> {
     if let Some(rest) = line.trim_start().strip_prefix("peek ") {
         return thumbs::parse_peek(rest).map(Request::Peek);
+    }
+    if let Some(rest) = line.trim_start().strip_prefix("share-answer ") {
+        return share::parse_answer(rest).map(|(serial, chosen)| Request::ShareAnswer(serial, chosen));
+    }
+    if line.trim() == "share-pick" {
+        return Some(Request::SharePick);
     }
     if let Some(change) = access::Change::parse(line) {
         return Some(Request::Access(change));
@@ -175,6 +185,8 @@ impl State {
                     }
                     // who asks is part of it: it is held only while that process runs
                     Some(Request::StayAwake(on)) => state.stay_awake(on, sender),
+                    Some(Request::SharePick) => state.share_pick(sender),
+                    Some(Request::ShareAnswer(serial, chosen)) => state.share_answer(sender, serial, chosen),
                     Some(request) => state.control(request),
                     None => eprintln!("control: a request was not understood"),
                 }
@@ -218,7 +230,7 @@ impl State {
             }
             Request::Tablet(ask) => self.tablet.ask(ask),
             // taken where the sender is known (`listen_control`)
-            Request::StayAwake(_) => {}
+            Request::StayAwake(_) | Request::SharePick | Request::ShareAnswer(..) => {}
         }
     }
 
@@ -395,6 +407,16 @@ mod tests {
         assert_eq!(parse("screenshot 10\n"), Some(Request::Screenshot(10)));
         assert_eq!(parse("screenshot 5"), None, "not an offered delay");
         assert_eq!(parse("screenshot 3 now"), None, "one word too many");
+    }
+
+    #[test]
+    fn the_screen_sharing_requests_are_read() {
+        assert_eq!(parse("share-pick"), Some(Request::SharePick));
+        assert_eq!(parse("share-pick now"), None);
+        assert_eq!(parse("share-answer 2 none"), Some(Request::ShareAnswer(2, None)));
+        let screen = share::Target::Screen("eDP-1".to_owned());
+        assert_eq!(parse("share-answer 2 screen eDP-1\n"), Some(Request::ShareAnswer(2, Some(screen))));
+        assert_eq!(parse("share-answer 2"), None);
     }
 
     #[test]

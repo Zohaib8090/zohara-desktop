@@ -83,8 +83,11 @@ const CARD: &str = "zohara-screenshot";
 /// The layer-shell name of the administrator password dialog (`shell-surface/src/admin.rs`: the same there): a password
 /// is never in a picture.
 pub(crate) const ADMIN: &str = "zohara-admin";
+/// The layer-shell name of the picker for screen sharing (`shell-model/src/share.rs`: the same there): it shows small
+/// pictures of every window.
+const SHARE: &str = "zohara-share";
 /// The shell's surfaces that are left out of pictures.
-const LEFT_OUT: [&str; 2] = [CARD, ADMIN];
+const LEFT_OUT: [&str; 3] = [CARD, ADMIN, SHARE];
 
 /// Whether a shell surface is left out of pictures: only one of the shell we started, while it runs. Any program can
 /// give its surface that name, and must not be able to keep a window out of the person's pictures with it.
@@ -261,10 +264,10 @@ impl State {
     }
 
     /// Sends the running shell a line. Sent by this process itself: the shell takes a report of a picture from nobody
-    /// else. Never waits for a shell that does not read.
-    fn tell_shell(&self, line: &[u8]) {
-        let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else { return };
-        let Some(display) = Path::new(&self.socket_name).file_name() else { return };
+    /// else. Never waits for a shell that does not read. False when it was not sent.
+    pub(crate) fn tell_shell(&self, line: &[u8]) -> bool {
+        let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else { return false };
+        let Some(display) = Path::new(&self.socket_name).file_name() else { return false };
         let mut name = std::ffi::OsString::from("zohara-shell-");
         name.push(display);
         name.push(".sock");
@@ -272,9 +275,10 @@ impl State {
             socket.set_nonblocking(true)?;
             socket.send_to(line, Path::new(&runtime).join(name))
         });
-        if let Err(e) = sent {
-            eprintln!("zohara-session: the shell was not told of a screenshot: {e}");
+        if let Err(e) = &sent {
+            eprintln!("zohara-session: the shell was not told: {e}");
         }
+        sent.is_ok()
     }
 
     /// Reads what the screenshot script says, and passes it on when it has said all.
@@ -407,6 +411,7 @@ mod tests {
         assert!(!left_out(CARD, Some(8), None), "no shell of our own, or it has stopped: nothing is left out");
         assert!(!left_out(CARD, None, None));
         assert!(left_out(ADMIN, Some(7), Some(7)), "the administrator dialog is left out too");
+        assert!(left_out(SHARE, Some(7), Some(7)), "the picker for screen sharing is left out too");
         assert!(!left_out(ADMIN, Some(8), Some(7)), "another program that took the dialog's name");
         assert!(!left_out("zohara-notifications", Some(7), Some(7)));
         assert!(!left_out("zohara-notifications", Some(7), Some(7)));

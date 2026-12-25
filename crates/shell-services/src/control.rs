@@ -222,6 +222,12 @@ pub fn screenshot_after(seconds: u8) -> bool {
     send(&format!("screenshot {seconds}"))
 }
 
+/// Answers the compositor's picker for screen sharing (`shell_model::share::answer_line`). It takes this from the shell it
+/// started and from nothing else. False when it cannot be told.
+pub fn share_answer(serial: u64, chosen: Option<&shell_model::share::Source>) -> bool {
+    send(&shell_model::share::answer_line(serial, chosen))
+}
+
 /// Asks the compositor to minimise every window, or to bring them back (what Super+D does). False when it cannot be told.
 pub fn show_desktop() -> bool {
     send("show-desktop toggle")
