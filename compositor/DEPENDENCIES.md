@@ -19,4 +19,5 @@ Every external crate added to `compositor/` must be listed here with its name, v
 | `zune-jpeg` | `0.5` | `MIT OR Apache-2.0 OR Zlib` | Reading a JPEG wallpaper (`session` feature) |
 | `smithay-drm-extras` | git rev `840be4e6db402d2c3d92e624955e805a68604454` | `MIT` | Connector scanning for the real-screen backend (`drm` feature) |
 | `zbus` | `5` | `MIT` | Talking to `logind` over D-Bus: suspend, and the lock before sleep (`session` feature) |
+| `png`, `zune-jpeg`, `zbus` in `zohara-lock` | as above | as above | The lock screen's wallpaper (the compositor's own reader) and its media buttons (MPRIS); no new crate |
 | `tracing` | `0.1` | `MIT` | Dev only: the GPU tests read what Smithay logs about copying between cards |

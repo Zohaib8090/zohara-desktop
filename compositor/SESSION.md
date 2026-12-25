@@ -34,7 +34,7 @@ starting (or has no screen or terminal), the script starts Plasma instead, so no
 | Super+P | Opens or closes the displays panel: This screen only, Mirror, Extend, Second screen only (see "Displays panel"); a shortcut you can move with `displays` |
 | Super+E | Your home folder, in the file manager |
 | Super+R | A box to type a command in (Enter runs it, Escape closes) |
-| Super+Space | The next keyboard layout, going round (the layouts of `[keyboard] layout`); nothing with one layout. An xkb option that also takes Super+Space (`grp:win_space_toggle`) would switch twice |
+| Super+Space | The next keyboard layout, going round (the layouts of `[keyboard] layout`); nothing with one layout. Also on the lock screen. An xkb option that also takes Super+Space (`grp:win_space_toggle`) would switch twice |
 | Super+D | Show the desktop (minimise everything); again brings it back |
 | Super+Shift+Left, Super+Shift+Right | Move the window to the next screen |
 | Super+drag | Left button moves a window from anywhere on it; right button resizes it from the nearest corner |
@@ -49,6 +49,9 @@ starting (or has no screen or terminal), the script starts Plasma instead, so no
 | Super+F | Full screen, or back |
 | Super+Z | Opens or closes the snap layouts panel for the window in use (`snap-layouts` in `[shortcuts]`); see "Snap layouts" |
 | Volume, mute and microphone keys | Change the sound and show the level (`wpctl`), also on the lock screen |
+| Play, pause, next, previous and stop keys | The player that plays (MPRIS) does it, and a notice says its title and state; no title on the lock screen (`media-play-pause`, `media-pause`, `media-next`, `media-previous`, `media-stop` in `[shortcuts]`). Programs no longer see these keys |
+| Keyboard light keys | A third up or down, or off and on, with the level shown (`keyboard-light-up`, `-down`, `-toggle`), on a keyboard whose light the system offers |
+| Touchpad key | The touchpad off or on until the session ends, with a notice (`touchpad-toggle`, `touchpad-on`, `touchpad-off`); nothing without a touchpad |
 | Brightness keys | Change the screen's light and show it (through `logind`), also on the lock screen |
 | Super+Shift+S | Drag a rectangle, with the pointer or a finger, and only that part is saved and put on the clipboard. Escape or another button gives up |
 | Alt+F4, Super+Q | Close the window |
@@ -359,7 +362,7 @@ lit. The overview is drawn over the windows and the wallpaper, under the bars an
 * Code: `frame/overview.rs` (the grid, the strip and the mark are pure functions with unit tests; the rest is the State's
   methods), `render/desktop.rs` draws it, `input.rs` takes the keys and clicks, `Action::Overview` in `config.rs`.
   Test 98 (`vm/tests/98-overview.py`) and test 103 (`vm/tests/103-overview-more.py`, minimised cards, the full-screen opening,
-  the leaving animation) are written; 103 is not run yet.
+  the leaving animation) are written; 103 passes in the VM.
 
 ## Snap layouts (Super+Z, the maximise button, a drag to the top)
 
@@ -681,7 +684,7 @@ takes the next keyboard layout, the Shape key and Hide. Backspace and the arrows
   on the keyboard still closes the menu.
 * **Locked.** It is not shown while the screen is locked, and it is hidden when the lock starts.
 * Not there: AltGr (so the third symbols of a layout cannot be typed), a long press, more than one key repeating at a time
-  (a second one held stops the first), and a keyboard on the lock screen. A full-screen window is not moved or made
+  (a second one held stops the first), and the lock screen's keyboard (that one is in `zohara-lock`). A full-screen window is not moved or made
   smaller: the keyboard lies over its bottom.
 * Not tested: nothing has been run in the VM yet. `tests/116-screen-keyboard.py` checks show, hide, focus kept, typing
   with a finger, Shift, Backspace held, and the lock.
@@ -708,15 +711,89 @@ settings tile work with all three.
   keys is logged (the debug line of where a finger lands is left out too). The keys themselves can be seen, as any
   keyboard can. A program that changes a field to a password while it is in focus, without enabling it again, is not
   noticed: Smithay does not pass that on.
-* **The lock screen** has no keyboard. The lock program is its own: it would need to show keys of its own (it has the
-  password field already), as the compositor passes no virtual keys and no text field while locked.
+* **The lock screen** has a keyboard of its own, in `zohara-lock` (see Lock screen, step 2). The shell's keyboard stays
+  off there, and the compositor still passes no virtual keys and no text field while locked.
 * **Shapes.** The Shape key goes round wide (the whole width), floating (a small one at the bottom-right corner, two fifths
   of the screen between 480 and 640 pixels, which lies over the windows and takes no room) and split (two halves with a gap
   in the middle, for the thumbs). The choice is kept in `$XDG_STATE_HOME/zohara/keyboard-shape.txt`
-  (`shell-services/src/osk_shape.rs`). The floating keyboard cannot be dragged.
+  (`shell-services/src/osk_shape.rs`). The floating keyboard is dragged by the handle along its top, with a finger or the
+  pointer; its place (from the right and bottom edges, kept on the screen) is in `keyboard-place.txt` beside the shape.
+* **AltGr.** Where the layout's right Alt is AltGr (`ISO_Level3_Shift`, as in German or French) the row of modifiers has an
+  AltGr key, for one key at a time; the labels show the third level while it is held. US English has none.
 * Not tested: nothing run in the VM. `tests/117-screen-keyboard-auto.py` checks the finger in the field, the press picture,
   a real key taking it away, a tap bringing it back, the closed field, and a password field. Not checked by it: `never` and
   `always`, and the shapes.
+
+## Lock screen, settings and step 1
+
+Settings of `zohara-lock` in `compositor.toml`:
+
+```
+[lock]
+message = ""              # a line of your own; only its first 120 characters are shown, as one line
+media = "controls"        # a playing program's buttons: "controls", "full" (with title and artist) or "off"
+notifications = "count"   # "count" (how many came in while locked), "programs" (their names with counts) or "off"
+power = true              # the power button; false takes it off the screen
+```
+
+The compositor writes them, with whether animations are on and which wallpaper is chosen, to
+`$XDG_RUNTIME_DIR/zohara-lock-settings-<display>` (`session/lock_settings.rs`, read by both sides), so a lock program
+started by anyone (Super+L, before a sleep, the shell's Lock entry) reads the same. It is read as the lock starts: a
+change shows at the next lock. A lock program that the compositor starts gets no `WAYLAND_DISPLAY`; the display's name
+for these files is in `ZOHARA_LOCK_DISPLAY`.
+
+* **Wallpaper.** The desktop's (`[appearance] wallpaper`, else `ZOHARA_WALLPAPER`; a Plasma folder too), made small,
+  blurred and darkened to 45 per cent. It is read with the desktop's own limits (`session/picture.rs`) in a thread after
+  the screen was asked to lock; until then, and for a missing, huge or broken picture, the plain background.
+* **Corner** (top right): "Network: connected" or "not connected" (a real device with a link in `/sys/class/net`; no name
+  of a network is read) and the battery with "charging", read every 5 seconds in a thread. The keyboard layout's name is
+  there too; with more than one layout it is a button, and a click or a tap takes the next one. Super+Space (or your
+  `next-layout` key) works on the lock screen as well. It asks the compositor through `zohara-control-<display>`.
+* **Caps Lock** is named under the field. **A wrong password** shakes the field for under half a second, not when
+  animations are off.
+* **Your line** is above the clock; on a short screen, or with the keyboard open, in the top-left corner.
+* **Media** (MPRIS): Previous, Play or Pause, Next at the bottom, only while a program plays or pauses. A thread of its
+  own asks the session bus with a limit of half a second a call; presses that a hung player does not take are dropped.
+  `full` adds title and artist (not while the keyboard is open, or where there is no room). Any program of yours can offer
+  itself as a player, and anyone at the locked screen can press the buttons: `off` takes them away.
+* Not there: right-to-left text is not shaped or turned round (your line and titles in Urdu or Arabic read wrong), and
+  nothing shows the battery or network with a picture. VM test `119-lock-extras.py` is written and has not been run; the
+  shake and the real MPRIS players are not covered by it.
+
+## Lock screen, step 2
+
+Three more things, all on the lock screen only.
+
+* **Notifications.** The shell counts the notifications of programs that come in while the screen is locked (a new one,
+  not an update of one) and writes the count, or the names with their counts, to `$XDG_RUNTIME_DIR/zohara-lock-notes-<display>`
+  (mode 0600, put in place whole). The file holds no text of any notification. A name is cleaned of control characters
+  and cut at 40 characters; at most 8 names are kept. The compositor writes the mode to `zohara-lock-notifications-<display>`
+  each round it changes, and the shell reads it at each count. The shell clears the count at the unlock (not at the lock,
+  so that a notification that comes in the lock's first second is kept). `zohara-lock` reads the file each second and shows
+  a line under the status: "3 notifications while locked", or "3 while locked: Mail 2, Chat 1". Notifications that replace
+  one of their own (a progress bar) are not counted. Shell-made notifications (the screenshot card) are not counted.
+* **Keyboard.** A button in the bottom-left corner (Keyboard) shows and hides it. A finger on the password field shows it
+  too; a mouse click on the field does not. Keys: the letters page, the numbers and signs page (ABC and 123), Shift (one
+  key, a second tap locks it, a third lets it go), Backspace, Space, Enter and Hide. Letters are those of the layout in
+  use (the compositor's keymap, read by the lock program), shifted by Shift and Caps Lock; a dead key types its own sign. No key shows a press, and nothing about the keys is
+  logged. The keys go straight into the password entry: Enter checks the password as the real Enter does. Escape,
+  Tab, the arrows, Ctrl, Alt, Super, the layout and the shape keys are not on it. Backspace does not repeat when held.
+* **Power.** A Power button in the bottom-right corner opens Sleep, Restart and Shut down. Sleep goes at once; Restart
+  and Shut down ask again (Cancel leaves them; the confirming button is well away from where the choice was). They run `systemctl suspend`, `reboot` and `poweroff`, the commands
+  fixed in `compositor/lock/src/power.rs`; nothing else starts from the lock screen. With `[lock] power = false` the
+  button is not drawn.
+* **One layout** (`layout.rs`): the picture and a touch use the same places. With the keyboard open the block of clock and
+  field moves up above it. Touches and mouse presses are in points and are multiplied by the screen's buffer scale.
+* **Sticky keys and the magnifier** (D92) work on the lock screen by reading the code: the accessibility filters run before
+  the keys reach the lock program (`input.rs`), and the magnifier's shortcuts are allowed while locked. Not checked in a VM
+  by test 120. **Mouse keys** are the exception to be aware of: they are on the lock screen too (by design, so the pointer
+  can reach the keys), so with `[accessibility] mouse_keys` on, the number pad moves the pointer there and does not type
+  the password. Type it on the row of digits, or turn mouse keys off.
+* **AltGr** is there (for one key) where the layout in use has a third level; the key `<` is on the page of signs.
+* **Not there:** keys for Esc, Tab, the arrows and the other modifiers, Backspace repeating when held, a keyboard that
+  can be dragged. Unit tests: `compositor/lock` (layout, keys, power, notes, draw), `shell-model`
+  (`lock_notes`), `notifications`, `shell-services`. VM test 120 (`compositor/vm/tests/120-lock-keyboard.py`) passes;
+  it does not run Sleep, Restart or Shut down.
 
 ## X11 programs
 
@@ -761,8 +838,8 @@ screen by itself (it is locked before a sleep, see Suspend).
 Our own lock screen (`compositor/lock`): time, date, name and the password field on every screen. The password is
 checked by the system's login service (PAM, `/etc/pam.d/zohara-lock`, which uses `system-auth`, so too many wrong tries
 lock the account for a while as anywhere else). Without that file it refuses to lock rather than lock for ever.
-Escape or Ctrl+U empties the field. Its memory is closed to other programs and it leaves no core dump. Not there: an on-screen keyboard (a touch-only machine cannot unlock), a
-fingerprint reader, your lock screen picture from Plasma.
+Escape or Ctrl+U empties the field. Its memory is closed to other programs and it leaves no core dump. Not there: a
+fingerprint reader, your lock screen picture from Plasma. The extras are in step 1 and step 2 below.
 
 ## One text size (D82)
 
@@ -782,7 +859,7 @@ When the choice goes the key is put back to 1, but only if the shell set it (not
 `$XDG_STATE_HOME/zohara/text-size.shell`, so also after a new start). The shell's own CSS gives its font sizes in points,
 which GTK scales (it does not scale px sizes), and its bars grow thicker above 1. GTK 4 reads that key; Qt programs follow KDE's own font settings and X11 programs follow XSETTINGS, so neither follows this.
 Not tested: the shell's own text at 2 on a real screen, the look of the bar, the panels, the title
-bar and the overview at 2, the slider's clicks. VM test 105 is written (`compositor/vm/tests/105-text-size.py`) and not run.
+bar and the overview at 2, the slider's clicks. VM test 105 is written (`compositor/vm/tests/105-text-size.py`) and passes.
 
 ## Window switcher
 
@@ -956,8 +1033,8 @@ VM tests 87 and 88 pass. `ZOHARA_SNOOZE_SECONDS` shortens the hour for them.
 * **Settings for each program:** the gear on a card, or a right click on it: Pop-ups, Sound, Priority (comes through do not disturb). Kept in `$XDG_STATE_HOME/zohara/notification-programs.txt`
   (or `~/.local/state/zohara/`): `name<TAB>flags`, four `1`/`0` in that order. At most 192 KiB and 500 programs, written
   whole, a bad line ignored. A program chooses its own name, so these settings are no security boundary between programs.
-* **The lock screen:** today nothing of the shell is on the screen while it is locked, and `zohara-lock` shows no
-  notifications. The file's lock screen flag (no switch for it yet) and `hide_when_locked` decide what the shell draws meanwhile, so that no text is
+* **The lock screen:** nothing of the shell is drawn while it is locked. `zohara-lock` shows counts or program names as
+  `[lock] notifications` says, never text (see Lock screen, step 2). The file's lock screen flag (no switch for it yet) and `hide_when_locked` decide what the shell draws meanwhile, so that no text is
   there should that change.
 * **Do not disturb by itself:** while the window in use is full screen, and by the schedule. In the preset:
   `[notifications] quiet_from = "22:00"`, `quiet_to = "07:00"` (both or neither), `quiet_fullscreen = true` (default).
@@ -1381,7 +1458,7 @@ Control socket (`zohara-control-$WAYLAND_DISPLAY`, one request a datagram): `sti
 `colour-filter off`, `animations on`). `animations on|off` is a socket word too. Any program of the person can write the socket, as it can the settings file.
 
 The decisions are in `session/access.rs` (unit tested: what the keyboard is told for each real key), the work in
-`session/keys_help.rs`; `input.rs` `physical_key` comes before `keyboard_key`. VM test 112 (written, not run).
+`session/keys_help.rs`; `input.rs` `physical_key` comes before `keyboard_key`. VM test 112 (passes).
 
 ## Accessibility: magnifier
 
@@ -1488,7 +1565,7 @@ so none of its checks is known to pass.
   (`document-edit-symbolic`, the Edit page). The battery text and the camera and settings buttons on the right keep their places.
 * **Tiles**: the panel draws the shown tiles in the order kept in `$XDG_STATE_HOME/zohara/quick-tiles.txt` (or the same under
   `~/.local/state`), four to a row. A line is a tile's name (`wifi`, `bluetooth`, `power`, `quiet`, `airplane`, `night-light`,
-  `stay-awake`, `battery-saver`, `text-size`); a `-` before it hides the tile. Unknown and repeated lines are skipped; a tile the
+  `stay-awake`, `battery-saver`, `text-size`, `keyboard`, `accessibility`, `tablet`); a `-` before it hides the tile. Unknown and repeated lines are skipped; a tile the
   file leaves out comes last in its default place; a file with no tile in it, or none readable, gives the default. At most 64
   lines and 4 KiB are read. The file is written only when the person changes a tile.
 * **Rows** are made by the place in the list (four shown tiles a row), not by what can be drawn: a tile with nothing to
@@ -1535,3 +1612,63 @@ Tests: unit tests in `shell-model` (`quick_tiles.rs`: default, rows, file readin
 generated password and UUID), `shell-parts` (`nm_bus.rs`: the D-Bus settings) and the compositor (`control.rs`,
 `idle.rs`: the request and who may make it). VM test 115 (`compositor/vm/tests/115-quick-more.py`: network page, Edit
 page, the three tiles, on pretend radios). NOT RUN: test 115 has not been run in a virtual machine.
+
+## Administrator password dialog (polkit agent, D96, step 1)
+
+- The shell the compositor started (`--pictures-on-stdin`) is polkit's authentication agent for the login session
+  (`XDG_SESSION_ID`, else this process with its start time). It exports `/org/zohara/shell/polkit/agent` and answers only
+  calls from polkit's own unique name. Code: `crates/shell-parts/src/polkit_bus.rs` (bus, helper session),
+  `crates/shell-model/src/polkit.rs` (rules, bounds, queue), `crates/shell-surface/src/admin.rs` (dialog),
+  `bins/zohara-shell/src/admin_agent.rs` (wiring).
+- The password is checked only by polkit's helper: first the socket `/run/polkit/agent-helper.socket` (socket-activated
+  in this polkit, 128), else `/usr/lib/polkit-1/polkit-agent-helper-1 <user>`. The socket is written the user name line
+  and the cookie line; the started helper has the user as its argument and is written the cookie alone. The shell answers the helper's `PAM_PROMPT_ECHO_OFF` (password) and `PAM_PROMPT_ECHO_ON` (code) questions;
+  `SUCCESS` grants, `FAILURE` is a wrong password and the dialog asks again.
+- One request is on the screen; up to four wait (`MOST_WAITING`). A request is cancelled by Cancel, Escape ("Not now"),
+  CancelAuthentication from polkit, a dead polkit (its name goes away), or a locked screen (`cancel_all`, every 0.5 s).
+- Allow does nothing for 0.5 s after a request shows (`ALLOW_WAIT_MS`, a timer checked against a serial).
+- The dialog's layer namespace is `zohara-admin`. The compositor leaves it out of pictures and screenshots like the
+  screenshot card (`shots.rs`, `LEFT_OUT`), only when the client is the shell we started.
+- Session start (`packaging/zohara-session-start`) no longer starts polkit's own agent when the shell is started here.
+  The shell starts `/usr/lib/polkit-kde-authentication-agent-1` (or the gnome one) only if its registration is not
+  accepted after 10 s. The package keeps `polkit-kde-agent` as the dependency.
+- Keys: none new. Escape cancels the request on the screen; Enter in the field is Allow. Tab order is not tested.
+- Settings: none. The width of the card is a fixed 440 points (`CARD_WIDTH`), not in `ui-sizes` yet.
+- Password handling: the field's text is copied once into a byte vector, the field is emptied, the bytes go to the
+  helper's thread and are wiped after the write. The toolkit's own copy of the text is not wiped (a GTK limit).
+- Details shows "Asked by" (the program of the process polkit names), then `program`, `command_line` and the rest of
+  polkit's details by name; `polkit.*` keys are left out. Text that reverses the reading order is dropped.
+- While Allow waits, the field takes no text, so keys meant for another window are dropped.
+- While the dialog is on a screen it alone gets the keyboard: open program menus are closed, new ones are refused, and
+  no other shell or program surface takes the keys from it. Every change of focus goes through `give_keyboard`, which
+  refuses all but the dialog: a window that asks to be active (foreign-toplevel) is not told which keys are held.
+- While it is up, other programs' overlay surfaces are neither drawn nor touched (`barred_by_dialog`), so none can put
+  other words over it. Our shell's own (the on-screen keyboard) stay.
+- "Asked by" is the file the process runs; a process that hides it is "an unknown program". It can still be misled by a
+  program that starts another one in its place. A detail that is too long says so and keeps its end.
+- VM test: `compositor/vm/tests/121-admin-password.py` (passes). The order of the user and cookie lines was
+  checked against the real helper in the build container (no polkitd there, so no grant was tried).
+
+
+## Notices and tablet mode (D97, step 2)
+
+- **Notices** are cards on the screen in use (the window in use, else the pointer's screen); a new one replaces the one
+  shown. Desktop name, Caps Lock, Num Lock, keyboard layout, microphone off or on, keyboard light, touchpad and media.
+  Each has a switch in `[notices]` of `compositor.toml` (`desktop`, `caps_lock`, `num_lock`, `layout`, `microphone`,
+  `keyboard_light`, `touchpad`, `media`; all true). Volume and the screen's light have none. No notice at the start of the
+  session. A title is the player's own text: one line, at most 80 characters, left out on the lock screen.
+- **Tablet mode**: `[tablet] mode = "auto"` (libinput's SW_TABLET_MODE switch), `"on"` or `"off"`. The control socket
+  takes `tablet on`, `off`, `auto` and `toggle`; what is asked stands until the switch moves or the setting changes. The
+  "Tablet" tile of quick settings is drawn when there is a touchscreen (or the mode is on).
+- In tablet mode new normal windows open maximised (not dialogs, not windows of a fixed size), title bars are at least 44
+  points with 32-point buttons, and the taskbar's and quick settings' buttons at least 48 pixels. When it ends, the windows
+  it maximised go back to a size of their own; windows the person maximised stay.
+- The on-screen keyboard comes for a touched field as `[keyboard] on_screen = "auto"` already does.
+- The built-in keyboard and touchpad are set aside by libinput itself while the switch says folded, never by `on` alone.
+  A device libinput does not take for built in (an external one) keeps working.
+- A finger held on a taskbar button opens its menu; on a start menu entry it pins or unpins, as a right click does. The
+  desktop has no icons of its own, so there is nothing to hold there.
+- Code: `compositor/src/session/tablet.rs`, `frame.rs` (`for_touch`), `bins/zohara-shell/src/tablet_css.rs`, `system.rs`.
+- Tests: unit tests (compositor, shell). VM test 122 (`compositor/vm/tests/122-notices-tablet.py`) is written and NOT
+  RUN. The virtual touchscreen of the tests now draws the Tablet tile as the third of the second row: a test that clicks a
+  tile of that row by place may need its number changed.
