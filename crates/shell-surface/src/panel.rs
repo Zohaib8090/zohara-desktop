@@ -18,6 +18,7 @@ pub fn css(look: &LookConfig, name: &str) -> String {
          box.zohara-{name}-card button {{ background: rgba(127, 127, 127, 0.16); color: inherit; \
            border-color: transparent; box-shadow: none; border-radius: 8px; }} \
          box.zohara-{name}-card button:hover {{ background: rgba(127, 127, 127, 0.32); }} \
+         box.zohara-{name}-card button:disabled, box.zohara-{name}-card entry:disabled {{ opacity: 0.45; }} \
          box.zohara-{name}-card button.on {{ background: {accent}; color: #ffffff; }} \
          box.zohara-{name}-card entry {{ background: rgba(127, 127, 127, 0.16); color: inherit; }}",
         accent = look.accent
@@ -54,4 +55,21 @@ pub fn window(app: &Application, name: &str) -> ApplicationWindow {
     win.set_keyboard_mode(KeyboardMode::OnDemand);
     win.add_css_class(&format!("zohara-{name}"));
     win
+}
+
+/// For the tests: the mapped widgets under `from` whose names start with `prefix`, each as `name=x,y,width,height` in
+/// the window's points.
+pub fn places(from: &gtk4::Widget, window: &gtk4::Widget, prefix: &str, found: &mut Vec<String>) {
+    let mut child = from.first_child();
+    while let Some(widget) = child {
+        let name = widget.widget_name();
+        if name.starts_with(prefix)
+            && widget.is_mapped()
+            && let Some(b) = widget.compute_bounds(window)
+        {
+            found.push(format!("{name}={:.0},{:.0},{:.0},{:.0}", b.x(), b.y(), b.width(), b.height()));
+        }
+        places(&widget, window, prefix, found);
+        child = widget.next_sibling();
+    }
 }
