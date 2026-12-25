@@ -1397,6 +1397,22 @@ This stops the easy ways, not a determined program of the same person.
   container (a timed first commit, 30 fifo commits, a timed frame, a destroyed subsurface with a timed commit), and
   part of VM test 101. The release at a page flip is in `drm.rs` and has only unit tests.
 * Not tested: any real program with fifo or commit timing (Vulkan programs, mpv), frame times on a real screen.
+* **Frame timing** (`wp-presentation-time` version 2, Smithay): a program asks when its picture was shown. The requests of
+  the surfaces in a picture travel with it to the screen and are answered at the page flip with the card's own time and
+  count (`vsync`, `hw_clock`, `hw_completion`; also `zero_copy` when the program's own buffer was on the screen). A card
+  that gives no time (some virtual ones) is answered with the time of the event and `vsync` only. When nothing changed on
+  the screen there is no flip: the answer is the time now, the last count and no flags. A window across two screens is
+  answered by the one with most of it, a mirrored window by its own screen. Covered or hidden: no answer until the next
+  commit discards the request. In a window on another desktop (`--nested`) the answer is the time now, no flags, no rate.
+  Code: `compositor/src/session/frame_timing.rs` (unit tests), `drm.rs` (`draw`, `frame_shown`).
+* **Explicit sync** (`linux-drm-syncobj-v1`, Smithay): offered when the main card draws in hardware and its kernel driver
+  can signal a file (`explicit sync: offered` in the log). A commit whose drawing is not finished is held until the card
+  says so, and a program's picture is given back only when no frame on its way to a screen still reads it. The points
+  are kernel objects, so a program that draws on NVIDIA is waited for by a session on Intel. A destroyed surface lets
+  its commits go. `ZOHARA_NO_EXPLICIT_SYNC=1` leaves it out, to compare. Code: `compositor/src/session/explicit_sync.rs`
+  (unit tests); `gpu-tests.sh` has two tests of a timeline shared by the two cards (`ONLY=explicit_sync gpu-tests.sh`).
+* VM tests 153 (frame timing) and 154 (explicit sync, needs `ZVM_GL=1`) are written and NOT RUN. Not tested: the two GPU
+  tests, any real program (mpv, a Vulkan game, a GL program on NVIDIA), and whether NVIDIA flicker is gone.
 * **Screen power** (`wlr-output-power-management-v1`, written by hand in `compositor/src/session/output_power.rs`, as
   `output_management.rs` is): any program of the session may ask, not one through the X11 satellite (`wlopm --off HDMI-A-1`). A screen it turns off goes dark at once
   (`screen_power_named` in `drm.rs`) and stays dark until a key, a pointer movement or touch (`wake_program_offs`), or

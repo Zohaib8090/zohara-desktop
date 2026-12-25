@@ -41,6 +41,7 @@ use smithay::{
         xdg_toplevel_icon::XdgToplevelIconManager,
         fifo::FifoManagerState,
         commit_timing::CommitTimingManagerState,
+        presentation::PresentationState,
         xdg_activation::{XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData},
     },
 };
@@ -78,6 +79,7 @@ pub struct Protocols {
     _icons: XdgToplevelIconManager,
     _fifo: FifoManagerState,
     _commit_timing: CommitTimingManagerState,
+    _presentation: PresentationState,
     keyboard_inhibit: KeyboardShortcutsInhibitState,
     /// The programs that asked to have the shortcuts left alone; only the one in use gets them.
     inhibitors: Vec<KeyboardShortcutsInhibitor>,
@@ -117,6 +119,7 @@ impl Protocols {
             _icons: crate::toplevel_icon::manager(dh),
             _fifo: FifoManagerState::new::<State>(dh),
             _commit_timing: CommitTimingManagerState::new::<State>(dh),
+            _presentation: PresentationState::new::<State>(dh, crate::frame_timing::CLOCK),
             keyboard_inhibit: KeyboardShortcutsInhibitState::new::<State>(dh),
             inhibitors: Vec::new(),
             given_back: None,

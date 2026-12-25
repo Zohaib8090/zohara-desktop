@@ -41,6 +41,7 @@ build() {
 
 check() {
     cd "$startdir/../../compositor"
+    CARGO_TARGET_DIR="$srcdir/target" cargo check --release --locked --features nested --bin zohara-session
     CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked --no-fail-fast --features drm --bin zohara-session
     CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked --no-fail-fast -p zohara-lock -p zohara-lock-sys
     cd "$startdir/../.."
