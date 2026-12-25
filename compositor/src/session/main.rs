@@ -6,6 +6,7 @@
 //! Every `--run` command is started inside the compositor once it is ready.
 
 mod access;
+mod access_memory;
 mod keys_help;
 mod locate;
 mod magnify;
@@ -31,6 +32,8 @@ mod hover;
 mod idle;
 mod input;
 mod key_hints;
+mod keyboard_room;
+mod text_field;
 mod edid;
 mod input_method;
 mod keymove;

@@ -61,6 +61,7 @@
 //! repeat_rate = 25               # per second
 //! repeat_delay = 200             # milliseconds
 //! num_lock = true                # Num Lock when the session starts; left out: as it is
+//! on_screen = "auto"            # the on-screen keyboard by itself: auto (a touch screen and a finger), always, or never
 //!
 //! [touchpad]
 //! tap = true
@@ -189,6 +190,8 @@ pub enum Action {
     StartMenu,
     /// The quick settings of the shell's corner.
     QuickSettings,
+    /// The accessibility page of quick settings (Super+Ctrl+A).
+    Accessibility,
     PowerMenu,
     /// The list of notifications.
     Notifications,
@@ -220,6 +223,8 @@ pub enum Action {
     MagnifyReset,
     /// The colour filter of the whole screen goes to the next one (Super+Alt+c by default); after the last, none.
     ColourFilter,
+    /// The on-screen keyboard is shown, or hidden if it is shown (Super+Ctrl+O by default).
+    OnScreenKeyboard,
 }
 
 impl Action {
@@ -294,6 +299,7 @@ impl Action {
             "brightness-up" => Self::BrightnessUp,
             "brightness-down" => Self::BrightnessDown,
             "quick-settings" => Self::QuickSettings,
+            "accessibility" => Self::Accessibility,
             "power-menu" => Self::PowerMenu,
             "notifications" => Self::Notifications,
             "clipboard" => Self::Clipboard,
@@ -309,6 +315,7 @@ impl Action {
             "magnify-out" => Self::MagnifyOut,
             "magnify-reset" => Self::MagnifyReset,
             "colour-filter" => Self::ColourFilter,
+            "on-screen-keyboard" => Self::OnScreenKeyboard,
             _ => return taskbar_named(name),
         })
     }
@@ -367,6 +374,7 @@ const USUAL: &[(Action, &str)] = &[
     (Action::BrightnessUp, "XF86MonBrightnessUp"),
     (Action::BrightnessDown, "XF86MonBrightnessDown"),
     (Action::QuickSettings, "Super+A"),
+    (Action::Accessibility, "Super+Ctrl+A"),
     (Action::PowerMenu, "Super+X"),
     (Action::Notifications, "Super+Shift+N"),
     (Action::Clipboard, "Super+V"),
@@ -396,6 +404,7 @@ const USUAL: &[(Action, &str)] = &[
     (Action::MagnifyOut, "Super+KP_Subtract"),
     (Action::MagnifyReset, "Super+0"),
     (Action::ColourFilter, "Super+Alt+c"),
+    (Action::OnScreenKeyboard, "Super+Ctrl+O"),
 ];
 
 /// A key with the modifiers that go with it.
@@ -548,11 +557,13 @@ pub struct Keyboard {
     pub repeat_delay: i32,
     /// Num Lock at the start of the session. None: as it is.
     pub num_lock: Option<bool>,
+    /// When the on-screen keyboard comes by itself: `auto`, `always` or `never`.
+    pub on_screen: String,
 }
 
 impl Default for Keyboard {
     fn default() -> Self {
-        Self { layout: String::new(), variant: String::new(), options: String::new(), repeat_rate: 25, repeat_delay: 200, num_lock: None }
+        Self { layout: String::new(), variant: String::new(), options: String::new(), repeat_rate: 25, repeat_delay: 200, num_lock: None, on_screen: "auto".into() }
     }
 }
 
@@ -944,6 +955,9 @@ impl Config {
         if !(0..=100).contains(&file.keyboard.repeat_rate) || !(100..=2000).contains(&file.keyboard.repeat_delay) {
             return Err("keyboard.repeat_rate must be 0 to 100 and repeat_delay 100 to 2000".into());
         }
+        if !matches!(file.keyboard.on_screen.as_str(), "auto" | "always" | "never") {
+            return Err("keyboard.on_screen is \"auto\", \"always\" or \"never\"".into());
+        }
         for (name, p) in [("touchpad", &file.touchpad), ("mouse", &file.mouse)] {
             if !(-1.0..=1.0).contains(&p.speed) {
                 return Err(format!("{name}.speed must be between -1 and 1"));
@@ -1166,6 +1180,16 @@ mod tests {
     }
 
     #[test]
+    fn the_accessibility_page_has_its_key_and_can_be_moved() {
+        let c = Config::default();
+        assert_eq!(c.action_for(&mods(true, false, false, true), Keysym::a), Some(Action::Accessibility));
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::a), Some(Action::QuickSettings), "Super+A stays");
+        let moved = Config::from_text("[shortcuts]\naccessibility = \"Super+Ctrl+U\"\n").unwrap();
+        assert_eq!(moved.action_for(&mods(true, false, false, true), Keysym::u), Some(Action::Accessibility));
+        assert_eq!(moved.action_for(&mods(true, false, false, true), Keysym::a), None);
+    }
+
+    #[test]
     fn quick_settings_has_its_key_and_can_be_moved() {
         let c = Config::default();
         assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::a), Some(Action::QuickSettings));
@@ -1239,6 +1263,17 @@ mod tests {
         assert_eq!(moved.action_for(&mods(false, false, true, true), Keysym::v), Some(Action::Clipboard));
         assert_eq!(moved.action_for(&mods(false, false, false, true), Keysym::v), None);
         assert!(Config::from_text("[shortcuts]\nclipboard = \"Super+Nothing\"\n").is_err());
+    }
+
+    #[test]
+    fn the_on_screen_keyboard_is_super_control_o_and_can_be_moved() {
+        let c = Config::default();
+        assert_eq!(c.action_for(&mods(true, false, false, true), Keysym::o), Some(Action::OnScreenKeyboard));
+        assert_eq!(c.action_for(&mods(false, false, false, true), Keysym::o), None);
+        assert_eq!(Action::named("on-screen-keyboard"), Some(Action::OnScreenKeyboard));
+        let moved = Config::from_text("[shortcuts]\non-screen-keyboard = \"Super+Alt+K\"\n").unwrap();
+        assert_eq!(moved.action_for(&mods(false, true, false, true), Keysym::k), Some(Action::OnScreenKeyboard));
+        assert_eq!(moved.action_for(&mods(true, false, false, true), Keysym::o), None);
     }
 
     #[test]
@@ -1354,6 +1389,14 @@ mod tests {
     fn suspend_times_are_read() {
         let p = Config::from_text("[power]\nsuspend_after = 1800\nsuspend_after_on_battery = 0\nsuspend_on_lid_close = false\n").unwrap().power;
         assert_eq!((p.suspend_after, p.suspend_after_on_battery, p.suspend_on_lid_close, p.screen_off_after), (1800, 0, false, 600));
+    }
+
+    #[test]
+    fn the_on_screen_keyboard_comes_by_itself_only_as_auto_always_or_never() {
+        assert_eq!(Config::default().keyboard.on_screen, "auto");
+        assert!(Config::from_text("[keyboard]\non_screen = \"never\"\n").is_ok());
+        assert_eq!(Config::from_text("[keyboard]\non_screen = \"always\"\n").unwrap().keyboard.on_screen, "always");
+        assert!(Config::from_text("[keyboard]\non_screen = \"sometimes\"\n").is_err());
     }
 
     #[test]

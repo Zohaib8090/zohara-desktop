@@ -30,6 +30,7 @@ use smithay::{
     backend::input::InputTime,
     utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial},
     wayland::{
+        text_input::TextInputSeat,
         buffer::BufferHandler,
         compositor::{
             CompositorClientState, CompositorHandler, CompositorState, get_parent, get_role, is_sync_subsurface, with_states,
@@ -82,6 +83,9 @@ pub struct ClientState {
     /// The shell the compositor started itself (`shell_proc`): only its connection may ask for the pictures of windows
     /// (thumbnails). Set when that connection is made, never by a program's file or name.
     pub shell: std::sync::atomic::AtomicBool,
+    /// The shell's keyboard connection (its standard output, `shell_proc`): the only one that may send keys (virtual
+    /// keyboard, for the on-screen keyboard). Set when that connection is made, never by a program's file or name.
+    pub keys: std::sync::atomic::AtomicBool,
     /// When the program that connected was started (see `unresponsive`).
     pub born: std::sync::OnceLock<u64>,
 }
@@ -192,6 +196,8 @@ pub struct State {
     pub magnifier: crate::magnify::Magnifier,
     /// What `[accessibility]` says now, with what the control socket switched since (`access.rs`).
     pub access: crate::access::Access,
+    /// Animations as the page chose them (`access_memory.rs`); None: the settings file's `animations` says.
+    pub animations_hand: Option<bool>,
     /// The filters on the keys of real keyboards, and mouse keys.
     pub keys: crate::access::Gate,
     pub mouse_keys: crate::access::MouseKeys,
@@ -259,6 +265,10 @@ pub struct State {
     pub pending_run: Vec<String>,
     /// The shell the compositor starts itself (`--shell`), and its child while it runs (see `shell_proc`).
     pub shell: crate::shell_proc::ShellRun,
+    /// The window the on-screen keyboard moved up (`keyboard_room`).
+    pub room: crate::keyboard_room::Room,
+    /// The text field in focus and the last input, for the on-screen keyboard to come by itself (`text_field`).
+    pub text_input: crate::text_field::Tracker,
     /// The window the taskbar's thumbnail is peeked at: the others are seen through (see `thumbs`).
     pub peek: Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
     /// The menu of a window's title bar, when it is open.
@@ -326,6 +336,9 @@ impl State {
 
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
+        // Smithay drops what a program says about its text fields unless an input method runs or the compositor stands
+        // in for one: the on-screen keyboard needs to hear of the fields (`text_field`)
+        seat.text_input().set_compositor_input_method(true);
         seat.add_keyboard(Default::default(), 200, 25)?;
         seat.add_pointer();
         seat.add_touch();
@@ -358,6 +371,7 @@ impl State {
             layout_written: None,
             text_hand: None,
             text_written: None,
+            text_input: Default::default(),
             attention_written: None,
             locked_written: None,
             awake_written: None,
@@ -387,6 +401,7 @@ impl State {
             locate: Default::default(),
             pointer_shake: Default::default(),
             access: Default::default(),
+            animations_hand: None,
             keys: Default::default(),
             mouse_keys: Default::default(),
             mouse_timer: false,
@@ -431,6 +446,7 @@ impl State {
             children: Vec::new(),
             pending_run: Vec::new(),
             shell: Default::default(),
+            room: Default::default(),
             peek: None,
             window_menu: None,
             ending: Default::default(),
@@ -521,7 +537,9 @@ impl State {
         self.sync_lock_file();
         self.sync_awake_file();
         self.sync_layout_file();
+        self.sync_keyboard_room();
         self.sync_text_file();
+        self.sync_text_input_file();
         self.sync_access_file();
         self.sync_attention_file();
         // `focus_changed` is not told when the keyboard goes to nobody
@@ -791,6 +809,7 @@ impl SeatHandler for State {
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         protocols::selection_follows_focus(&self.display_handle, seat, focused);
+        self.note_told_text_inputs();
         // the keyboard is locked here: it must not be asked where it is
         self.refresh_shortcut_inhibitors(focused);
         // the magnifier looks at the middle of a window that got the keyboard, or back at the pointer when it is on that

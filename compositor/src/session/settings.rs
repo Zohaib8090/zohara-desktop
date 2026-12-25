@@ -26,6 +26,7 @@ impl State {
     pub fn watch_settings(&mut self) {
         self.read_settings();
         self.recall_text_size();
+        self.recall_access();
         #[cfg(feature = "drm")]
         self.recall_screens();
         self.start_num_lock();
@@ -56,9 +57,15 @@ impl State {
                 if config.accessibility.colour_filter != self.config.accessibility.colour_filter {
                     self.colour_filter.set(config.accessibility.colour_filter);
                 }
+                // a changed settings file says what animations are, and the page's choice gives way
+                if (config.appearance.animations != Some(false)) != (self.config.appearance.animations != Some(false)) {
+                    self.animations_hand = None;
+                }
                 let before = std::mem::replace(&mut self.config, config);
                 self.access.follow(&before.accessibility, &self.config.accessibility);
                 self.access_switched();
+                // a choice the file now overrules is not kept for the next start either
+                self.settle_access();
                 // open windows that a rule now hides are hidden at once
                 self.mark_hidden_from_capture();
                 self.apply_settings();
