@@ -20,6 +20,8 @@ starting (or has no screen or terminal), the script starts Plasma instead, so no
 | Super+M | Minimise |
 | Super+A | Opens or closes quick settings in the corner (`zohara-shell --toggle quick-settings`); a shortcut you can move with `quick-settings` |
 | Super+W | Opens or closes the overview: the windows of this desktop, on each screen, as a grid of live pictures under a strip of the desktops (`overview` in `[shortcuts]`); see "Overview" |
+| Super+plus, Super+minus, Super+0 | The magnifier: larger, smaller, off (see "Accessibility: magnifier"); `magnify-in`, `magnify-out`, `magnify-reset` in `[shortcuts]` |
+| Super+Alt+C | The next colour filter of the whole screen; `colour-filter` in `[shortcuts]` |
 | Super+Shift+Escape | Force close: the pointer becomes a cross; a click on a window ends it as Force quit does (asked to stop, killed if it stays); Escape or a right click gives up; `force-close` in `[shortcuts]`; see "Window feel" |
 | Super+X | Opens or closes the power menu by the bar (`zohara-shell --toggle power-menu`); a shortcut you can move with `power-menu` |
 | Caps Lock, Num Lock | When one changes, a short notice says "Caps Lock on" or "Num Lock off" (`zohara-shell --notice`). Not on the lock screen |
@@ -166,7 +168,7 @@ The corner's pictures (`status.rs`), added in the taskbar-corner feature:
   and the tooltip gives the percentage. Wired is still the cable picture.
 * **VPN** (`network-vpn-symbolic`) when a VPN or WireGuard connection is up (`nmcli connection show --active`).
 * **Airplane** (`airplane-mode-symbolic`) while the shell's own airplane record is kept (the tile's state).
-* **Moon** (`weather-clear-night-symbolic`) while do not disturb is on, with the number of kept notifications beside it
+* **Moon** (`weather-clear-night-symbolic`) while do not disturb is on, "auto" beside it when it came on by itself, and the number of kept notifications
   (only when there are some). Read every two seconds, like the other pictures.
 * **Sound**: a scroll over the sound picture changes the volume by one step (`wpctl`), a middle click mutes it. Both run
   off the main thread and the picture follows on the next two-second tick. A wheel notch is one step; a touchpad
@@ -779,8 +781,8 @@ emoji chooser is not used because it keeps its recent list on disk. Nothing of t
 * Bars get the list of windows (`wlr-foreign-toplevel-management`, `ext-foreign-toplevel-list`). As on other
   compositors with these protocols, every program may use them and the clipboard tools' protocols.
 * Small protocols (Smithay's own modules): `xdg-foreign` v2 (a portal dialog is placed over its parent),
-  `single-pixel-buffer`, `pointer-gestures` (swipe, pinch and hold go to the pointer's program; the compositor has no
-  gesture of its own yet), `content-type` and `alpha-modifier` (the alpha is applied by Smithay's renderer), and
+  `single-pixel-buffer`, `pointer-gestures` (pinches, holds and the swipes that are not the compositor's go to the
+  pointer's program; see "Gestures"), `content-type` and `alpha-modifier` (the alpha is applied by Smithay's renderer), and
   `xdg-dialog` (the modal hint is accepted and recorded, but the parent does not yet stop taking the keyboard).
 * `keyboard-shortcuts-inhibit`: a program may switch the shortcuts off, but only while it has the keyboard, only if
   `x11::may_use` allows it, and never on the lock screen. Ctrl+Alt (quit and console keys) and the lock shortcut
@@ -875,6 +877,36 @@ real sound, pw-play and paplay.
   which the compositor writes; under another compositor there is no such file.
 
 VM tests 87 and 88 pass. `ZOHARA_SNOOZE_SECONDS` shortens the hour for them.
+
+### Smarter notifications
+
+* **Groups:** the list puts a program's notifications under one heading (icon and name once), newest first, with Show or
+  Hide and Clear. At most three pop-ups of one program are on the screen and four in all; a button "N more" opens the
+  list.
+* **Settings for each program:** the gear on a card, or a right click on it: Pop-ups, Sound, Priority (comes through do not disturb). Kept in `$XDG_STATE_HOME/zohara/notification-programs.txt`
+  (or `~/.local/state/zohara/`): `name<TAB>flags`, four `1`/`0` in that order. At most 192 KiB and 500 programs, written
+  whole, a bad line ignored. A program chooses its own name, so these settings are no security boundary between programs.
+* **The lock screen:** today nothing of the shell is on the screen while it is locked, and `zohara-lock` shows no
+  notifications. The file's lock screen flag (no switch for it yet) and `hide_when_locked` decide what the shell draws meanwhile, so that no text is
+  there should that change.
+* **Do not disturb by itself:** while the window in use is full screen, and by the schedule. In the preset:
+  `[notifications] quiet_from = "22:00"`, `quiet_to = "07:00"` (both or neither), `quiet_fullscreen = true` (default).
+  Critical ones and priority programs come through, with their sound. The taskbar moon then says "auto". Switched **on**
+  by hand it stays on until it is switched off by hand. Switched **off** by hand during an automatic quiet time, it stays
+  off until that time ends.
+* **Progress:** the `value` hint (0 to 100) draws a bar. A replacement with a value keeps its place and pop-up time (a
+  different `expire_timeout` is taken), makes no sound, and only the words and the bar change on the screen; one that has
+  just become critical pops up again.
+* **Reply:** the `inline-reply` action gives a text box (at most 500 characters) and sends `NotificationReplied(id, text)`
+  to the sender. The pop-up takes the keyboard only when the box is clicked: the compositor does not focus our shell's
+  surface named `zohara-notifications` as it appears, and the shell gives the keyboard back after a click elsewhere on
+  a pop-up, after sending, and when the box goes. What is typed belongs to the sender that asked: a card taken over by
+  another connection starts empty. A sender that leaves the bus takes its box with it (`notify-send` without waiting).
+  Never on the lock screen. Escape gives the box up.
+* **Also:** `action-icons` draws buttons as theme icons; `transient` ones that do not pop up are not kept; `replaces_id`
+  works only for the same connection or the same program name.
+
+VM test 111 (`compositor/vm/tests/111-notifications-more.py`) is written and has not been run.
 
 ## Sums in the start menu
 
@@ -1217,3 +1249,179 @@ in a pointer resize. NOT RUN either. 109 also checks raise_delay (by which windo
 after a rest) and no_border (on the terminal `foot`). Not covered by 109: the dim of a frame we draw (no test program
 with our frame can open a modal dialog), the ring's picture, the lists of a minimised parent. Not covered by either: a dialog's flash, keyboard resizes with Shift, `show_size_moving` and a force close by finger.
 
+## Gestures (D89)
+
+| Gesture | What it does (default) |
+|---|---|
+| Three or four fingers sideways on the touchpad | The desktops follow the fingers; past half the screen or with a quick flick the next one stays, else they spring back. A soft stop at the first and last |
+| Three or four fingers up | The overview opens with the fingers; down closes it |
+| Three or four fingers down, overview closed | Shows the desktop (again: the windows come back) |
+| Swipe in from the bottom edge of a touchscreen | Start menu |
+| Swipe in from the right edge | Notification list |
+| Swipe in from the left edge | Overview |
+| Swipe in from the top edge | Nothing |
+
+* `[gestures]` in `compositor.toml`: `enabled = true`; `natural = true` (false: the desktops move against the fingers,
+  sideways only); `swipe_3_left_right` (`"desktops"`, `"none"` or an action's name), `swipe_3_up`, `swipe_3_down`,
+  `edge_left`, `edge_right`, `edge_top`, `edge_bottom` (`"none"`, `"start-menu"` or an action's name as in `[shortcuts]`);
+  `swipe_4_*` are as three fingers unless set. A bad value or key is named in the log and left out.
+* Who gets a swipe is decided when the fingers come down, by their number, and holds to the end. Three or four fingers with
+  something bound are ours; all `"none"`, or `enabled = false`, gives them to the program. Pinches, holds and other numbers
+  are always the program's. Also the program's: swipes while locked, during a drag, with a menu or a panel of ours open, or
+  when the program has asked for every shortcut.
+* A key, a click, a touch, an unplugged input device, a lock, a console switch, or a change of desktop, desktop count or
+  screens ends a swipe of ours: things go back and the rest of the swipe does nothing.
+* While the desktops follow the fingers their windows look as at rest (title, buttons, round corners), also a full-screen
+  one, and so do those that slide away by the clock afterwards.
+* A second touchpad swiping while one is in hand does nothing, from its first event to its last.
+* `animations = false`: nothing follows; the change happens when the fingers lift (60 units of movement or a flick).
+* Edge swipes: a finger that comes down within 8 points of an outer edge (not one shared with another screen) that has an
+  action is held back from the program. Going 48 points inwards, more than along the edge, makes it ours and the program
+  never hears of it. In a corner the way it goes picks the edge (on the diagonal: the bottom or top one). Going along or
+  outwards, lifting (a tap, given at once), a second finger, or not having moved 6 points inwards after 120 ms gives the
+  whole touch to the program; one that is on its way in but not there after 300 ms too. So a long press at the very edge
+  starts 120 ms late. Not while locked, not over a full-screen window, not with a menu or a panel of ours open.
+
+Tests: unit tests in `gestures.rs`, `gesture_hands.rs` and `frame/overview.rs`. VM test 110
+(`compositor/vm/tests/110-gestures.py`, devices in `vm/guest/pads.py` and `finger.py`). NOT RUN: test 110 has not been run
+in a virtual machine, so none of its checks is known to pass.
+
+## Accessibility: keyboard help
+
+`[accessibility]` in `compositor.toml`, all off by default: `sticky_keys`, `slow_keys` (`slow_delay_ms`, 300),
+`bounce_keys` (`bounce_delay_ms`, 500), `mouse_keys` (`mouse_speed`, 6). Values are clamped (delays 20 to 2000 ms, speed
+1 to 64); bad ones are named on stderr. They act on real keyboards (not an on-screen one), for programs, for the
+desktop's shortcuts and on the lock screen. Filters in this order: bounce, slow, sticky.
+
+* **Sticky keys**: Shift, Ctrl, Alt or Super tapped stays down for the next key or click; tapped again it is locked; a
+  third tap lets it go. No time limit between taps. Two modifier keys held together latch nothing, and nor does one held
+  while another key or the mouse is used. A tapped Super opens no start menu until it is let go (the third tap). The
+  shell shows "Held: Shift, Ctrl (locked)" for a moment when this changes, never while locked. Locking the screen or
+  going to another console lets everything go.
+* **Slow keys**: a key counts once it has been held for the delay; let go sooner it is nothing.
+* **Bounce keys**: the same key again within the delay after it was let go is ignored.
+* **Mouse keys**: number pad 1 to 9 move the pointer (held: after 150 ms it goes on, faster and faster up to 8 times), 5
+  clicks, `/` `*` `-` choose the left, middle or right button, 0 holds it down, `.` lets it go. With Num Lock on or off.
+  A pad key that is a shortcut with the modifiers held (Super+KP_Add) stays the shortcut.
+
+Control socket (`zohara-control-$WAYLAND_DISPLAY`, one request a datagram): `sticky-keys on|off|toggle`, the same for
+`slow-keys`, `bounce-keys`, `mouse-keys`, `locate-pointer`, `shake-pointer`; `magnifier in|out|off`;
+`colour-filter NAME|next`. A switch so chosen stays until the settings file says something new about it. The state is in
+`$XDG_RUNTIME_DIR/zohara-access-$WAYLAND_DISPLAY` (a line each: `sticky-keys off`, ..., `magnifier 0`,
+`colour-filter off`). Any program of the person can write the socket, as it can the settings file. There is no quick
+settings tile yet.
+
+The decisions are in `session/access.rs` (unit tested: what the keyboard is told for each real key), the work in
+`session/keys_help.rs`; `input.rs` `physical_key` comes before `keyboard_key`. VM test 112 (written, not run).
+
+## Accessibility: magnifier
+
+Super+plus (Super+equal, Super+Shift+equal, Super+KP_Add) makes the screen larger, Super+minus (or Super+KP_Subtract)
+smaller, Super+0 turns it off. Eight steps up to 8 times. Actions `magnify-in`, `magnify-out`, `magnify-reset` in
+`[shortcuts]`; they close no menu or overview, and work on the lock screen.
+
+* **One screen** is magnified: the one the view is on (the pointer's, or the focused window's).
+* **Proportional view**: the point the view is aimed at is drawn where it would be without the magnifier. So the pointer
+  is drawn where it is on the screen, every corner can be reached, and tablets and absolute mice do not drift. Clicks
+  land on what is under the pointer; a finger is mapped through the view. The pointer is followed at once.
+* The view goes to the middle of a window that gets the keyboard by a key or by itself (back to the pointer when the
+  pointer is on that window); not after a click or a touch.
+* Steps and jumps to a window glide; at once with `[accessibility] magnifier_smooth = false` or
+  `[appearance] animations = false`.
+* Screenshots and recordings are never magnified.
+* Limit: the touch screen's edge swipes are judged on the mapped point, so they need the view to be at that edge.
+
+The decisions are in `session/magnify.rs` (unit tested). The drawing is `render.rs` (`draw` wraps `parts`; each part is
+turned into its `Zoom*` variant, a `render/zoom.rs` `Zoomed` wrapper around `RescaleRenderElement`).
+
+## Accessibility: find the pointer
+
+Both are off unless set in `[accessibility]`.
+
+* `locate_pointer = true`: Ctrl pressed and let go alone draws a ring that closes in on the pointer over 0.7 s (with
+  animations off it stands still at its final size). A hidden pointer is shown again.
+* `shake_pointer = true`: shaking the pointer (the swings of `shake.rs`) draws it up to 4 times as large, until 1.2 s
+  after the last shake. A drag (a grab or a held button) is never counted, so the window shake of D55 to D61 stays its own.
+
+Neither on a locked screen; the ring is in no capture. Decisions in `session/locate.rs` (unit tested).
+
+## Accessibility: colour filters
+
+`[accessibility] colour_filter = "off"` (or invert, grey, protanopia, deuteranopia, tritanopia); Super+Alt+c goes through
+them, the first press after off is invert, and after tritanopia it is off again. The file's choice applies again when the
+file changes (`settings.rs`). The decisions and matrices are in `session/colour.rs` (unit tested). The pass is
+`render/filter.rs`: the screen is drawn into an offscreen picture kept for each screen (only what changed is drawn again,
+and an unchanged screen is not shown anew), which is drawn through a shader that applies the 3x4 matrix per pixel. The
+lock screen is filtered too; screenshots are not. Used in `drm.rs` `draw` and `nested.rs`. The colour blindness matrices
+are approximations (severity 1, applied without linearising). Not checked on any GPU: the shader and the offscreen
+picture's orientation are unverified. Untested too: two graphics cards (the offscreen picture is drawn on the rendering
+card alone, without the multi-card renderer's copies for a buffer of the other card).
+## Sound page (quick settings, second round, step 1)
+
+* A chevron (`go-next-symbolic`) beside the volume slider opens the **sound page**: back, then **Programs**, **Output**,
+  **Microphone**. Nothing new is bound to a key or set in `compositor.toml`.
+* **Programs**: each stream from `pactl list sink-inputs` (at most 64) with its icon (the program's `application.icon_name`,
+  only letters, digits, `-`, `_`, `.`; else a generic sound icon), its name (`application.name`, else the track's
+  `media.name`, cut to 80 characters), a choice of output when there is more than one (a drop-down; the stream is moved
+  by the output's number; the drop-down is on its own line), a mute button and its level (`set-sink-input-volume`, `set-sink-input-mute`).
+* **Output** and **Microphone**: a button for each device, the one in use marked; under each, set in, its ports
+  (`set-sink-port`, `set-source-port`) when it has more than one. Ports come from the `Ports:` block of `pactl list`; a
+  port's name may have spaces (`[Out] Speaker`).
+* **Live**: while the page is open, once a second the program and device names, numbers and ports are read again, and the
+  page is drawn again only when they change. A level is not part of that check, so a level changed by another program shows
+  when the page is next drawn.
+* **Names are hostile text**: names are cut and stripped of control characters (`shell_services::system::plain`), a device
+  or port name that starts with `-` or has a space is not passed to `pactl`, and a stream number is only a number.
+* **Volume notice**: a volume key's OSD card names the output the volume is of, under the bar (from the default output's
+  description, cut to 80 characters). The line the key sends is `osd volume PERCENT MUTED NAME`.
+* Not done: the taskbar's sound tooltip still says only `Volume N%`; the page's levels do not follow a change made elsewhere
+  until it is drawn again.
+
+Tests: unit tests in `shell-services` (`system.rs`: ports, programs, hostile names), `shell-surface` (`quick.rs`: the
+redraw key) and `zohara-shell` (`system.rs`: the notice's line). VM test 114 (`compositor/vm/tests/114-sound-page.py`,
+two null outputs and a generated tone from pw-play and paplay). NOT RUN: test 114 has not been run in a virtual machine,
+so none of its checks is known to pass.
+
+## Network page, Edit page and more tiles (quick settings, second round, step 2)
+
+* **Foot row**: two buttons at its left end, a network icon (`network-wireless-symbolic`, the network page) and a pencil
+  (`document-edit-symbolic`, the Edit page). The battery text and the camera and settings buttons on the right keep their places.
+* **Tiles**: the panel draws the shown tiles in the order kept in `$XDG_STATE_HOME/zohara/quick-tiles.txt` (or the same under
+  `~/.local/state`), four to a row. A line is a tile's name (`wifi`, `bluetooth`, `power`, `quiet`, `airplane`, `night-light`,
+  `stay-awake`, `battery-saver`, `text-size`); a `-` before it hides the tile. Unknown and repeated lines are skipped; a tile the
+  file leaves out comes last in its default place; a file with no tile in it, or none readable, gives the default. At most 64
+  lines and 4 KiB are read. The file is written only when the person changes a tile.
+* **Rows** are made by the place in the list (four shown tiles a row), not by what can be drawn: a tile with nothing to
+  show leaves its row short, so on a computer without Bluetooth the second row stays the second row.
+* The panel scrolls when it is taller than the screen (many programs or VPNs, large text).
+* **Default**: the panel is as it was (Wi-Fi, Bluetooth, power mode, Quiet; Airplane and Night light). Stay awake, Battery
+  saver and Text size start hidden, so no tile of the default panel moves and tests 43, 86 and 100 keep their places.
+* **Edit page**: each tile has a tick to show it, a row that can be dragged onto another row, and Up and Down buttons. On a
+  focused row, Alt+Up and Alt+Down move it. Back returns to the main panel.
+* **Network page**: every Wi-Fi network the scan has seen (strength, lock). The one in use has Disconnect and Forget; Forget
+  asks first. Both find the saved connections by the network they join and act on them by UUID (a connection's name need
+  not be the network's, and a VPN may have the same name). A row for another network joins it (the same password question as
+  before). **Hidden network**: a name of up to 32 characters and an optional WPA password; the connection is saved over
+  D-Bus and brought up, and taken away again when that fails. **VPN**: VPN and WireGuard connections of NetworkManager, On or Off (`connection up uuid` or `down uuid`). **Hotspot**: one connection named `Zohara hotspot` (not started at boot); its name is the network name. It is WPA2 with AES only.
+  Its password is read only when the person presses Show password, and hidden again when the page is drawn anew.
+* **Making a hotspot** asks for a name (default `Zohara`) and a password, which is made at random and hidden until the field's
+  eye is pressed. The connection is saved over D-Bus (`AddConnection`, `shell-parts/src/nm_bus.rs`) and brought up with
+  `nmcli connection up uuid`: no password is on a command line, and nothing of it is logged. A closed panel keeps no typed
+  or shown password.
+* **Stay awake**: the tile sends `stay-awake on` or `off` to the compositor's control socket. While held, no screen is
+  switched off and there is no idle suspend (not while the screen is locked). The compositor takes it from its own shell
+  alone when it started one, drops it when that process ends, and writes `zohara-stay-awake-$WAYLAND_DISPLAY` (`on` or
+  `off`), which lights the tile. With no compositor to say so (under Plasma) the tile is not shown.
+* **Battery saver**: `powerprofilesctl set power-saver`, back to `balanced`. Only those two names are ever passed.
+* **Text size tile**: steps 100, 125, 150, 200 per cent, then 100 again, through the same control request as the slider.
+* Shortcuts: none new. Settings: none new in `compositor.toml`; the tile file is the only new file.
+* Not done or not checked: the Edit page's drag in a layer-shell panel has not been seen; a hotspot cannot be renamed or
+  removed from the panel; the icons `video-display-symbolic`,
+  `battery-low-symbolic` and `preferences-desktop-font-symbolic` are not checked on this theme; whether GTK's inhibitor
+  hotspots need a Wi-Fi device that can make an access point; an enterprise or WEP hidden network cannot be joined here.
+
+Tests: unit tests in `shell-model` (`quick_tiles.rs`: default, rows, file reading, moves, hiding, text steps),
+`shell-services` (`tiles.rs`: a missing file; `network.rs`: VPN lines, Wi-Fi connections by UUID, password rules,
+generated password and UUID), `shell-parts` (`nm_bus.rs`: the D-Bus settings) and the compositor (`control.rs`,
+`idle.rs`: the request and who may make it). VM test 115 (`compositor/vm/tests/115-quick-more.py`: network page, Edit
+page, the three tiles, on pretend radios). NOT RUN: test 115 has not been run in a virtual machine.
