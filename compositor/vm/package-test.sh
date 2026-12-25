@@ -20,7 +20,7 @@ out=$($V ssh 'sleep 3; pgrep -a -x zohara-shell; grep -i "zohara-shell\|not a la
 out=$($V ssh 'test -x /usr/bin/zohara-lock && test -f /etc/pam.d/zohara-lock && echo ok'); [ "$out" = ok ]; check $? "the lock screen and its password rules are there" "$out"
 # a session that cannot start must not leave a black screen: Plasma comes up instead
 $V ssh 'sudo cp /usr/bin/zohara-session /tmp/zohara-session.real; sudo rm /usr/bin/zohara-session; printf "#!/bin/sh\nexit 1\n" | sudo tee /usr/bin/zohara-session >/dev/null; sudo chmod 755 /usr/bin/zohara-session'
-login zohara; sleep 15; shot 150b-fallback
+login zohara; $V ssh 'for i in $(seq 60); do pgrep -x plasmashell >/dev/null && break; sleep 1; done; sleep 5'; shot 150b-fallback
 out=$($V ssh 'pgrep -a -x plasmashell | head -1; tail -2 ~/.local/state/zohara/session.log'); case "$out" in *plasmashell*"starting Plasma instead"*) r=0 ;; *) r=1 ;; esac; check $r "a session that fails as it starts gives Plasma instead" "$out"
 $V ssh 'sudo install -m755 /tmp/zohara-session.real /usr/bin/zohara-session'
 out=$($V ssh 'sudo pacman -R --noconfirm zohara-compositor 2>&1; echo "exit=$?"; ls /usr/bin/zohara-session* /usr/bin/zohara-shell /usr/bin/zohara-lock /usr/share/wayland-sessions/zohara.desktop 2>/dev/null'); case "$out" in *exit=0*) r=0 ;; *) r=1 ;; esac; check $r "the package is removed" "$out"
