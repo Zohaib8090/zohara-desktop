@@ -18,7 +18,7 @@ use smithay::{
         },
         drm::{
             DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType,
-            compositor::FrameFlags,
+            compositor::{FrameFlags, PrimaryPlaneElement},
             exporter::gbm::GbmFramebufferExporter,
             output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements},
         },
@@ -1540,6 +1540,13 @@ fn draw(b: &mut DrmBackend, state: &State, node: DrmNode, crtc: crtc::Handle) ->
     if result.is_empty {
         // nothing changed since the last picture: if that one was already made while locked, the screen shows it
         return Some(Ok(false));
+    }
+    // a card that cannot be told to wait for the drawing (software drawing, old drivers) would show a half drawn picture
+    if result.needs_sync()
+        && let PrimaryPlaneElement::Swapchain(ref drawn) = result.primary_element
+    {
+        // a signal can cut the wait short; a few tries only, for a card that has failed never answers
+        let _ = (0..8).any(|_| drawn.sync.wait().is_ok());
     }
     let queued = screen.queue_frame(()).map(|()| true).map_err(|e| format!("could not show the picture: {e}"));
     if queued.is_ok() && state.lock.locked {
