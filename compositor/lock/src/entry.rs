@@ -83,6 +83,11 @@ impl Entry {
         self.typed.characters()
     }
 
+    /// The password's bytes, as they are typed: borrowed, never copied (the eye shows them).
+    pub fn password(&self) -> &[u8] {
+        self.typed.bytes()
+    }
+
     /// A key. Returns the password when it is to be checked now.
     pub fn key(&mut self, key: Key<'_>) -> Option<Secret> {
         // while a password is being checked, or after the right one, keys do nothing

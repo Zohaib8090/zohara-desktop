@@ -32,6 +32,7 @@ pub struct Pressed {
     pub text: String,
     pub ctrl: bool,
     pub logo: bool,
+    pub alt: bool,
 }
 
 /// What was typed is part of a password: it is wiped, not just freed.
@@ -112,7 +113,7 @@ impl Keyboard {
         let sym = state.key_get_one_sym(code);
         let mut text = state.key_get_utf8(code);
         let on = |name| state.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
-        let (ctrl, logo) = (on(xkb::MOD_NAME_CTRL), on(xkb::MOD_NAME_LOGO));
+        let (ctrl, logo, alt) = (on(xkb::MOD_NAME_CTRL), on(xkb::MOD_NAME_LOGO), on(xkb::MOD_NAME_ALT));
         if let Some(compose) = self.compose.as_mut() {
             if compose.feed(sym) == xkb::compose::FeedResult::Accepted {
                 match compose.status() {
@@ -129,7 +130,7 @@ impl Keyboard {
                 }
             }
         }
-        Some(Pressed { sym, text, ctrl, logo })
+        Some(Pressed { sym, text, ctrl, logo, alt })
     }
 
     fn repeats(&self, key: u32) -> bool {
@@ -176,7 +177,10 @@ impl Dispatch2<WlKeyboard, App> for Keys {
                 KeyState::Pressed => {
                     if let Some(pressed) = app.keyboard.read(key) {
                         app.press(&pressed);
-                        app.start_repeating(key, pressed);
+                        // Alt+F8 turns the eye on or off once a press: held, it must not flicker
+                        if !(pressed.alt && pressed.sym == xkb::Keysym::F8) {
+                            app.start_repeating(key, pressed);
+                        }
                     }
                 }
                 _ => {
@@ -197,7 +201,10 @@ impl Dispatch2<WlKeyboard, App> for Keys {
                 }
             }
             // another surface has the keyboard now: a held key's release will not come
-            wl_keyboard::Event::Leave { .. } => app.stop_repeating(),
+            wl_keyboard::Event::Leave { .. } => {
+                app.stop_repeating();
+                app.reveal_off();
+            }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
                 app.keyboard.rate = u32::try_from(rate).unwrap_or(0);
                 app.keyboard.delay = u32::try_from(delay).unwrap_or(400);

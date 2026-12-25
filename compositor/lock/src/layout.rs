@@ -9,6 +9,9 @@ use crate::{
     power::{Choice, Menu, Power},
 };
 
+/// The most dots the password field shows.
+pub const MOST_DOTS: usize = 28;
+
 /// A rectangle in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -16,6 +19,19 @@ pub struct Rect {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+}
+
+/// Where the dots of the password go: the left edge of the first and the width of one. They are centred in the field. With
+/// the eye offered they stay where they are, unless the row would reach it: then it is drawn closer, still centred, so
+/// that no dot is ever under the eye.
+pub fn dot_row(field: Rect, s: f32, count: usize, eye: Option<Rect>) -> (f32, f32) {
+    let middle = field.x + field.w / 2.0;
+    let mut step = (11.0 * s).min((field.w - 40.0 * s) / MOST_DOTS as f32);
+    if let Some(eye) = eye {
+        let room = (2.0 * (eye.x - 4.0 * s - middle)).max(0.0);
+        step = step.min(room / count.max(1) as f32);
+    }
+    (middle - step * count as f32 / 2.0, step)
 }
 
 impl Rect {
@@ -30,6 +46,8 @@ pub enum Target {
     Key(Act),
     /// The password field: a finger here brings the keyboard.
     Field,
+    /// The eye beside the typed password: held, it shows the characters (`reveal`).
+    Reveal,
     KeyboardButton,
     PowerButton,
     Choice(Choice),
@@ -51,6 +69,8 @@ pub struct Extras {
     /// A player whose buttons are offered, and whether it has a title to say.
     pub media: bool,
     pub title: bool,
+    /// The eye is offered: the setting is on and something is typed.
+    pub reveal: bool,
 }
 
 /// A line of text: centred on `middle`, its baseline at `baseline`, cut to `width`.
@@ -105,6 +125,8 @@ pub struct Layout {
     pub message: Option<Place>,
     pub media: Vec<(Control, Rect)>,
     pub title: Option<Place>,
+    /// The eye beside the password, inside the field at its right, when it is offered.
+    pub eye: Option<Rect>,
 }
 
 impl Layout {
@@ -119,6 +141,11 @@ impl Layout {
         let reserved = band_height.map_or(0.0, |h| BAR * s + h + 8.0 * s);
         let top = ((height - reserved - BLOCK * s) / 2.0).max(8.0 * s);
         let field = Rect { x: middle - 170.0 * s, y: top + 290.0 * s, w: 340.0 * s, h: 52.0 * s };
+        // at least 44 points square (`scale` is points to pixels), as tall as the field when that is taller
+        let eye = extras.reveal.then(|| {
+            let side = (44.0 * scale).max(field.h);
+            Rect { x: field.x + field.w - side - 4.0 * s, y: field.y + (field.h - side) / 2.0, w: side, h: side }
+        });
 
         let bottom = height - (EDGE + BUTTON_H) * s;
         let keyboard_button = Rect { x: EDGE * s, y: bottom, w: 150.0 * s, h: BUTTON_H * s };
@@ -148,6 +175,7 @@ impl Layout {
             message,
             media: Vec::new(),
             title: None,
+            eye,
         };
         if extras.media {
             out.media_row(width, bottom, keyboard.is_some(), extras.title);
@@ -245,6 +273,9 @@ impl Layout {
         if let Some((act, _)) = self.keys.iter().find(|(_, r)| r.contains(x, y)) {
             return Some(Target::Key(*act));
         }
+        if self.eye.is_some_and(|r| r.contains(x, y)) {
+            return Some(Target::Reveal);
+        }
         if self.field.contains(x, y) {
             return Some(Target::Field);
         }
@@ -341,7 +372,7 @@ mod tests {
         }
     }
 
-    const EVERYTHING: Extras = Extras { altgr: true, layouts: true, message: true, media: true, title: true };
+    const EVERYTHING: Extras = Extras { altgr: true, layouts: true, message: true, media: true, title: true, reveal: true };
 
     fn overlap(a: Rect, b: Rect) -> bool {
         a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
@@ -413,5 +444,59 @@ mod tests {
             let l = Layout::new(w, h, 1.0, Some(Page::Letters), &power(Menu::Closed), EVERYTHING);
             assert!(l.top + NOTES * l.s <= l.band.expect("a band").y, "{w}x{h}");
         }
+    }
+
+    #[test]
+    fn the_eye_is_inside_the_field_at_least_44_points_and_only_when_offered() {
+        let extras = Extras { reveal: true, ..Extras::default() };
+        for k in [1.0_f32, 2.0] {
+            let layout = Layout::new(800.0 * k, 600.0 * k, k, None, &power(Menu::Closed), extras);
+            let eye = layout.eye.expect("offered");
+            let field = layout.field;
+            assert!(eye.w >= 44.0 * k && eye.h >= 44.0 * k, "{k}: {eye:?}");
+            assert!(eye.x >= field.x && eye.x + eye.w <= field.x + field.w, "{k}: right of the field's left edge, inside it");
+            assert!(eye.y + eye.h >= field.y && eye.y <= field.y + field.h, "{k}: level with the field");
+            for other in [Some(layout.keyboard_button), layout.power_button, layout.layout_button].into_iter().flatten() {
+                assert!(!overlap(eye, other), "{k}: the eye is over a button: {eye:?} {other:?}");
+            }
+            assert_eq!(layout.target_at(eye.x + eye.w / 2.0, eye.y + eye.h / 2.0), Some(Target::Reveal));
+            assert_eq!(layout.target_at(field.x + 4.0 * k, field.y + field.h / 2.0), Some(Target::Field), "the rest of the field is still the field");
+            let off = Layout::new(800.0 * k, 600.0 * k, k, None, &power(Menu::Closed), Extras::default());
+            assert!(off.eye.is_none(), "not offered: no eye, and no target");
+            assert_eq!(off.target_at(eye.x + eye.w / 2.0, eye.y + eye.h / 2.0), Some(Target::Field));
+        }
+    }
+
+    #[test]
+    fn the_dots_never_sit_under_the_eye_however_many_there_are() {
+        for k in [1.0_f32, 2.0] {
+            let layout = Layout::new(800.0 * k, 600.0 * k, k, None, &power(Menu::Closed), Extras { reveal: true, ..Extras::default() });
+            let eye = layout.eye.expect("offered");
+            for count in 0..=MOST_DOTS {
+                let (from, step) = dot_row(layout.field, layout.s, count, Some(eye));
+                let right = from + step * count as f32;
+                assert!(right <= eye.x, "{k} dots {count}: the last dot ends at {right}, the eye starts at {}", eye.x);
+                assert!(from >= layout.field.x, "{k} dots {count}: the first dot is in the field");
+            }
+        }
+    }
+
+    #[test]
+    fn offering_the_eye_does_not_move_a_usual_password_s_dots() {
+        let field = Layout::new(800.0, 600.0, 1.0, None, &power(Menu::Closed), Extras::default()).field;
+        let layout = Layout::new(800.0, 600.0, 1.0, None, &power(Menu::Closed), Extras { reveal: true, ..Extras::default() });
+        for count in 0..=18 {
+            assert_eq!(dot_row(field, layout.s, count, layout.eye), dot_row(field, layout.s, count, None), "{count} dots");
+        }
+    }
+
+    #[test]
+    fn without_the_eye_the_dots_are_where_they_always_were() {
+        let layout = Layout::new(800.0, 600.0, 1.0, None, &power(Menu::Closed), Extras::default());
+        let field = layout.field;
+        let s = layout.s;
+        let (from, step) = dot_row(field, s, 3, None);
+        assert_eq!(step, (11.0 * s).min((field.w - 40.0 * s) / MOST_DOTS as f32));
+        assert_eq!(from, field.x + field.w / 2.0 - step * 1.5);
     }
 }
