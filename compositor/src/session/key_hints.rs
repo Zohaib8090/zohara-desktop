@@ -59,6 +59,15 @@ pub enum Notice {
 }
 
 impl Notice {
+    /// Whether the settings want this card.
+    pub fn wanted(&self, set: &crate::config::Notices) -> bool {
+        match self {
+            Notice::Caps(_) => set.caps_lock,
+            Notice::NumLock(_) => set.num_lock,
+            Notice::Layout(_) => set.layout,
+        }
+    }
+
     /// The command that shows it through the shell, quoted for `sh`.
     pub fn command(&self) -> String {
         let on = |state: bool| if state { "on" } else { "off" };
@@ -145,6 +154,13 @@ mod tests {
             vec![Notice::Caps(false), Notice::NumLock(false)]
         );
         assert!(changes(Some(&before), &before).is_empty());
+    }
+
+    #[test]
+    fn a_card_switched_off_is_not_wanted() {
+        let set = crate::config::Notices { caps_lock: false, ..Default::default() };
+        assert!(!Notice::Caps(true).wanted(&set));
+        assert!(Notice::NumLock(true).wanted(&set) && Notice::Layout("x".into()).wanted(&set));
     }
 
     #[test]

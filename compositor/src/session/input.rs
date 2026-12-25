@@ -239,6 +239,7 @@ impl State {
             self.break_swipe();
         }
         if let InputEvent::DeviceRemoved { device } = &event {
+            self.tablet.device_gone(&device.id());
             self.forget_gesture_device(&device.id());
             // a mouse unplugged has nothing to do with a finger on the screen
             if device.has_capability(DeviceCapability::Touch) {
@@ -352,6 +353,10 @@ impl State {
                 touch.frame(self);
             }
             InputEvent::SwitchToggle { event } => {
+                if event.switch() == Some(Switch::TabletMode) {
+                    self.someone_is_here();
+                    self.tablet.switched(event.device().id(), event.state() == SwitchState::On);
+                }
                 if event.switch() == Some(Switch::Lid) {
                     match event.state() {
                         SwitchState::On => self.lid_closed(),
@@ -658,7 +663,7 @@ impl State {
             }
             Some(Shortcut::Do(action)) => {
                 // a shortcut that acts leaves the overview; the volume, screen, picture and magnifier keys do not
-                if action != Action::Overview && action != Action::Screenshot && action.media().is_none() && !action.view_only() {
+                if action != Action::Overview && action != Action::Screenshot && action.media().is_none() && !action.view_only() && !action.touchpad() {
                     self.close_overview();
                 }
                 // any other shortcut closes the menu first; its own shortcut closes it and stops there. The
@@ -904,19 +909,52 @@ impl State {
             return;
         }
         for notice in crate::key_hints::changes(before.as_ref(), &now) {
-            self.spawn(&notice.command());
+            if notice.wanted(&self.config.notices) {
+                self.spawn(&notice.command());
+            }
         }
+    }
+
+    /// The touchpad key. Without a touchpad nothing happens and nothing is said.
+    fn set_touchpad_off(&mut self, off: bool) {
+        #[cfg(feature = "drm")]
+        if self.has_touchpad() {
+            self.touchpad_off = off;
+            self.configure_devices();
+            if self.config.notices.touchpad && !self.lock.locked {
+                self.spawn(&format!("exec zohara-shell --notice touchpad {}", if off { "off" } else { "on" }));
+            }
+        }
+        #[cfg(not(feature = "drm"))]
+        let _ = off;
     }
 
     pub(crate) fn act(&mut self, action: Action) {
         match action {
             Action::Lock => self.start_locker(),
             Action::NightLight => self.night_switched = Some(!self.night_wanted_now()),
-            Action::VolumeUp | Action::VolumeDown | Action::VolumeMute | Action::MicMute | Action::BrightnessUp | Action::BrightnessDown => {
+            Action::VolumeUp
+            | Action::VolumeDown
+            | Action::VolumeMute
+            | Action::MicMute
+            | Action::BrightnessUp
+            | Action::BrightnessDown
+            | Action::KeyboardLightUp
+            | Action::KeyboardLightDown
+            | Action::KeyboardLightToggle
+            | Action::MediaPlayPause
+            | Action::MediaPause
+            | Action::MediaNext
+            | Action::MediaPrevious
+            | Action::MediaStop => {
                 if let Some(what) = action.media() {
-                    self.spawn(&format!("exec zohara-shell --media {what}"));
+                    let quiet = if self.config.notices.after(action) { "" } else { " --quiet" };
+                    self.spawn(&format!("exec zohara-shell --media {what}{quiet}"));
                 }
             }
+            Action::TouchpadToggle => self.set_touchpad_off(!self.touchpad_off),
+            Action::TouchpadOn => self.set_touchpad_off(false),
+            Action::TouchpadOff => self.set_touchpad_off(true),
             Action::NextLayout => self.next_layout(),
             Action::WindowMenu => self.window_menu_by_key(),
             // the shell's own start menu, asked through its socket
@@ -1055,8 +1093,7 @@ impl State {
             Some(Hit { target: Target::Window(window) | Target::Frame(window, _), .. }) => self.focus_window(&window),
             Some(Hit { target: Target::Layer(layer), .. }) => {
                 if layer.can_receive_keyboard_focus() {
-                    let keyboard = self.seat.get_keyboard().unwrap();
-                    keyboard.set_focus(self, Some(layer.wl_surface().clone()), SERIAL_COUNTER.next_serial());
+                    self.give_keyboard(Some(layer.wl_surface().clone()));
                 } else if matches!(layer.layer(), Layer::Background | Layer::Bottom) {
                     self.focus_ground();
                 }
