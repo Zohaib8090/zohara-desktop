@@ -3,8 +3,8 @@
 
 use std::{
     fs::File,
-    os::unix::fs::MetadataExt,
-    path::Path,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -31,6 +31,85 @@ fn run(command: &mut Command) -> bool {
 pub fn copy(path: &Path) -> bool {
     let Ok(file) = File::open(path) else { return false };
     run(Command::new("wl-copy").args(["--type", "image/png"]).stdin(Stdio::from(file)))
+}
+
+/// Text on the clipboard: the colour picker's.
+pub fn copy_text(text: &str) -> bool {
+    copy_bytes("text/plain;charset=utf-8", text.as_bytes())
+}
+
+/// The picture's bytes on the clipboard, for a picture that is in the editor and not yet a file. Bounded by the caller.
+pub fn copy_png(bytes: &[u8]) -> bool {
+    copy_bytes("image/png", bytes)
+}
+
+fn copy_bytes(kind: &str, bytes: &[u8]) -> bool {
+    let mut command = Command::new("wl-copy");
+    command.args(["--type", kind]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    child_env::restore(&mut command);
+    let Ok(mut child) = command.spawn() else { return false };
+    let wrote = child.stdin.take().is_some_and(|mut stdin| {
+        use std::io::Write;
+        stdin.write_all(bytes).is_ok()
+    });
+    wrote && child.wait().is_ok_and(|s| s.success())
+}
+
+/// Writes `bytes` over the file the screenshot wrote, only while it is still that file. The new picture is written whole
+/// beside it first and then takes its name, so a full disk or a stop half way leaves the old one. `None`: nothing was
+/// changed.
+pub fn write_over(path: &Path, written: &Written, bytes: &[u8]) -> Option<Written> {
+    let dir = path.parent()?;
+    let mode = std::fs::symlink_metadata(path).ok()?.permissions().mode() & 0o777;
+    let temporary = dir.join(format!(".zohara-edit-{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&temporary);
+    let done = new_file(&temporary, bytes, mode).is_ok() && unchanged(path, written) && std::fs::rename(&temporary, path).is_ok();
+    if !done {
+        let _ = std::fs::remove_file(&temporary);
+        return None;
+    }
+    written_of(path)
+}
+
+/// The most "(edited N)" names tried.
+const MOST_COPIES: u32 = 100;
+
+/// Writes `bytes` as a new picture beside `path`: the same name with " (edited)" added, numbered when that is taken. No
+/// file or link that is there is ever written into, and the new one is no more open than the picture it came from.
+/// `None` when none could be made.
+pub fn write_beside(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Screenshot".into());
+    // a name longer than a file system takes is cut at a whole letter
+    let stem: String = stem.char_indices().take_while(|(at, c)| at + c.len_utf8() <= 200).map(|(_, c)| c).collect();
+    let dir = path.parent()?;
+    let mode = std::fs::symlink_metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777);
+    for number in 1..MOST_COPIES {
+        let name = if number == 1 { format!("{stem} (edited).png") } else { format!("{stem} (edited {number}).png") };
+        let candidate = dir.join(name);
+        match new_file(&candidate, bytes, mode) {
+            Ok(()) => return Some(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// A file that was not there, written whole; one half written is taken away.
+fn new_file(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path)?;
+    let done = file.write_all(bytes).and_then(|()| file.sync_all());
+    if done.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    done
+}
+
+/// What the file is now, as `unchanged` compares it: for the file the editor has just written.
+pub fn written_of(path: &Path) -> Option<Written> {
+    let m = std::fs::symlink_metadata(path).ok().filter(|m| m.is_file())?;
+    Some(Written { disk: m.dev(), number: m.ino(), size: m.len(), changed: m.mtime() })
 }
 
 /// How long an opener is waited for. Some stay as long as the viewer they started: still running then counts as opened.
@@ -107,6 +186,38 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, "something else").unwrap();
         assert!(!unchanged(&path, &written));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_editor_writes_whole_files_and_never_into_another() {
+        let dir = std::env::temp_dir().join(format!("zohara-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Screenshot a.png");
+        std::fs::write(&path, "picture").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let written = written_of(&path).unwrap();
+        // a new name beside it, and the next when that is taken, also by a link to somewhere else
+        assert_eq!(write_beside(&path, b"one"), Some(dir.join("Screenshot a (edited).png")));
+        let copy = std::fs::metadata(dir.join("Screenshot a (edited).png")).unwrap();
+        assert_eq!(copy.permissions().mode() & 0o077, 0, "a private picture stays private");
+        std::os::unix::fs::symlink(dir.join("away"), dir.join("Screenshot a (edited 2).png")).unwrap();
+        assert_eq!(write_beside(&path, b"two"), Some(dir.join("Screenshot a (edited 3).png")));
+        assert!(!dir.join("away").exists(), "nothing was written through the link");
+        for n in 4..MOST_COPIES {
+            std::fs::write(dir.join(format!("Screenshot a (edited {n}).png")), "x").unwrap();
+        }
+        assert_eq!(write_beside(&path, b"full"), None, "no file is written over when every name is taken");
+        // over it: the new bytes, the same permissions, no temporary file left
+        let now = write_over(&path, &written, b"edited picture").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"edited picture");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(unchanged(&path, &now));
+        // the old identity no longer writes
+        assert_eq!(write_over(&path, &written, b"late"), None);
+        assert_eq!(std::fs::read(&path).unwrap(), b"edited picture");
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
