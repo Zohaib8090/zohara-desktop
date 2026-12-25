@@ -33,6 +33,8 @@ impl TouchGrab<State> for TouchResizeSurfaceGrab {
             return;
         }
         self.resize.drag(data, event.location - self.start_data.location);
+        let size = self.resize.last_window_size;
+        crate::frame::size_label::show(data, &self.resize.window, size);
     }
 
     fn frame(&mut self, _data: &mut State, _handle: &mut TouchInnerHandle<'_, State>) {}
@@ -54,7 +56,8 @@ impl TouchGrab<State> for TouchResizeSurfaceGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut State) {
+    fn unset(&mut self, data: &mut State) {
+        data.size_label = None;
         self.resize.finish();
     }
 }

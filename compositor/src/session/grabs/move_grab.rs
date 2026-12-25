@@ -44,6 +44,10 @@ impl PointerGrab<State> for MoveSurfaceGrab {
         data.space
             .map_element(self.window.clone(), new_location.to_i32_round(), true);
         data.show_drop(&self.window, self.start_data.location, event.location, false);
+        crate::frame::size_label::show_moving(data, &self.window);
+        if data.shake.push(std::time::Instant::now(), event.location.x) {
+            data.shake_window(&self.window);
+        }
     }
 
     fn relative_motion(
@@ -166,5 +170,8 @@ impl PointerGrab<State> for MoveSurfaceGrab {
         // not left where it cannot be taken hold of again
         data.keep_reachable(&self.window);
         data.snap_hint.set(None);
+        data.layout_bar = None;
+        data.size_label = None;
+        data.shake.clear();
     }
 }

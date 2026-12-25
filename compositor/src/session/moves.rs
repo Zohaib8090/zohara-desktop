@@ -78,10 +78,20 @@ impl State {
             let at = carried(Rectangle::new(at, window.geometry().size), from, to);
             self.space.relocate_element(window, at);
             self.keep_reachable(window);
+            // a stretched window takes the length of the new screen
+            self.fit_to_screen(window);
         } else {
             self.space.relocate_element(window, to.loc);
             self.fit_to_screen(window);
         }
+    }
+
+    /// Ctrl or Alt held: a pointer resize keeps the middle of the window (`Resize::centred`).
+    pub fn resize_from_middle(&self) -> bool {
+        self.seat.get_keyboard().is_some_and(|k| {
+            let m = k.modifier_state();
+            m.ctrl || m.alt
+        })
     }
 
     /// Super held: the left button moves the window under the pointer from anywhere on it, the right button resizes it
@@ -112,7 +122,7 @@ impl State {
             }
             let Some(location) = self.space.element_location(&window) else { return false };
             let rect = Rectangle::new(location, window.geometry().size);
-            let resize = Resize::begin(window, nearest_corner(rect, at), rect);
+            let resize = Resize::begin(window, nearest_corner(rect, at), rect).centred(self.resize_from_middle());
             pointer.set_grab(self, ResizeSurfaceGrab { start_data, resize }, serial, Focus::Clear);
         }
         true
