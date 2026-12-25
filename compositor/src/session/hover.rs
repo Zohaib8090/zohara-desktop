@@ -8,7 +8,7 @@ use std::time::Duration;
 use smithay::{
     desktop::Window,
     reexports::calloop::timer::{TimeoutAction, Timer},
-    utils::{IsAlive, SERIAL_COUNTER},
+    utils::{IsAlive},
 };
 
 use crate::{config::Focus, protocols, state::State, windows};
@@ -146,8 +146,7 @@ impl State {
         self.protocols.attention.retain(|w| w != window && w.alive());
         windows::ping(window);
         if let Some(t) = window.toplevel() {
-            let keyboard = self.seat.get_keyboard().unwrap();
-            keyboard.set_focus(self, Some(t.wl_surface().clone()), SERIAL_COUNTER.next_serial());
+            self.give_keyboard(Some(t.wl_surface().clone()));
         }
         self.send_window_states();
     }
