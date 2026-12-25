@@ -18,7 +18,7 @@ find = "for d in /sys/block/sd*; do grep -q scsi_debug $d/device/model 2>/dev/nu
 events = lambda: sh('cat /tmp/wmtest/events.log').splitlines()
 listed = lambda mark, n: f'drives:{n}' in events()[mark:]
 OPEN = (1019, 715)    # the notice's Open button
-BUTTON = (1202, 776)  # the drive button on the bar
+BUTTON = (1182, 776)  # the drive button on the bar
 
 def until(fn, seconds):
     for _ in range(int(seconds * 4)):
