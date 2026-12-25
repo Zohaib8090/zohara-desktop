@@ -28,7 +28,7 @@ use smithay::{
         renderer::{
             Bind, ExportMem, ImportDma, Offscreen,
             damage::OutputDamageTracker,
-            element::{AsRenderElements, surface::WaylandSurfaceRenderElement},
+            element::{AsRenderElements, surface::WaylandSurfaceRenderElement, utils::{Relocate, RelocateRenderElement}},
             gles::GlesRenderbuffer,
             gles::GlesRenderer,
             multigpu::{GpuManager, MultiRenderer, gbm::GbmGlesBackend},
@@ -47,7 +47,7 @@ use smithay::{
         rustix::fs::OFlags,
         wayland_server::{DisplayHandle, backend::GlobalId},
     },
-    utils::{Buffer as BufferCoords, DeviceFd, IsAlive, Logical, Physical, Point, Rectangle, Size, Transform},
+    utils::{Buffer as BufferCoords, DeviceFd, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
     wayland::{dmabuf::DmabufFeedbackBuilder, image_copy_capture::CaptureFailureReason},
 };
 use smithay::reexports::input::{AccelProfile, ClickMethod, DeviceCapability, Led, SendEventsMode};
@@ -1385,6 +1385,7 @@ fn render_screen(state: &mut State, node: DrmNode, crtc: crtc::Handle) {
         return;
     }
     take_pictures(&mut b, state, node, crtc);
+    sample_colour(&mut b, state, node, crtc);
     let outcome = draw(&mut b, &*state, node, crtc);
     state.drm = Some(b);
     match outcome {
@@ -1467,6 +1468,42 @@ fn take_pictures(b: &mut DrmBackend, state: &mut State, node: DrmNode, crtc: crt
             }
         }
     }
+}
+
+/// Reads the screen round the colour picker's point, when this screen has it (`colour_picker`).
+fn sample_colour(b: &mut DrmBackend, state: &mut State, node: DrmNode, crtc: crtc::Handle) {
+    let Some(output) = b.devices.get(&node).and_then(|d| d.screens.get(&crtc)).map(|(output, _)| output.clone()) else { return };
+    let Some(area) = state.space.output_geometry(&output) else { return };
+    let Some(at) = state.colour_due(area) else { return };
+    let shown = picture_of(state, &b.mirrors, &output);
+    let Some(primary_render) = b.devices.get(&b.primary).map(|p| p.render_node) else { return };
+    let made = match b.gpus.single_renderer(&primary_render) {
+        Ok(mut renderer) => around(renderer.as_mut(), state, &shown, crate::colour_picker::pixel_at(at, area, output.current_scale().fractional_scale())),
+        Err(e) => Err(e.to_string()),
+    };
+    match made {
+        Ok(pixels) => state.colour_sampled(pixels),
+        Err(e) => {
+            eprintln!("zohara-session: the colour could not be read: {e}");
+            state.end_colour_pick();
+        }
+    }
+}
+
+/// The few pixels round `middle` of a screen's picture, drawn as a capture has it: top row first, blue first.
+fn around(renderer: &mut GlesRenderer, state: &State, output: &Output, middle: (i32, i32)) -> Result<Vec<u8>, String> {
+    let side = crate::colour_picker::SAMPLE as i32;
+    let scale = Scale::from(output.current_scale().fractional_scale());
+    let by = Point::<i32, Physical>::from((side / 2 - middle.0, side / 2 - middle.1));
+    let elements: Vec<_> = render::for_capture(renderer, state, output, false).into_iter().map(|e| RelocateRenderElement::from_element(e, by, Relocate::Relative)).collect();
+    let area: Size<i32, BufferCoords> = (side, side).into();
+    let mut target: GlesRenderbuffer = renderer.create_buffer(Fourcc::Argb8888, area).map_err(|e| e.to_string())?;
+    let mut frame = renderer.bind(&mut target).map_err(|e| e.to_string())?;
+    OutputDamageTracker::new((side, side), scale, Transform::Normal)
+        .render_output(renderer, &mut frame, 0, &elements, render::background(state))
+        .map_err(|e| format!("{e:?}"))?;
+    let copy = renderer.copy_framebuffer(&frame, Rectangle::from_size(area), Fourcc::Argb8888).map_err(|e| e.to_string())?;
+    Ok(renderer.map_texture(&copy).map_err(|e| e.to_string())?.to_vec())
 }
 
 /// A window's content (its surfaces and pop-ups, without the title bar) drawn alone into memory, for a thumbnail. What
