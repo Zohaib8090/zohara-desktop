@@ -558,7 +558,7 @@ impl State {
     }
 
     fn add_device(&mut self, mut device: smithay::reexports::input::Device) {
-        set_up_device(&mut device, &self.config);
+        set_up_device(&mut device, &self.config, self.touchpad_off);
         if let Some(b) = self.drm.as_mut() {
             b.devices_in.push(device);
         }
@@ -577,8 +577,13 @@ impl State {
     pub fn configure_devices(&mut self) {
         let Some(b) = self.drm.as_mut() else { return };
         for device in &mut b.devices_in {
-            set_up_device(device, &self.config);
+            set_up_device(device, &self.config, self.touchpad_off);
         }
+    }
+
+    /// Whether there is a touchpad that can be switched off.
+    pub fn has_touchpad(&self) -> bool {
+        self.drm.as_ref().is_some_and(|b| b.devices_in.iter().any(|d| d.config_tap_finger_count() > 0))
     }
 }
 
@@ -592,7 +597,7 @@ fn led_lights(leds: smithay::input::keyboard::LedState) -> Led {
 }
 
 /// What a device cannot do is left alone.
-fn set_up_device(device: &mut smithay::reexports::input::Device, config: &Config) {
+fn set_up_device(device: &mut smithay::reexports::input::Device, config: &Config, touchpad_off: bool) {
     let touchpad = device.config_tap_finger_count() > 0;
     let wanted = if touchpad { &config.touchpad } else { &config.mouse };
     if touchpad {
@@ -600,9 +605,16 @@ fn set_up_device(device: &mut smithay::reexports::input::Device, config: &Config
         if device.config_dwt_is_available() {
             let _ = device.config_dwt_set_enabled(wanted.disable_while_typing);
         }
-        // libinput turns the touchpad off while an external mouse is there, when the device can
-        if device.config_send_events_modes().contains(SendEventsMode::DISABLED_ON_EXTERNAL_MOUSE) {
-            let mode = if wanted.off_with_mouse { SendEventsMode::DISABLED_ON_EXTERNAL_MOUSE } else { SendEventsMode::ENABLED };
+        // the touchpad key, else libinput turns the touchpad off while an external mouse is there, when the device can
+        let modes = device.config_send_events_modes();
+        let mode = if touchpad_off {
+            SendEventsMode::DISABLED
+        } else if wanted.off_with_mouse && modes.contains(SendEventsMode::DISABLED_ON_EXTERNAL_MOUSE) {
+            SendEventsMode::DISABLED_ON_EXTERNAL_MOUSE
+        } else {
+            SendEventsMode::ENABLED
+        };
+        if modes.intersects(SendEventsMode::DISABLED | SendEventsMode::DISABLED_ON_EXTERNAL_MOUSE) {
             let _ = device.config_send_events_set_mode(mode);
         }
         if let Some(method) = wanted_click_method(wanted.secondary_click, &device.config_click_methods()) {
