@@ -1,0 +1,373 @@
+//! The shell's quick settings talk to the compositor through a socket in the person's runtime directory, named after
+//! this compositor's Wayland socket (a second one, nested or on another console, keeps its own): one line a
+//! datagram, `night-light on`, `night-light off` or `night-light toggle`, `show-desktop toggle`, `screenshot-area`,
+//! `screenshot 0`, `3` or `10` (our own shell alone, known by its process),
+//! `layout next`, or `text-scale 1.25` (the text size of quick settings). Those change what the keys change, nothing else. The compositor writes the night light state and whether
+//! the screen is locked back to files there (`on` or `off`), and the keyboard layout in use (`layout_text`), which the
+//! shell reads. Only programs of this person can reach the directory. The shell's side is `shell-services/src/control.rs`:
+//! the words match.
+
+use std::{
+    ffi::OsStr,
+    fs,
+    io::IoSliceMut,
+    mem::MaybeUninit,
+    os::{fd::AsFd, unix::net::UnixDatagram},
+    path::{Path, PathBuf},
+};
+
+use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg, sockopt::set_socket_passcred};
+
+use smithay::{
+    reexports::calloop::{Interest, Mode, PostAction, generic::Generic},
+    utils::IsAlive,
+};
+
+use crate::{shots, state::State, text_size, thumbs};
+
+/// Windows listed as asking for attention, and the longest program id or title written. The shell caps the same way
+/// (`shell_model::marks`).
+const MOST_ATTENTION: usize = 16;
+const MOST_NAME: usize = 256;
+
+/// How many requests are read in one go: a sender that never stops must not hold up the compositor.
+const MOST_AT_ONCE: usize = 16;
+
+/// `NAME-DISPLAY` in the runtime directory `dir`; `display` is the Wayland socket's name.
+fn named(dir: &Path, name: &str, display: &OsStr) -> PathBuf {
+    let mut file = std::ffi::OsString::from(name);
+    file.push("-");
+    file.push(display);
+    dir.join(file)
+}
+
+fn runtime_file(name: &str, display: &OsStr) -> Option<PathBuf> {
+    Some(named(Path::new(&std::env::var_os("XDG_RUNTIME_DIR")?), name, display))
+}
+
+/// What a request asks for: `None` toggles the night light, `Some` sets it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request {
+    NightLight(Option<bool>),
+    /// Minimises every window, or brings them back: what Super+D does.
+    ShowDesktop,
+    /// Starts the area pick of Super+Shift+S (the quick settings button).
+    ScreenshotArea,
+    /// A picture of the screen after this many seconds (quick settings' camera button). Our own shell alone.
+    Screenshot(u8),
+    /// Takes the next keyboard layout, as Super+Space does (the bar's layout button).
+    NextLayout,
+    /// Peeks at the window with this identifier (the others are seen through), or stops (`None`): the taskbar's thumbnails.
+    Peek(Option<String>),
+    /// Chooses the size of all text (`text_size`): a factor from 0.8 to 2.
+    TextScale(f64),
+}
+
+/// A request line, or None when it is not one.
+pub fn parse(line: &str) -> Option<Request> {
+    if let Some(rest) = line.trim_start().strip_prefix("peek ") {
+        return thumbs::parse_peek(rest).map(Request::Peek);
+    }
+    let mut words = line.split_whitespace();
+    let first = words.next()?;
+    if first == "screenshot-area" {
+        return words.next().is_none().then_some(Request::ScreenshotArea);
+    }
+    if first == "screenshot" {
+        let seconds: u8 = words.next()?.parse().ok()?;
+        return (words.next().is_none() && shots::delay(seconds).is_some()).then_some(Request::Screenshot(seconds));
+    }
+    if first == "layout" {
+        return (words.next()? == "next" && words.next().is_none()).then_some(Request::NextLayout);
+    }
+    if first == "text-scale" {
+        let factor: f64 = words.next()?.parse().ok()?;
+        return (words.next().is_none() && text_size::usable(factor)).then_some(Request::TextScale(factor));
+    }
+    let request = match (first, words.next()?) {
+        ("night-light", "on") => Request::NightLight(Some(true)),
+        ("night-light", "off") => Request::NightLight(Some(false)),
+        ("night-light", "toggle") => Request::NightLight(None),
+        ("show-desktop", "toggle") => Request::ShowDesktop,
+        _ => return None,
+    };
+    words.next().is_none().then_some(request)
+}
+
+/// One datagram, and the process that sent it as the kernel says (which a sender cannot make up).
+fn receive(socket: impl AsFd, buffer: &mut [u8]) -> Option<(usize, Option<u32>)> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+    let got = recvmsg(socket, &mut [IoSliceMut::new(buffer)], &mut ancillary, RecvFlags::CMSG_CLOEXEC).ok()?;
+    let sender = ancillary.drain().find_map(|m| match m {
+        RecvAncillaryMessage::ScmCredentials(c) => u32::try_from(c.pid.as_raw_nonzero().get()).ok(),
+        _ => None,
+    });
+    Some((got.bytes, sender))
+}
+
+/// What a state file says.
+pub fn on_off(on: bool) -> &'static str {
+    if on { "on\n" } else { "off\n" }
+}
+
+/// The attention list the taskbar reads: a line a window, the program id, a tab, the title. Control characters, a line
+/// break or a tab included, become spaces, so that each window is one line.
+pub fn attention_text(windows: &[(String, String)]) -> String {
+    windows.iter().take(MOST_ATTENTION).map(|(app, title)| format!("{}\t{}\n", clean(app), clean(title))).collect()
+}
+
+fn clean(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MOST_NAME).collect()
+}
+
+/// What the keyboard layout file says: the number of layouts, the mark of the one in use and its full name, a line each.
+pub fn layout_text(count: usize, mark: &str, name: &str) -> String {
+    format!("{count}\n{mark}\n{name}\n")
+}
+
+impl State {
+    /// Opens the socket. A socket left by an earlier compositor is replaced. Without a runtime directory there is none.
+    pub fn listen_control(&mut self) {
+        let Some(path) = runtime_file("zohara-control", &self.socket_name) else { return };
+        let _ = fs::remove_file(&path);
+        let Ok(socket) = UnixDatagram::bind(&path) else {
+            eprintln!("control: cannot open {}", path.display());
+            return;
+        };
+        let _ = socket.set_nonblocking(true);
+        // without it no sender is known, and only the delayed screenshot needs one
+        if let Err(e) = set_socket_passcred(&socket, true) {
+            eprintln!("control: senders are not known: {e}");
+        }
+        let source = Generic::new(socket, Interest::READ, Mode::Level);
+        let _ = self.handle.insert_source(source, |_, socket, state| {
+            let mut buffer = [0u8; 256];
+            // what is left wakes the loop again
+            for _ in 0..MOST_AT_ONCE {
+                let Some((n, sender)) = receive(&**socket, &mut buffer) else { break };
+                match std::str::from_utf8(&buffer[..n]).ok().and_then(parse) {
+                    Some(Request::Screenshot(_)) if !shots::may_ask(sender, state.shell.pid()) => {
+                        eprintln!("control: a screenshot asked for by another program than our shell");
+                    }
+                    Some(request) => state.control(request),
+                    None => eprintln!("control: a request was not understood"),
+                }
+            }
+            Ok(PostAction::Continue)
+        });
+    }
+
+    /// Does what the key of the same name does.
+    fn control(&mut self, request: Request) {
+        match request {
+            Request::NightLight(on) => {
+                let wanted = on.unwrap_or(!self.night_wanted_now());
+                self.night_switched = Some(wanted);
+            }
+            // as with Super+D, nothing moves behind the lock
+            Request::ShowDesktop => {
+                if !self.lock.locked {
+                    self.show_desktop();
+                }
+            }
+            // start_pick does nothing behind the lock
+            Request::ScreenshotArea => self.start_pick(),
+            Request::Screenshot(seconds) => {
+                if let Some(wait) = shots::delay(seconds) {
+                    self.screenshot_later(wait);
+                }
+            }
+            // named on the screen at once, as after Super+Space, and not at the next key typed
+            Request::NextLayout => {
+                self.next_layout();
+                self.name_lock_keys();
+            }
+            // nothing is peeked at behind the lock, and a window that is gone is not found
+            Request::Peek(ident) => self.set_peek(ident),
+            Request::TextScale(factor) => self.choose_text_size(factor),
+        }
+    }
+
+    /// Called every round: the size of all text and whether a person set it, for the shell (`text_size::state_text`).
+    pub fn sync_text_file(&mut self) {
+        let text = text_size::state_text(self.text_size_in_use(), self.text_size_set());
+        if self.text_written.as_deref() != Some(text.as_str()) {
+            self.write_file("zohara-text-size", &text);
+            self.text_written = Some(text);
+        }
+    }
+
+    /// Called every round: the night light file says what the screens have now.
+    pub fn sync_night_file(&mut self) {
+        let on = self.night_wanted_now();
+        if self.night_written != Some(on) {
+            self.night_written = Some(on);
+            self.write_state("zohara-night-light", on);
+        }
+    }
+
+    /// Called every round: the bar's layout button says which keyboard layout is in use, and how many there are.
+    pub fn sync_layout_file(&mut self) {
+        let text = match self.layout_in_use() {
+            Some((count, index, name)) => {
+                // an empty setting means the system's own layout
+                let codes = match self.config.keyboard.layout.as_str() {
+                    "" => std::env::var("XKB_DEFAULT_LAYOUT").unwrap_or_default(),
+                    set => set.to_owned(),
+                };
+                layout_text(count, &crate::key_hints::mark(&codes, index, count, &name), &name)
+            }
+            None => return,
+        };
+        if self.layout_written.as_deref() != Some(text.as_str()) {
+            self.write_file("zohara-layout", &text);
+            self.layout_written = Some(text);
+        }
+    }
+
+    /// Called every round: the shell leaves notification texts out while the screen is locked.
+    pub fn sync_lock_file(&mut self) {
+        let on = self.lock.locked;
+        if self.locked_written != Some(on) {
+            self.locked_written = Some(on);
+            self.write_state("zohara-locked", on);
+        }
+    }
+
+    /// Called every round: the windows that asked for attention and are not shown yet, for the taskbar's marks.
+    pub fn sync_attention_file(&mut self) {
+        let windows: Vec<(String, String)> = self
+            .protocols
+            .attention
+            .iter()
+            .filter(|w| w.alive())
+            .filter_map(|w| self.app_and_title(w))
+            .collect();
+        let text = attention_text(&windows);
+        if self.attention_written.as_deref() != Some(text.as_str()) {
+            self.write_file("zohara-attention", &text);
+            self.attention_written = Some(text);
+        }
+    }
+
+    fn write_state(&self, name: &str, on: bool) {
+        self.write_file(name, on_off(on));
+    }
+
+    fn write_file(&self, name: &str, text: &str) {
+        if let Some(path) = runtime_file(name, &self.socket_name) {
+            // put in place whole, so the shell never reads half of it
+            let new = path.with_extension(format!("{name}.new"));
+            if fs::write(&new, text).is_ok() {
+                let _ = fs::rename(&new, &path);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_night_light_requests_are_read() {
+        assert_eq!(parse("night-light on"), Some(Request::NightLight(Some(true))));
+        assert_eq!(parse("night-light off\n"), Some(Request::NightLight(Some(false))));
+        assert_eq!(parse("night-light toggle"), Some(Request::NightLight(None)));
+        assert_eq!(parse("night-light"), None);
+        assert_eq!(parse("night-light on now"), None, "one word too many");
+        assert_eq!(parse("night-light  maybe"), None);
+        assert_eq!(parse("shutdown now"), None);
+        assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn the_show_desktop_request_is_read() {
+        assert_eq!(parse("show-desktop toggle\n"), Some(Request::ShowDesktop));
+        assert_eq!(parse("show-desktop"), None);
+        assert_eq!(parse("show-desktop on"), None, "only the toggle is asked for");
+        assert_eq!(parse("show-desktop toggle now"), None, "one word too many");
+    }
+
+    #[test]
+    fn the_screenshot_area_request_is_read() {
+        assert_eq!(parse("screenshot-area\n"), Some(Request::ScreenshotArea));
+        assert_eq!(parse("screenshot-area now"), None, "one word too many");
+        assert_eq!(parse("screenshot"), None);
+        assert_eq!(parse("screenshot 0"), Some(Request::Screenshot(0)));
+        assert_eq!(parse("screenshot 10\n"), Some(Request::Screenshot(10)));
+        assert_eq!(parse("screenshot 5"), None, "not an offered delay");
+        assert_eq!(parse("screenshot 3 now"), None, "one word too many");
+    }
+
+    #[test]
+    fn a_request_says_which_process_sent_it() {
+        let (one, other) = UnixDatagram::pair().unwrap();
+        set_socket_passcred(&other, true).unwrap();
+        one.send(b"screenshot 0").unwrap();
+        let mut buffer = [0u8; 64];
+        assert_eq!(receive(&other, &mut buffer), Some((12, Some(std::process::id()))));
+    }
+
+    #[test]
+    fn the_text_size_request_is_read_within_the_range() {
+        assert_eq!(parse("text-scale 1.25\n"), Some(Request::TextScale(1.25)));
+        assert_eq!(parse("text-scale 0.8"), Some(Request::TextScale(0.8)));
+        assert_eq!(parse("text-scale 2"), Some(Request::TextScale(2.0)));
+        assert_eq!(parse("text-scale 2.5"), None, "above the largest size");
+        assert_eq!(parse("text-scale 0.5"), None, "below the smallest size");
+        assert_eq!(parse("text-scale nan"), None);
+        assert_eq!(parse("text-scale"), None);
+        assert_eq!(parse("text-scale 1.2 now"), None, "one word too many");
+    }
+
+    #[test]
+    fn each_compositor_has_its_own_files() {
+        let at = |display: &str| named(Path::new("/run/user/1000"), "zohara-control", OsStr::new(display));
+        assert_eq!(at("wayland-1"), PathBuf::from("/run/user/1000/zohara-control-wayland-1"));
+        assert_ne!(at("wayland-1"), at("wayland-2"));
+    }
+
+    #[test]
+    fn the_peek_requests_are_read() {
+        assert_eq!(parse("peek abc-1"), Some(Request::Peek(Some("abc-1".to_owned()))));
+        assert_eq!(parse("peek off\n"), Some(Request::Peek(None)));
+        assert_eq!(parse("peek"), None);
+        assert_eq!(parse("peek a b"), None);
+    }
+
+    #[test]
+    fn the_layout_requests_are_read() {
+        assert_eq!(parse("layout next"), Some(Request::NextLayout));
+        assert_eq!(parse("layout next\n"), Some(Request::NextLayout));
+        assert_eq!(parse("layout"), None);
+        assert_eq!(parse("layout previous"), None, "only next is asked for");
+        assert_eq!(parse("layout next now"), None, "one word too many");
+    }
+
+    #[test]
+    fn the_layout_file_says_the_count_the_mark_and_the_name() {
+        assert_eq!(layout_text(2, "UR", "Urdu (Pakistan)"), "2\nUR\nUrdu (Pakistan)\n");
+    }
+
+    #[test]
+    fn the_file_says_on_or_off() {
+        assert_eq!(on_off(true), "on\n");
+        assert_eq!(on_off(false), "off\n");
+    }
+
+    #[test]
+    fn the_attention_text_is_one_line_a_window() {
+        assert_eq!(attention_text(&[("firefox".into(), "Mail\nx\ty".into())]), "firefox\tMail x y\n");
+        assert_eq!(attention_text(&[]), "");
+    }
+
+    #[test]
+    fn the_attention_text_is_cut_to_the_windows_and_the_length_kept() {
+        let many: Vec<(String, String)> = (0..MOST_ATTENTION + 3).map(|n| (format!("a{n}"), String::new())).collect();
+        assert_eq!(attention_text(&many).lines().count(), MOST_ATTENTION);
+        let long = attention_text(&[("a".into(), "x".repeat(MOST_NAME * 2))]);
+        assert_eq!(long.trim_end().split('\t').nth(1).map(str::len), Some(MOST_NAME));
+    }
+}

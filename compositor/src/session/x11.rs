@@ -114,6 +114,14 @@ fn choose(before: Option<u32>, left: impl Fn(u32) -> bool, unused: impl Fn(u32) 
 }
 
 impl X11 {
+    /// The process id of the satellite, while it runs.
+    pub fn satellite_pid(&self) -> Option<u32> {
+        match &self.run {
+            Run::Running { child, .. } => Some(child.id()),
+            _ => None,
+        }
+    }
+
     /// The `DISPLAY` for a program started now.
     pub fn display(&self) -> Option<String> {
         match self.run {
