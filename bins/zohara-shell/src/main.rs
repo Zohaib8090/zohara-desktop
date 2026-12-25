@@ -54,6 +54,8 @@ use shell_model::preset::{
 use shell_model::{DesktopValues, RestoreToken, WindowAction, WorkspaceAction};
 use shell_parts::launcher_bus;
 use shell_services::apps::DesktopAppsService;
+use shell_services::counted_apps::CountedApps;
+use shell_services::start_pins::StartPins;
 use shell_surface::{NotificationsUi, StartMenuOverlay, SurfaceEventCallback, SurfaceManager};
 
 fn arg_val(args: &[String], flag: &str) -> Option<PathBuf> {
@@ -334,8 +336,14 @@ fn main() {
             None => Box::new(DesktopAppsService::system()),
         };
         // "Desktop sizes" stands in the start menu among the programs
-        let apps_svc: Rc<dyn AppsService> =
-            Rc::new(sizes_entry::WithSizes::new(installed, open_sizes.clone()));
+        let with_sizes = Box::new(sizes_entry::WithSizes::new(installed, open_sizes.clone()));
+        // what is started from here is counted for "Recommended", unless the preset turns that off
+        let used_file = if test_mode { None } else { shell_services::counted_apps::file() };
+        let counted = Rc::new(CountedApps::new(with_sizes, used_file));
+        counted.set_counting(initial_preset.launcher.recommended);
+        let apps_svc: Rc<dyn AppsService> = Rc::clone(&counted) as Rc<dyn AppsService>;
+        // the start menu's pins, kept apart from the menu, which is made again with each preset
+        let start_pins = Rc::new(if test_mode { StartPins::in_memory() } else { StartPins::load() });
 
         // the graphics card each app prefers (programs started from the shell get the matching variables)
         apps_svc.set_gpu_preferences(initial_preset.gpu.apps.clone());
@@ -343,6 +351,7 @@ fn main() {
         let make_menu = {
             let app_m = app.clone();
             let apps_m = Rc::clone(&apps_svc);
+            let pins_m = Rc::clone(&start_pins);
             // the power menu and "Settings" act, except under test where they are only logged
             let cb_m: Option<SurfaceEventCallback> = if test_mode {
                 cb.clone()
@@ -372,6 +381,7 @@ fn main() {
                     bar_edge,
                     bar_thickness,
                     Rc::clone(&apps_m),
+                    Rc::clone(&pins_m),
                     cb_m.clone(),
                 )
             }
@@ -545,6 +555,45 @@ fn main() {
                 })));
         }
 
+        // a click on the button of the window in use
+        {
+            let adapter_minimise = Rc::clone(&adapter);
+            mgr.borrow_mut().set_on_window_minimise(Rc::new(move |wid| {
+                let _ = adapter_minimise.borrow().window(&wid, WindowAction::Minimize(true));
+            }));
+        }
+
+        // when the preset file was last seen changed
+        let active_path = store.borrow().active_path();
+        let last_mtime = Rc::new(RefCell::new(file_mtime(&active_path)));
+
+        // Pin and Unpin in a task button's menu write the preset's `pinned` lists, and nothing else in the file
+        {
+            let (mgr_pin, apps_pin) = (Rc::downgrade(&mgr), Rc::clone(&apps_svc));
+            let (path, seen, log) = (active_path.clone(), Rc::clone(&last_mtime), cb.clone());
+            mgr.borrow_mut().set_on_pin(Rc::new(move |app: &str, pinned: bool| {
+                let entries = apps_pin.list_apps();
+                let key = |name: &str| shell_parts::icons::program_key(&entries, name);
+                let known = file_mtime(&path) == *seen.borrow();
+                let mut file = preset::edit::SizesFile::new(&path, preset::edit::to_text(&fallback_preset()));
+                match file.change(|text| preset::edit::pin(text, app, pinned, &|a, b| key(a) == key(b))) {
+                    Ok(changed) => {
+                        // the bars show it at once; a change of someone else's is still read by the watch below
+                        if changed && known {
+                            *seen.borrow_mut() = file_mtime(&path);
+                        }
+                        if let Some(mgr) = mgr_pin.upgrade() {
+                            mgr.borrow().pin_changed(app, pinned);
+                        }
+                        if let Some(log) = &log {
+                            log(&format!("taskbar:{}:{app}", if pinned { "pinned" } else { "unpinned" }));
+                        }
+                    }
+                    Err(e) => eprintln!("zohara-shell: {app} not {}: {e}", if pinned { "pinned" } else { "unpinned" }),
+                }
+            }));
+        }
+
         // the pictures for the cards of the task buttons; without them the cards are not made
         mgr.borrow_mut().set_thumbs(shell_parts::thumbs_bus::ThumbBus::start());
 
@@ -582,7 +631,7 @@ fn main() {
             let ad_poll = Rc::clone(&adapter);
             let rx_events = ad_poll.borrow().subscribe();
             let mgr_poll = Rc::clone(&mgr);
-            type WinSig = Vec<(String, String)>;
+            type WinSig = Vec<(String, String, bool, bool)>;
             let last_sig: Rc<RefCell<WinSig>> = Rc::new(RefCell::new(Vec::new()));
             let quiet_rules = Rc::clone(&quiet_rules);
             glib::timeout_add_local(Duration::from_millis(100), move || {
@@ -600,7 +649,7 @@ fn main() {
                 ));
                 let sig: WinSig = wins
                     .iter()
-                    .map(|w| (w.id.0.clone(), w.title.clone()))
+                    .map(|w| (w.id.0.clone(), w.title.clone(), w.active, w.minimized))
                     .collect();
                 if *last_sig.borrow() != sig {
                     *last_sig.borrow_mut() = sig;
@@ -672,6 +721,7 @@ fn main() {
                 clips_u.apply(&p.look, first_edge(p));
                 emoji_u.apply(&p.look);
                 apps_u.set_gpu_preferences(p.gpu.apps.clone());
+                counted.set_counting(p.launcher.recommended);
                 sounds_u.set(p.sounds.notifications);
                 mgr_u.borrow_mut().update(p.bar.clone(), p.look.clone());
                 let next_menu = make_menu(p);
@@ -682,8 +732,6 @@ fn main() {
         };
 
         // Watch desktop.toml mtime for external apply/undo reloads.
-        let active_path = store.borrow().active_path();
-        let last_mtime = Rc::new(RefCell::new(file_mtime(&active_path)));
         {
             let store_watch = Rc::clone(&store);
             let apply_watch = apply_ui_preset.clone();

@@ -1009,6 +1009,19 @@ Enter) is not tested. The shell's control pipe takes `all-apps` too. VM test 73
 (`compositor/vm/tests/73-all-apps.py`) passes; its button positions were measured in GTK under
 Xvfb, not in the VM.
 
+## Start menu: pins and Recommended
+
+* **Pins** are kept in `~/.local/state/zohara/start-pins.txt`, one program id on a line in the order they were pinned,
+  which is also the order on the menu. They outlast the shell and a change of preset. A program that is not installed keeps
+  its line. A file that cannot be read is left alone. Code: `crates/shell-services/src/start_pins.rs` (tested).
+* **Recommended** is one row (as many programs as the menu has columns, 4 usually): the programs started from the shell most and lately, then
+  those added to the computer last, without the ones pinned above. A start counts one and is worth half a week later
+  (`crates/shell-model/src/used.rs`, tested). Starts from the start menu, the taskbar and Super+Alt+N count; a program
+  started from a terminal or the Run box does not. The counts stay on the computer, in
+  `~/.local/state/zohara/used-programs.txt` (readable by the person alone), and nothing is counted while `recommended = false`
+  in the preset. Recent documents are not shown. Code: `crates/shell-services/src/counted_apps.rs` (tested).
+* VM tests 135 (pins) and 138 (Recommended) are written and NOT RUN.
+
 ## Notification sounds
 
 A notification plays a short sound from the freedesktop sound theme. The sound is the `sound-file` hint when it names a
@@ -1105,10 +1118,11 @@ its id, whatever the case, or by the last part of a dotted id; a program with no
 (the labels and the new-instance rule are tested), the actions in `crates/shell-services/src/apps.rs` (tested), and
 `AppsService::actions` / `launch_action` in `crates/shell-adapter`.
 
-Not in the menu: Pin or Unpin (a change of the preset goes through the preset's apply, which also changes the sizes and
-the undo history: a decision for the owner, not done here) and Force quit (the shell cannot tell a window has stopped
-answering; only the compositor's window menu knows, see "Force quit" above). VM test 78 (`compositor/vm/tests/78-taskbar-menu.py`)
-passes.
+"Pin to taskbar" or "Unpin from taskbar" stands under New window, see "Pinned programs on the taskbar". Not in the menu:
+Force quit (the shell cannot tell a window has stopped answering; only the compositor's window menu knows, see "Force
+quit" above). VM test 78 (`compositor/vm/tests/78-taskbar-menu.py`) passed before the pin item was added; it clicks no
+item. Until 25 December 2026 the real shell showed no actions of the program in this menu: `WithSizes`
+(`bins/zohara-shell/src/sizes_entry.rs`) did not pass them on. It does now (tested).
 
 ## Pinned programs on the taskbar
 
@@ -1119,7 +1133,25 @@ to a window like a `.desktop` file is, so `firefox` is the window `org.mozilla.f
 menu"), with New window and no Close. Code: `build_task_list` and `pin_button` in `crates/shell-parts/src/lib.rs`.
 The Dock part is still a prototype and is not used for this. Test: `crates/shell-parts/tests/pinned_gtk.rs` (GTK, under
 Xvfb: run with `GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none xvfb-run cargo test -p shell-parts --test pinned_gtk -- --ignored`,
-passed in the container). Pinning and unpinning from the menu are NOT done (see "Taskbar menu").
+passed in the container).
+
+Pin and Unpin in a button's menu write the `pinned` list of every Tasks part in `~/.config/zohara/desktop.toml` and
+nothing else in the file: comments, order and sizes stay (`preset::edit::pin`, tested). It is not a preset "apply": no
+entry in the undo history, and loading another preset brings that preset's own pins. With no file yet the built-in preset
+is written first, as the window of sizes does. A file that is not valid is left alone and the reason goes to the shell's
+error output. The bars show the change at once, without being made again (`taskbar::with_changes`, tested). Only a
+program with a `.desktop` file can be pinned; one that is pinned can always be unpinned. The shell logs
+`taskbar:pinned:<id>` and `taskbar:unpinned:<id>`. Not done: dragging to pin or to change the order, and pinning to the
+taskbar from the start menu. VM test 136 is written and NOT RUN.
+
+## The window in use on the taskbar
+
+The button of the window in use is lighter and has a thin line under it in the text's colour (class
+`zohara-task-active`); a group's button has it when one of its windows is in use. A click on the button of the window in
+use minimises it, and the next click brings it back (`taskbar::click`, tested). A row of a group's list, a picture of the
+card and Super+Alt+N only ever show the window. The shell logs `taskbar:in-use:<title>`. VM test 137 is written and NOT
+RUN. Tests 50 and 53 began with a click on the button of the window in use; they now go by way of the other window and
+have to be run again.
 
 ## Super+Alt+1 to 9: the taskbar's programs
 

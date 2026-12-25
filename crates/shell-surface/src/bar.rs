@@ -74,6 +74,11 @@ pub struct SurfaceManager {
     on_desktop_click: Option<Rc<dyn Fn(WorkspaceId)>>,
     /// Optional window activation callback for Tasks parts.
     on_window_click: Option<Rc<dyn Fn(WindowId)>>,
+    /// Minimises a window whose task button is clicked while it is in use.
+    on_window_minimise: Option<Rc<dyn Fn(WindowId)>>,
+    /// Pins or unpins a program from a task button's menu, and what was changed that way since `bars` was read.
+    on_pin: Option<Rc<dyn Fn(&str, bool)>>,
+    pin_changes: Rc<RefCell<Vec<(String, bool)>>>,
     /// Optional close callback for the windows listed by a grouped task button.
     on_window_close: Option<Rc<dyn Fn(WindowId)>>,
     /// The window pictures for the task buttons' cards (`None`: no cards).
@@ -138,6 +143,9 @@ impl SurfaceManager {
             desktops: Rc::new(RefCell::new(Vec::new())),
             on_desktop_click: None,
             on_window_click: None,
+            on_window_minimise: None,
+            on_pin: None,
+            pin_changes: Rc::new(RefCell::new(Vec::new())),
             on_window_close: None,
             thumbs: None,
             on_window_button: None,
@@ -167,6 +175,8 @@ impl SurfaceManager {
     /// Replace all active bar surfaces from the current `bars` and `look`.
     pub fn update(&mut self, bars: Vec<BarConfig>, look: LookConfig) {
         self.bars = bars;
+        // the new list of pins has what was changed before
+        self.pin_changes.borrow_mut().clear();
         self.look = look;
         update_bar_css(&self.css_provider, &self.look, &self.bars);
         self.rebuild();
@@ -237,6 +247,21 @@ impl SurfaceManager {
     pub fn set_on_window_click(&mut self, cb: Option<Rc<dyn Fn(WindowId)>>) {
         self.on_window_click = cb;
         self.rebuild();
+    }
+
+    /// Set what minimises a window when its task button is clicked while it is in use. Bars made from now on have it.
+    pub fn set_on_window_minimise(&mut self, cb: Rc<dyn Fn(WindowId)>) {
+        self.on_window_minimise = Some(cb);
+    }
+
+    /// Set what pins and unpins programs. It says that it was done with `pin_changed`. Bars made from now on have it.
+    pub fn set_on_pin(&mut self, cb: Rc<dyn Fn(&str, bool)>) {
+        self.on_pin = Some(cb);
+    }
+
+    /// A program was pinned or unpinned: the bars show it without being made again.
+    pub fn pin_changed(&self, app: &str, pinned: bool) {
+        self.pin_changes.borrow_mut().push((app.to_owned(), pinned));
     }
 
     /// Set the callback invoked when a window is closed from a grouped task button's list.
@@ -346,6 +371,9 @@ impl SurfaceManager {
             windows: Some(Rc::clone(&self.windows)),
             marks: Some(Rc::clone(&self.task_marks)),
             on_window_click: self.on_window_click.clone(),
+            on_window_minimise: self.on_window_minimise.clone(),
+            on_pin: self.on_pin.clone(),
+            pin_changes: Some(Rc::clone(&self.pin_changes)),
             on_window_close: self.on_window_close.clone(),
             thumbs: self.thumbs.clone(),
             on_window_button: self.on_window_button.clone(),
@@ -497,6 +525,13 @@ fn bar_css(look: &LookConfig, bars: &[BarConfig]) -> String {
     css.push_str(&format!(
         " window.zohara-bar .zohara-workspaces button.active {{ background: {}; color: #ffffff; }}",
         look.accent
+    ));
+    // the window in use: a lighter button with a thin line under it, in the text's own colour, so that it is not taken
+    // for one that asks for attention
+    css.push_str(&format!(
+        " window.zohara-bar button.zohara-task-active {{ background: rgba(127, 127, 127, 0.34); \
+          box-shadow: inset 0 -2px 0 {text}; }} \
+          window.zohara-bar button.zohara-task-active:hover {{ background: rgba(127, 127, 127, 0.46); }}"
     ));
     // the taskbar's marks: the count, the progress line along the foot, and the attention line under a button
     css.push_str(&format!(

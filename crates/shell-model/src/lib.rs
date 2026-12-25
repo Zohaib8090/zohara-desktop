@@ -18,6 +18,7 @@ pub mod screenshot;
 pub mod taskbar;
 pub mod thumbs;
 pub mod tray;
+pub mod used;
 
 use serde::{Deserialize, Serialize};
 

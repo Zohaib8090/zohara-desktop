@@ -74,9 +74,10 @@ def session(run, env=(), shell=False, keep_choices=False):
     global _prepared
     sh('sudo systemctl stop zt 2>/dev/null')
     # a text size that an earlier test chose would move everything this one clicks
+    # pins and counts of the start menu from an earlier test would move what stands under them
     # the accessibility choices of an earlier test (sticky keys, a magnifier) would stay on; test 118 keeps them itself
     choices = '' if keep_choices else ' ~/.local/state/zohara/access.toml'
-    sh(f'rm -f ~/.local/state/zohara/text-size.toml{choices}; XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus '
+    sh(f'rm -f ~/.local/state/zohara/text-size.toml ~/.local/state/zohara/start-pins.txt ~/.local/state/zohara/used-programs.txt{choices}; XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus '
        'gsettings reset org.gnome.desktop.interface text-scaling-factor 2>/dev/null; true')
     if not _prepared:
         prepare()

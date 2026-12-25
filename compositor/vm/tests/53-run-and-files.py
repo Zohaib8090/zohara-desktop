@@ -1,7 +1,7 @@
 # session: start-zshell.sh
 # env: GSK_RENDERER=cairo
 # Super+R runs a typed command; Escape closes the box without running; Super+E opens the home folder.
-nap(3); click(170, 776)
+nap(3); click(90, 776); nap(1); click(170, 776)   # by way of ONE: a click on the button of the window in use minimises it
 sh('rm -f /tmp/wmtest/ran /tmp/wmtest/opened')
 boxes = lambda: int(sh('pgrep -fcx "zohara-shell --run"').strip() or 0)
 key('meta_l', 'r'); nap(3); check("Super+R opens the box", boxes() == 1, boxes())

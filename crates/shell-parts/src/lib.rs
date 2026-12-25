@@ -31,6 +31,7 @@ use gtk4::{Box as GtkBox, Label, Orientation, Widget};
 use shell_adapter::{AppEntry, AppsService};
 use shell_model::preset::PartSpec;
 use shell_model::marks::{TaskMarks, attention_for, badge_for};
+use shell_model::taskbar::{self, Click};
 use shell_model::{AppId, SurfaceRect, WindowId, WindowInfo, WorkspaceId, WorkspaceInfo};
 use ui_sizes::BarSizes;
 
@@ -51,6 +52,12 @@ pub struct PartContext {
     pub workspaces: Option<Rc<RefCell<Vec<WorkspaceInfo>>>>,
     pub on_workspace_click: Option<Rc<dyn Fn(WorkspaceId)>>,
     pub on_window_click: Option<Rc<dyn Fn(WindowId)>>,
+    /// Minimises a window: a click on the button of the window in use. `None`: such a click shows it again.
+    pub on_window_minimise: Option<Rc<dyn Fn(WindowId)>>,
+    /// Pins (`true`) or unpins a program on the taskbar, by its `.desktop` name. `None`: the menus have no such item.
+    pub on_pin: Option<Rc<dyn Fn(&str, bool)>>,
+    /// What was pinned and unpinned since the bar's own list of pins was read.
+    pub pin_changes: Option<Rc<RefCell<Vec<(String, bool)>>>>,
     /// Closes a window from its group's list in the task list.
     pub on_window_close: Option<Rc<dyn Fn(WindowId)>>,
     /// Told where a window's button is, when that changes: in points from the corner of the bar's window.
@@ -552,7 +559,7 @@ fn in_box(w: &Widget, target: &GtkBox) -> bool {
 }
 
 /// A new group button: a click opens the list of its windows, and resting on it the card of their pictures (`thumbs`).
-fn make_group(ctx: &PartContext, thumbs: bool) -> Group {
+fn make_group(ctx: &PartContext, thumbs: bool, pins: &Rc<RefCell<Vec<String>>>) -> Group {
     let content = GtkBox::new(Orientation::Horizontal, 4);
     let list = GtkBox::new(Orientation::Vertical, 2);
     list.add_css_class("zohara-task-list");
@@ -573,7 +580,7 @@ fn make_group(ctx: &PartContext, thumbs: bool) -> Group {
     });
     let app = Rc::new(RefCell::new(String::new()));
     let windows = Rc::new(RefCell::new(Vec::new()));
-    let menu = task_menu::attach(&button, Rc::clone(&app), Rc::clone(&windows), ctx);
+    let menu = task_menu::attach(&button, Rc::clone(&app), Rc::clone(&windows), pins, ctx);
     let card = thumbs.then(|| thumbs::attach(&button, Rc::clone(&app), ctx)).flatten();
     Group {
         _menu: menu,
@@ -686,8 +693,34 @@ fn tell_marks(ctx: &PartContext, told: Vec<String>) {
     }
 }
 
-/// What the task list was last made from: the windows (id, title, program) and the room there was for them.
-type Made = (Vec<(String, String, String)>, Option<i32>, TaskMarks);
+/// What the task list was last made from: the windows (id, title, program), the room there was for them, their marks,
+/// and the pins changed since.
+type Made = (Vec<(String, String, String)>, Option<i32>, TaskMarks, Vec<(String, bool)>);
+
+/// Marks the button of the window in use, or its group's. A minimised window is not in use.
+fn mark_in_use(tasks: &[Task], groups: &[(String, Group)], windows: &[WindowInfo], on_event: &PartOnEvent) {
+    let in_use = windows.iter().find(|w| w.active && !w.minimized);
+    let is = |id: &str| in_use.is_some_and(|w| w.id.0 == id);
+    let mark = |button: &gtk4::Button, on: bool| {
+        if button.has_css_class("zohara-task-active") == on {
+            return;
+        }
+        if on {
+            button.add_css_class("zohara-task-active");
+        } else {
+            button.remove_css_class("zohara-task-active");
+        }
+        if on && let (Some(emit), Some(w)) = (on_event, in_use) {
+            emit(&format!("taskbar:in-use:{}", w.title));
+        }
+    };
+    for task in tasks {
+        mark(&task.button, is(&task.id));
+    }
+    for (_, group) in groups {
+        mark(&group.button, group.windows.borrow().iter().any(|id| is(&id.0)));
+    }
+}
 
 /// `group`: the windows of one program may share a button when the bar is too full (the preset's `group`).
 fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails: bool) -> Widget {
@@ -714,9 +747,12 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
     // the pinned programs, each once; a button for each one that is not running, made the first time it is needed
     let pinned = pinned_programs(pinned);
     let pins: RefCell<Vec<Pin>> = RefCell::default();
+    // the pinned programs as they are now, for the buttons' menus
+    let pins_now: Rc<RefCell<Vec<String>>> = Rc::default();
 
     let sync_box = move |target: &GtkBox| {
         let current: Vec<WindowInfo> = windows_ref.borrow().clone();
+        let changes = ctx.pin_changes.as_ref().map(|c| c.borrow().clone()).unwrap_or_default();
         let marks: TaskMarks = ctx.marks.as_ref().map(|m| m.borrow().clone()).unwrap_or_default();
         // the list stands in a scrolled window (with a viewport between), and that stands on the bar beside the
         // other parts; the room changes when they do or the bar does, with the same windows
@@ -734,8 +770,10 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
                 .collect(),
             room,
             marks.clone(),
+            changes.clone(),
         );
         if last.borrow().as_ref() == Some(&made) {
+            mark_in_use(&tasks.borrow(), &groups.borrow(), &current, &ctx.on_event);
             // the same buttons, which may have been laid out or moved since
             if let Some(tell) = &ctx.on_window_button {
                 tell_places(target, &tasks.borrow(), &groups.borrow(), &mut places.borrow_mut(), tell);
@@ -775,12 +813,24 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
                     button.add_css_class("zohara-task-btn");
                     if let Some(ref click_cb) = ctx.on_window_click {
                         let cb = Rc::clone(click_cb);
+                        let minimise = ctx.on_window_minimise.clone();
+                        let windows = Rc::clone(&windows_ref);
                         let wid = w.id.clone();
-                        button.connect_clicked(move |_| cb(wid.clone()));
+                        button.connect_clicked(move |_| {
+                            let what = windows
+                                .borrow()
+                                .iter()
+                                .find(|w| w.id == wid)
+                                .map_or(Click::Show, |w| taskbar::click(w.active, w.minimized));
+                            match &minimise {
+                                Some(minimise) if what == Click::Minimise => minimise(wid.clone()),
+                                _ => cb(wid.clone()),
+                            }
+                        });
                     }
                     let app = Rc::new(RefCell::new(String::new()));
                     let windows = Rc::new(RefCell::new(vec![w.id.clone()]));
-                    let menu = task_menu::attach(&button, Rc::clone(&app), windows, &ctx);
+                    let menu = task_menu::attach(&button, Rc::clone(&app), windows, &pins_now, &ctx);
                     let card = thumbs.then(|| thumbs::attach(&button, Rc::clone(&app), &ctx)).flatten();
                     tasks.push(Task {
                         _menu: menu,
@@ -832,18 +882,20 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
             .map(|w| w.app_id.as_ref().map_or("", |a| a.0.as_str()))
             .collect();
         // pins and windows are compared as programs, so a pin "firefox" is the window "org.mozilla.firefox"
-        for app in &pinned {
+        for app in pinned.iter().chain(changes.iter().map(|(app, _)| app)) {
             known.borrow_mut().look_for(app, &ctx);
         }
         let key = |app: &str| icons::program_key(&known.borrow().apps, app);
+        let pinned = taskbar::with_changes(&pinned, &changes, &|a, b| key(a) == key(b));
         let pin_keys = pinned_programs(&pinned.iter().map(|a| key(a)).collect::<Vec<_>>());
+        *pins_now.borrow_mut() = pin_keys.clone();
         let keys: Vec<String> = apps.iter().map(|a| key(a)).collect();
         // a pinned program that runs is shown by its windows' buttons; one that does not has a button to start it
         let (ranks, pin_buttons): (Vec<usize>, Vec<gtk4::Button>) = pin_keys
             .iter()
             .enumerate()
             .filter(|(_, app)| !keys.contains(app))
-            .map(|(rank, app)| (rank, pin_button(app, &ctx, &known, &pins, size)))
+            .map(|(rank, app)| (rank, pin_button(app, &ctx, &known, &pins, &pins_now, size)))
             .unzip();
         // every button is measured on the bar, where the bar's style applies; those not shown leave it again below
         for button in &pin_buttons {
@@ -892,7 +944,7 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
             let at = match groups.iter().position(|(a, _)| *a == app) {
                 Some(at) => at,
                 None => {
-                    groups.push((app.clone(), make_group(&ctx, thumbs)));
+                    groups.push((app.clone(), make_group(&ctx, thumbs, &pins_now)));
                     groups.len() - 1
                 }
             };
@@ -905,6 +957,7 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
         }
         // groups no longer needed are dropped, which takes their lists down
         groups.retain(|(app, _)| used.contains(app));
+        mark_in_use(&tasks, &groups, &current, &ctx.on_event);
         // stable: the pinned programs first, in their order, then the rest in their windows' order
         ranked.sort_by_key(|(rank, _)| *rank);
         let shown: Vec<Widget> = ranked.into_iter().map(|(_, w)| w).collect();
@@ -978,6 +1031,7 @@ fn pin_button(
     ctx: &PartContext,
     known: &RefCell<Known>,
     pins: &RefCell<Vec<Pin>>,
+    pins_now: &Rc<RefCell<Vec<String>>>,
     size: i32,
 ) -> gtk4::Button {
     if let Some(pin) = pins.borrow().iter().find(|p| p.app == app) {
@@ -1010,6 +1064,7 @@ fn pin_button(
         &button,
         Rc::new(RefCell::new(app.to_owned())),
         Rc::new(RefCell::new(Vec::new())),
+        pins_now,
         ctx,
     );
     pins.borrow_mut().push(Pin {
