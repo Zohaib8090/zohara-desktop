@@ -36,6 +36,7 @@ pub struct HeadInfo {
     pub mode: usize,
     pub position: (i32, i32),
     pub scale: f64,
+    pub transform: smithay::utils::Transform,
 }
 
 struct SentHead {
@@ -137,7 +138,7 @@ fn state_of(sent: &SentHead) {
         head.current_mode(mode);
     }
     head.position(info.position.0, info.position.1);
-    head.transform(Transform::Normal);
+    head.transform(info.transform.into());
     head.scale(info.scale);
     if head.version() >= 4 {
         head.adaptive_sync(head::AdaptiveSyncState::Disabled);
@@ -150,6 +151,22 @@ struct HeadData(String);
 struct ModeData {
     head: String,
     mode: ModeInfo,
+}
+
+/// The transform a program names, as the screen's own.
+fn turn_of_wire(t: Transform) -> smithay::utils::Transform {
+    use smithay::utils::Transform as Turn;
+    match t {
+        Transform::Normal => Turn::Normal,
+        Transform::_90 => Turn::_90,
+        Transform::_180 => Turn::_180,
+        Transform::_270 => Turn::_270,
+        Transform::Flipped => Turn::Flipped,
+        Transform::Flipped90 => Turn::Flipped90,
+        Transform::Flipped180 => Turn::Flipped180,
+        Transform::Flipped270 => Turn::Flipped270,
+        _ => Turn::Normal,
+    }
 }
 
 /// What one head of a configuration asks.
@@ -338,8 +355,7 @@ impl Dispatch2<ZwlrOutputConfigurationHeadV1, State> for ConfigHeadData {
                         return twice();
                     }
                     asked.transform_set = true;
-                    // turning screens is not there yet
-                    asked.impossible |= t != Transform::Normal;
+                    asked.wish.turn = Some(turn_of_wire(t));
                 }
                 WEnum::Unknown(_) => resource.post_error(Error::InvalidTransform, "no such transform"),
             },
