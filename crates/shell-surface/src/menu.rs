@@ -311,7 +311,7 @@ fn install_menu_css(look: &LookConfig, sizes: &MenuSizes) -> CssProvider {
     });
     let text = sizes
         .text
-        .map(|t| format!("box.zohara-start-menu {{ font-size: {t}px; }} "))
+        .map(|t| format!("box.zohara-start-menu {{ font-size: {}; }} ", crate::bar::font_size(i32::from(t))))
         .unwrap_or_default();
     // Nearly solid when blur is off; translucent when blur is on.
     let alpha = if look.glass.blur {
