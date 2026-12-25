@@ -318,6 +318,8 @@ pub enum PartSpec {
     },
     /// The removable drives (USB sticks and cards): a button with a card, shown only while one is plugged in.
     Drives,
+    /// The Task View button: toggles the window overview (Super+W). Put right after the start button.
+    TaskView,
     Workspaces {
         #[serde(default = "default_true")]
         show_names: bool,
@@ -378,6 +380,7 @@ pub const PART_NAMES: &[&str] = &[
     "media",
     "notifications",
     "drives",
+    "task-view",
     "workspaces",
     "window-title",
     "app-menu",
@@ -410,6 +413,7 @@ impl PartSpec {
             Self::Media { .. } => "media",
             Self::Notifications { .. } => "notifications",
             Self::Drives => "drives",
+            Self::TaskView => "task-view",
             Self::Workspaces { .. } => "workspaces",
             Self::WindowTitle { .. } => "window-title",
             Self::AppMenu => "app-menu",
@@ -435,6 +439,23 @@ pub fn with_drive_button(bars: &[BarConfig]) -> Vec<BarConfig> {
     for bar in &mut bars {
         if let Some(at) = bar.part.iter().position(|p| matches!(p, PartSpec::QuickSettings { .. })) {
             bar.part.insert(at + 1, PartSpec::Drives);
+            break;
+        }
+    }
+    bars
+}
+
+/// The bars as they are built: a preset saved before the Task View button existed has none, so one is put right after
+/// the start button of the first bar that has one. A preset that places it itself is left as it is, and a bar without a
+/// start button gets none.
+pub fn with_task_view(bars: &[BarConfig]) -> Vec<BarConfig> {
+    let mut bars = bars.to_vec();
+    if bars.iter().any(|b| b.part.contains(&PartSpec::TaskView)) {
+        return bars;
+    }
+    for bar in &mut bars {
+        if let Some(at) = bar.part.iter().position(|p| matches!(p, PartSpec::LauncherButton { .. })) {
+            bar.part.insert(at + 1, PartSpec::TaskView);
             break;
         }
     }
@@ -490,5 +511,25 @@ mod drive_button_tests {
         assert_eq!(with_drive_button(&none), none.to_vec());
         let plain = [bar(vec![PartSpec::AppMenu])];
         assert_eq!(with_drive_button(&plain), plain.to_vec());
+    }
+
+    #[test]
+    fn the_task_view_button_comes_after_the_start_button_once() {
+        let start = PartSpec::LauncherButton { icon: None };
+        let built = with_task_view(&[bar(vec![PartSpec::Separator, start.clone(), PartSpec::Separator]), bar(vec![start.clone()])]);
+        assert_eq!(built[0].part, vec![PartSpec::Separator, start.clone(), PartSpec::TaskView, PartSpec::Separator]);
+        assert_eq!(built[1].part, vec![start.clone()], "one is enough");
+        // placed by the preset itself: left as it is
+        let own = [bar(vec![start.clone(), PartSpec::TaskView])];
+        assert_eq!(with_task_view(&own), own.to_vec());
+        // no start button on the bar: none is added
+        let plain = [bar(vec![PartSpec::Spacer { flex: true }])];
+        assert_eq!(with_task_view(&plain), plain.to_vec());
+    }
+
+    #[test]
+    fn task_view_has_its_own_name() {
+        assert_eq!(PartSpec::TaskView.kind(), "task-view");
+        assert!(PART_NAMES.contains(&"task-view"));
     }
 }
