@@ -152,7 +152,7 @@ impl StartMenuHandle {
     /// Launch an app by id via `AppsService`.
     pub fn launch_app(&self, app_id: &str) {
         let id = AppId::from(app_id);
-        if let Err(err) = self.apps_service.launch(&id) {
+        if let Err(err) = crate::launch::start(&*self.apps_service, &id, false) {
             eprintln!("shell-parts: launch {app_id} failed: {err}");
             return;
         }
@@ -550,6 +550,7 @@ fn render_main_sections(
 
     let folders_flow = FlowBox::new();
     folders_flow.set_selection_mode(SelectionMode::None);
+    enter_presses(&folders_flow);
     folders_flow.set_homogeneous(true);
     folders_flow.set_min_children_per_line(sizes.folders);
     folders_flow.set_max_children_per_line(sizes.folders);
@@ -667,6 +668,7 @@ fn render_all_apps(
     let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
     let letters = FlowBox::new();
     letters.set_selection_mode(SelectionMode::None);
+    enter_presses(&letters);
     letters.set_homogeneous(true);
     letters.set_min_children_per_line(9);
     letters.set_max_children_per_line(9);
@@ -713,6 +715,20 @@ fn render_all_apps(
     }
 }
 
+/// Tab and the arrows stop on the cell around a grid's button, not on the button: Enter there presses it too. A folder's
+/// cell holds a column with the folder's own button first.
+fn enter_presses(flow: &FlowBox) {
+    flow.connect_child_activated(|_, cell| {
+        let button = cell.child().and_then(|child| match child.downcast::<Button>() {
+            Ok(button) => Some(button),
+            Err(column) => column.first_child().and_downcast::<Button>(),
+        });
+        if let Some(button) = button {
+            button.emit_clicked();
+        }
+    });
+}
+
 fn build_app_grid(
     sizes: Sizes,
     apps: &[AppEntry],
@@ -729,6 +745,7 @@ fn build_app_grid(
     flow.set_max_children_per_line(sizes.columns);
     flow.set_row_spacing(sizes.spacing.unsigned_abs() / 2);
     flow.set_column_spacing(sizes.spacing.unsigned_abs() / 2);
+    enter_presses(&flow);
     for app in apps {
         let btn = make_app_button(
             Shape::Tile,
@@ -793,8 +810,14 @@ fn make_app_button(
         let svc = Rc::clone(apps_service);
         let ev = on_event.clone();
         let close = on_close.clone();
-        btn.connect_clicked(move |_| {
-            if let Err(err) = svc.launch(&id) {
+        btn.connect_clicked(move |button| {
+            // with Shift held a new one is always started, as on the taskbar
+            let shift = button
+                .display()
+                .default_seat()
+                .and_then(|seat| seat.keyboard())
+                .is_some_and(|keys| keys.modifier_state().contains(gtk4::gdk::ModifierType::SHIFT_MASK));
+            if let Err(err) = crate::launch::start(&*svc, &id, shift) {
                 eprintln!("shell-parts: launch {} failed: {err}", id.0);
                 return;
             }
