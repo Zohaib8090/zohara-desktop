@@ -99,6 +99,8 @@ impl SessionLockHandler for State {
         self.lock.waiting = None;
         self.lock.screens_left.clear();
         self.lock.surfaces.clear();
+        // the shell was told nothing while locked: what was latched, locked or let go at the lock screen is told now
+        self.say_held();
         self.focus_top();
         self.pointer_to(self.pointer_location, smithay::backend::input::InputTime::now());
     }
