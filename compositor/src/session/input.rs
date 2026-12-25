@@ -205,7 +205,7 @@ impl State {
         let Some(spot) = self.corner_watch.enter(crate::corners::spot_at(at, &screens)) else { return };
         let grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
         let full = self.space.outputs().any(|o| self.fullscreen_on(o).is_some());
-        let panel = self.pick.is_some() || self.switcher.is_some() || self.overview.is_some() || self.displays.is_some() || self.layouts.is_some();
+        let panel = self.choosing() || self.switcher.is_some() || self.overview.is_some() || self.displays.is_some() || self.layouts.is_some();
         if self.lock.locked || self.buttons_down > 0 || grabbed || full || panel || self.pointer_held() {
             return;
         }
@@ -260,9 +260,8 @@ impl State {
                 self.pointer_moved_to(to, event.time());
                 self.corner_motion(self.pointer_location);
                 self.hover_motion();
-                if self.pick.is_some() {
-                    self.pick_move(self.pointer_location, None);
-                    self.cursor_status = CursorImageStatus::Named(CursorIcon::Crosshair);
+                if self.choosing() {
+                    self.chooser_motion();
                 }
             }
             InputEvent::PointerButton { event } => self.pointer_button(event.button_code(), event.state(), event.time()),
@@ -271,6 +270,11 @@ impl State {
                 self.locate.ctrl.spoil();
                 self.keys_used();
                 let source = event.source();
+                // Super+Ctrl and the wheel: how much of the window under the pointer is seen through
+                let notches = event.amount_v120(Axis::Vertical).map_or_else(|| event.amount(Axis::Vertical).unwrap_or(0.0) / 15.0, |v| v / 120.0);
+                if self.opacity_wheel(notches) {
+                    return;
+                }
                 // a finger on a touchpad scrolls with the touchpad's speed, a wheel or a mouse with the mouse's
                 let speed = if source == AxisSource::Finger { self.config.touchpad.scroll_speed } else { self.config.mouse.scroll_speed };
                 let amount = |axis| event.amount(axis).unwrap_or_else(|| event.amount_v120(axis).unwrap_or(0.0) * 15.0 / 120.0);
@@ -306,7 +310,8 @@ impl State {
                 if self.edge_touch_motion(event.slot(), location, Event::time(&event)) {
                     return;
                 }
-                if self.pick.is_some() {
+                if self.choosing() {
+                    self.colour_move(location, Some(event.slot()));
                     self.pick_move(location, Some(event.slot()));
                     return;
                 }
@@ -327,7 +332,8 @@ impl State {
                 if self.edge_touch_up(event.slot()) {
                     return;
                 }
-                if self.pick.is_some() {
+                if self.choosing() {
+                    self.colour_release(Some(event.slot()));
                     self.pick_done(Some(event.slot()));
                     return;
                 }
@@ -346,6 +352,11 @@ impl State {
             }
             InputEvent::TouchCancel { .. } => {
                 self.gesture.edge = None;
+                // the colour picker was following the finger: it closes, and nothing is taken
+                if self.colour_picker.as_ref().is_some_and(|p| p.finger.is_some()) {
+                    self.end_colour_pick();
+                }
+                self.pick_cancel_touch();
                 self.cancel_touches();
             }
             InputEvent::TouchFrame { .. } => {
@@ -496,10 +507,16 @@ impl State {
                 }
                 return FilterResult::Forward;
             }
-            // while a part of the screen is being chosen nothing is typed; Escape gives up
-            if state.pick.is_some() && !sym.is_modifier_key() {
-                if sym == Keysym::Escape {
-                    state.end_pick();
+            // while something is being chosen for a picture nothing is typed. While its delay counts the programs have the
+            // keys again, and only Escape is ours: it stops the count. The key that locks, the console keys and Ctrl+Alt
+            // stay what they are: a chooser left open must not stop the screen from being locked
+            let counting_stopped = sym == Keysym::Escape && state.pick.as_ref().is_some_and(|p| p.counting());
+            if (state.choosing() && !sym.is_modifier_key() && !kept) || counting_stopped {
+                match sym {
+                    _ if state.colour_picker.is_none() => state.pick_key(sym, mods.shift, mods.ctrl),
+                    Keysym::Escape => state.end_colour_pick(),
+                    Keysym::Return | Keysym::KP_Enter => state.colour_take(),
+                    _ => {}
                 }
                 state.suppressed_keys.insert(code);
                 return FilterResult::Intercept(Shortcut::Nothing);
@@ -705,9 +722,33 @@ impl State {
         self.pointer_moved_to(to, time);
         self.corner_motion(self.pointer_location);
         self.hover_motion();
-        if self.pick.is_some() {
+        if self.choosing() {
+            self.chooser_motion();
+        }
+    }
+
+    /// The wheel turned `notches` with Super and Ctrl held over a window: it is seen through more, or less, never under a
+    /// fifth. True when the scroll was for this, and no program gets it.
+    fn opacity_wheel(&mut self, notches: f64) -> bool {
+        let held = self.seat.get_keyboard().map(|k| k.modifier_state()).is_some_and(|m| m.logo && m.ctrl && !m.alt && !m.shift);
+        if !held || self.lock.locked || self.choosing() || self.overview.is_some() || self.shortcuts_inhibited() {
+            return false;
+        }
+        // a full-screen window is drawn solid whatever it is set to: the scroll is left to it
+        let Some(window) = self.window_at(self.pointer_location).filter(|w| windows::mode(w) != windows::Mode::Fullscreen) else { return false };
+        if notches != 0.0 {
+            windows::set_opacity(&window, windows::wheeled(windows::opacity_of(&window), notches));
+        }
+        true
+    }
+
+    /// The pointer moved while the chooser or the colour picker is open.
+    fn chooser_motion(&mut self) {
+        if self.colour_picker.is_some() {
+            self.colour_move(self.pointer_location, None);
+        } else {
             self.pick_move(self.pointer_location, None);
-            self.cursor_status = CursorImageStatus::Named(CursorIcon::Crosshair);
+            self.pick_cursor();
         }
     }
 
@@ -751,7 +792,16 @@ impl State {
             return;
         }
         // choosing a part of the screen: the buttons are for that and reach no program
-        if self.pick.is_some() {
+        if self.colour_picker.is_some() {
+            match (button_state, code) {
+                (ButtonState::Pressed, BTN_LEFT) => self.colour_press(self.pointer_location, None),
+                (ButtonState::Pressed, _) => self.end_colour_pick(),
+                (ButtonState::Released, BTN_LEFT) => self.colour_release(None),
+                _ => {}
+            }
+            return;
+        }
+        if self.choosing() {
             match (button_state, code) {
                 (ButtonState::Pressed, BTN_LEFT) => self.pick_begin(self.pointer_location, None),
                 (ButtonState::Pressed, _) => self.end_pick(),
@@ -827,7 +877,11 @@ impl State {
         if std::env::var_os("ZOHARA_DEBUG").is_some() && !self.text_input.secret() {
             eprintln!("zohara-session: touch down at {location:?} (desktop {:?})", self.bounds());
         }
-        if self.pick.is_some() {
+        if self.colour_picker.is_some() {
+            self.colour_press(location, Some(slot));
+            return;
+        }
+        if self.choosing() {
             self.pick_begin(location, Some(slot));
             return;
         }
@@ -1004,6 +1058,7 @@ impl State {
                 }
             }
             Action::ScreenshotArea => self.start_pick(),
+            Action::PickColour => self.start_colour_pick(),
             Action::ScreenshotWindow => self.screenshot_window(),
             Action::Screenshot => self.take_screenshot(&crate::shots::Shot::Screen),
             Action::Close
