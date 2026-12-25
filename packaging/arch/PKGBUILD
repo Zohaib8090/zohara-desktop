@@ -25,6 +25,7 @@ optdepends=(
     'xdg-utils: Open on the screenshot card'
     'xwayland-satellite: X11 programs'
     'xdg-desktop-portal-kde: file dialogs and the dark colour setting for programs'
+    'iio-sensor-proxy: the built-in screen turns with the laptop (tablets and 2-in-1s); nothing is turned without it'
 )
 backup=('etc/pam.d/zohara-lock')
 options=('!lto')
