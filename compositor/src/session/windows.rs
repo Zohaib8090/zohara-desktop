@@ -184,6 +184,8 @@ struct Placement {
     placed: bool,
     /// Opened at its remembered place: not centred.
     remembered: bool,
+    /// Maximised because it opened in tablet mode: it goes back when the mode ends.
+    by_tablet: bool,
     /// The app id its size is kept under, noted while it is open: Smithay forgets a window's app id and parent as soon as
     /// the program takes its picture away, which many do just before they close.
     program: Option<String>,
@@ -223,6 +225,21 @@ type RuleAt = Option<(i32, i32)>;
 /// How solid a rule wants the window, 1 when no rule says.
 pub fn opacity_of(window: &Window) -> f32 {
     placement(window).look.opacity.unwrap_or(1.0)
+}
+
+pub fn set_by_tablet(window: &Window, on: bool) {
+    placement(window).by_tablet = on;
+}
+
+/// Whether tablet mode maximised this window; asked once, as the mode ends.
+pub fn take_by_tablet(window: &Window) -> bool {
+    std::mem::take(&mut placement(window).by_tablet)
+}
+
+/// Maximised, or full screen from maximised.
+pub fn is_or_was_maximised(window: &Window) -> bool {
+    let p = placement(window);
+    p.mode == Mode::Maximized || (p.mode == Mode::Fullscreen && p.before_fullscreen == Mode::Maximized)
 }
 
 /// Whether a rule switched the window's animations off.
@@ -690,6 +707,12 @@ impl State {
             .or_else(|| self.space.outputs().next().cloned())
     }
 
+    /// The screen of the window in use, else the one under the pointer.
+    pub fn screen_in_use(&self) -> Option<Output> {
+        let window = self.focused_window();
+        window.and_then(|w| self.output_for(&w)).or_else(|| self.output_at(self.pointer_location))
+    }
+
     fn output_at(&self, pos: Point<f64, Logical>) -> Option<Output> {
         self.space.outputs().find(|o| self.space.output_geometry(o).is_some_and(|g| g.to_f64().contains(pos))).cloned()
     }
@@ -721,6 +744,8 @@ impl State {
     pub fn hit(&self, pos: Point<f64, Logical>) -> Option<Hit> {
         let output = self.output_at(pos);
         let full = output.as_ref().and_then(|o| self.fullscreen_on(o));
+        // before the map of layers is taken below: it is locked, and taking it twice would freeze the session
+        let dialog = self.admin_dialog();
         let layer_hit = |layers: &[Layer]| -> Option<Hit> {
             let output = output.as_ref()?;
             let geo = self.space.output_geometry(output)?;
@@ -728,7 +753,7 @@ impl State {
             let rel = pos - geo.loc.to_f64();
             for &layer in layers {
                 // topmost first; a surface whose input region does not take the point lets it through to the next one
-                for l in map.layers_on(layer).rev() {
+                for l in map.layers_on(layer).rev().filter(|l| !self.barred_by_dialog(dialog.as_ref(), l)) {
                     let lgeo = map.layer_geometry(l).unwrap_or_default();
                     if let Some((surface, p)) = l.surface_under(rel - lgeo.loc.to_f64(), WindowSurfaceType::ALL) {
                         let origin = (p + lgeo.loc + geo.loc).to_f64();
@@ -765,7 +790,9 @@ impl State {
 
     /// An open menu holds the keyboard and ignores every other change, so it is closed before focus goes elsewhere.
     fn close_menu_unless(&mut self, target: Option<&WlSurface>) {
-        if self.popup_grab.as_ref().is_some_and(|(root, _)| Some(root) != target) {
+        let Some((root, _)) = &self.popup_grab else { return };
+        // the password dialog's own list of users is not closed by a window that comes forward behind it
+        if Some(root) != target && self.admin_dialog().as_ref() != Some(root) {
             self.dismiss_popups();
         }
     }
@@ -826,8 +853,7 @@ impl State {
         self.raise_dialogs_of(window);
         // while locked a window may come forward behind the lock, but the keyboard stays where it is
         if let Some(t) = window.toplevel().filter(|_| !self.lock.locked) {
-            let keyboard = self.seat.get_keyboard().unwrap();
-            keyboard.set_focus(self, Some(t.wl_surface().clone()), SERIAL_COUNTER.next_serial());
+            self.give_keyboard(Some(t.wl_surface().clone()));
         }
         self.send_window_states();
     }
@@ -969,10 +995,19 @@ impl State {
                     return;
                 }
                 self.close_menu_unless(None);
-                let keyboard = self.seat.get_keyboard().unwrap();
-                keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+                self.give_keyboard(None);
             }
         }
+    }
+
+    /// Gives the keyboard to a surface or to nobody. While the password dialog is up only the dialog gets it: a window
+    /// that had it for a moment would be told which keys are held, and so read parts of the password.
+    pub(crate) fn give_keyboard(&mut self, to: Option<WlSurface>) {
+        if !focus_allowed(self.admin_dialog().as_ref(), to.as_ref()) {
+            return;
+        }
+        let keyboard = self.seat.get_keyboard().unwrap();
+        keyboard.set_focus(self, to, SERIAL_COUNTER.next_serial());
     }
 
     /// A click or a touch on empty ground: no window is active. When every window is minimised, the last one comes
@@ -989,8 +1024,7 @@ impl State {
             w.set_activated(false);
         });
         self.send_window_states();
-        let keyboard = self.seat.get_keyboard().unwrap();
-        keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+        self.give_keyboard(None);
     }
 
     /// Shows the next window: minimised ones first, then the one longest left alone.
@@ -1089,6 +1123,8 @@ impl State {
 
     pub fn maximize(&mut self, window: &Window) {
         let now = self.current_rect(window);
+        // maximised again by the person or the program: tablet mode's end leaves it so
+        placement(window).by_tablet = false;
         let changes = matches!(mode(window), Mode::Normal) || is_zone(mode(window));
         {
             let mut p = placement(window);
@@ -1165,6 +1201,8 @@ impl State {
     }
 
     pub fn unmaximize(&mut self, window: &Window) {
+        // the person's own choice from here on
+        placement(window).by_tablet = false;
         let now = self.current_rect(window);
         let restore = {
             let mut p = placement(window);
@@ -1677,6 +1715,10 @@ impl State {
             // its picture was taken away before: it was remembered then
             return;
         }
+        // one that only ever was maximised by tablet mode has no size of its own to keep
+        if placement(window).by_tablet && restore_of(window).is_none_or(|r| r.size.w <= 0 || r.size.h <= 0) {
+            return;
+        }
         let rect = match mode(window) {
             Mode::Normal => now,
             _ => restore_of(window).filter(|r| r.size.w > 0 && r.size.h > 0).unwrap_or(now),
@@ -1780,10 +1822,17 @@ impl State {
             }
         }
         let overlay = layer.layer() == Layer::Overlay;
-        if appeared && takes_keyboard_on_sight(overlay, layer.can_receive_keyboard_focus(), layer.namespace(), self.of_our_shell(&layer)) {
+        let dialog = self.admin_dialog();
+        // an open program menu holds the keyboard itself: the password must not be typed into it
+        if appeared && dialog.as_ref() == Some(surface) {
+            self.dismiss_popups();
+        }
+        if appeared
+            && keyboard_may_go_to(dialog.as_ref(), surface)
+            && takes_keyboard_on_sight(overlay, layer.can_receive_keyboard_focus(), layer.namespace(), self.of_our_shell(&layer))
+        {
             self.close_menu_unless(Some(surface));
-            let keyboard = self.seat.get_keyboard().unwrap();
-            keyboard.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
+            self.give_keyboard(Some(surface.clone()));
         }
     }
 
@@ -1793,8 +1842,29 @@ impl State {
         client.and_then(|c| u32::try_from(c.pid).ok()).is_some_and(|pid| self.shell.pid() == Some(pid))
     }
 
-    /// A shell surface that asks for the whole keyboard (a launcher, a menu), topmost first.
+    /// Our shell's administrator password dialog, while it is on a screen.
+    pub(crate) fn admin_dialog(&self) -> Option<WlSurface> {
+        self.space.outputs().find_map(|output| {
+            let map = layer_map_for_output(output);
+            let found = map
+                .layers_on(Layer::Overlay)
+                .find(|l| l.namespace() == crate::shots::ADMIN && has_picture(l.wl_surface()) && self.of_our_shell(l));
+            found.map(|l| l.wl_surface().clone())
+        })
+    }
+
+    /// While the password dialog is up, another program's surface of the overlay layer is neither drawn nor touched: put
+    /// over the dialog it could say something else than what is really asked. Our shell's own (its keyboard) stay.
+    pub(crate) fn barred_by_dialog(&self, dialog: Option<&WlSurface>, layer: &smithay::desktop::LayerSurface) -> bool {
+        barred(dialog.is_some(), layer.layer() == Layer::Overlay, || self.of_our_shell(layer))
+    }
+
+    /// A shell surface that asks for the whole keyboard (a launcher, a menu), topmost first. The password dialog goes
+    /// before every other, so that nothing that comes up later is typed the password into.
     fn exclusive_layer(&self) -> Option<WlSurface> {
+        if let Some(dialog) = self.admin_dialog() {
+            return Some(dialog);
+        }
         for layer in [Layer::Overlay, Layer::Top] {
             for output in self.space.outputs() {
                 // a full-screen window hides the top layer, so it cannot hold the keyboard there
@@ -1843,6 +1913,20 @@ impl State {
     }
 }
 
+/// While the password dialog is up, the keyboard goes to it and to its own menus (the choice of user) alone.
+pub(crate) fn keyboard_may_go_to<T: PartialEq>(dialog: Option<&T>, to: &T) -> bool {
+    dialog.is_none_or(|dialog| dialog == to)
+}
+
+/// Whether the keyboard may be given to a surface, or to nobody (None), as things are.
+fn focus_allowed<T: PartialEq>(dialog: Option<&T>, to: Option<&T>) -> bool {
+    dialog.is_none() || dialog == to
+}
+
+fn barred(dialog_up: bool, overlay: bool, ours: impl FnOnce() -> bool) -> bool {
+    dialog_up && overlay && !ours()
+}
+
 /// A menu or launcher gets the keyboard as it appears. Our shell's notification pop-ups do not, though they can have
 /// it: their reply box takes it only when the person clicks. Another program's surface of that name is like any other.
 fn takes_keyboard_on_sight(overlay: bool, can_take: bool, namespace: &str, ours: bool) -> bool {
@@ -1858,6 +1942,20 @@ mod tests {
         assert!(super::takes_keyboard_on_sight(true, true, "zohara-notifications", false), "the name alone is nothing");
         assert!(!super::takes_keyboard_on_sight(false, true, "zohara-menu", true));
         assert!(!super::takes_keyboard_on_sight(true, false, "zohara-menu", false));
+        assert!(super::keyboard_may_go_to(None, &1));
+        assert!(super::keyboard_may_go_to(Some(&1), &1), "the password dialog and its own menus");
+        assert!(!super::keyboard_may_go_to(Some(&1), &2), "no other program's menu while it is up");
+    }
+
+    #[test]
+    fn nothing_takes_the_keyboard_from_the_password_dialog_or_covers_it() {
+        assert!(super::focus_allowed(None, Some(&1)) && super::focus_allowed::<i32>(None, None));
+        assert!(super::focus_allowed(Some(&1), Some(&1)));
+        assert!(!super::focus_allowed(Some(&1), Some(&2)), "a window that asks to be active");
+        assert!(!super::focus_allowed(Some(&1), None), "a click on empty ground");
+        assert!(super::barred(true, true, || false), "another program's overlay");
+        assert!(!super::barred(true, true, || true), "our own on-screen keyboard");
+        assert!(!super::barred(false, true, || false) && !super::barred(true, false, || false));
     }
 
     #[test]
