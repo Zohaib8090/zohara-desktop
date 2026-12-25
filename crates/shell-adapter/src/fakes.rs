@@ -678,6 +678,7 @@ mod tests {
                 active: false,
                 minimized: false,
                 maximized: false,
+                fullscreen: false,
             })
             .unwrap();
         adapter.window(&win_id, WindowAction::Activate).unwrap();

@@ -96,6 +96,15 @@ pub fn validate(preset: &Preset) -> Result<(), ValidationError> {
             preset.notifications.popup_seconds
         )));
     }
+    let notices = &preset.notifications;
+    for (key, time) in [("quiet_from", &notices.quiet_from), ("quiet_to", &notices.quiet_to)] {
+        if time.as_deref().is_some_and(|t| shell_model::quiet::parse_time(t).is_none()) {
+            return Err(ValidationError(format!("notifications.{key} is a time like \"22:00\"")));
+        }
+    }
+    if notices.quiet_from.is_some() != notices.quiet_to.is_some() {
+        return Err(ValidationError("notifications.quiet_from and quiet_to go together".to_owned()));
+    }
 
     Ok(())
 }
@@ -570,6 +579,17 @@ recommended = true
         assert_eq!(parse(&toml::to_string(&preset).unwrap()).unwrap(), preset);
         assert!(parse(&format!("{MINIMAL}\n[sounds]\nnotifications = 1\n")).is_err());
         assert!(parse(&format!("{MINIMAL}\n[sounds]\nvolume = 1\n")).is_err());
+    }
+
+    #[test]
+    fn the_quiet_schedule_is_two_times() {
+        let set = format!("{MINIMAL}\n[notifications]\nquiet_from = \"22:00\"\nquiet_to = \"07:00\"\nquiet_fullscreen = false\n");
+        let set = parse(&set).expect("a schedule must load").notifications;
+        assert_eq!((set.schedule().from, set.schedule().to, set.quiet_fullscreen), (Some(1320), Some(420), false));
+        assert!(parse(MINIMAL).unwrap().notifications.quiet_fullscreen);
+        for bad in ["quiet_from = \"22:00\"", "quiet_from = \"9\"\nquiet_to = \"10:00\"", "quiet_to = 5"] {
+            assert!(parse(&format!("{MINIMAL}\n[notifications]\n{bad}\n")).is_err(), "{bad}");
+        }
     }
 
     #[test]

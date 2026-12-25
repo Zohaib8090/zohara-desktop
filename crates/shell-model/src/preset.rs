@@ -39,6 +39,14 @@ pub struct NoticeConfig {
     /// 1 to 60.
     #[serde(default = "default_popup_seconds")]
     pub popup_seconds: u16,
+    /// Do not disturb by schedule: from and to, `HH:MM`; over midnight is allowed. Both or neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_to: Option<String>,
+    /// Do not disturb while the window in use is full screen.
+    #[serde(default = "default_true")]
+    pub quiet_fullscreen: bool,
 }
 
 fn default_popup_seconds() -> u16 {
@@ -50,6 +58,9 @@ impl Default for NoticeConfig {
         Self {
             hide_when_locked: true,
             popup_seconds: default_popup_seconds(),
+            quiet_from: None,
+            quiet_to: None,
+            quiet_fullscreen: true,
         }
     }
 }
@@ -57,6 +68,11 @@ impl Default for NoticeConfig {
 impl NoticeConfig {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    pub fn schedule(&self) -> crate::quiet::Schedule {
+        let time = |t: &Option<String>| t.as_deref().and_then(crate::quiet::parse_time);
+        crate::quiet::Schedule { from: time(&self.quiet_from), to: time(&self.quiet_to) }
     }
 }
 

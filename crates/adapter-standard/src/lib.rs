@@ -33,6 +33,7 @@ struct Told {
     active: bool,
     minimized: bool,
     maximized: bool,
+    fullscreen: bool,
 }
 
 struct Window {
@@ -77,6 +78,7 @@ impl Shared {
                     active: told.active,
                     minimized: told.minimized,
                     maximized: told.maximized,
+                    fullscreen: told.fullscreen,
                 })
             })
             .collect();
@@ -150,6 +152,7 @@ fn read_states(bytes: &[u8], told: &mut Told) {
     told.maximized = has(State::Maximized);
     told.minimized = has(State::Minimized);
     told.active = has(State::Activated);
+    told.fullscreen = has(State::Fullscreen);
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {

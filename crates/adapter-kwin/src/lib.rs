@@ -32,6 +32,7 @@ use wayland_protocols_plasma::{
 const STATE_ACTIVE: u32 = 0x1;
 const STATE_MINIMIZED: u32 = 0x2;
 const STATE_MAXIMIZED: u32 = 0x4;
+const STATE_FULLSCREEN: u32 = 0x8;
 const STATE_SKIP_TASKBAR: u32 = 0x1000;
 
 /// Plain window data accumulated from protocol events.
@@ -116,6 +117,7 @@ fn make_info(uuid: &str, w: &WinData) -> WindowInfo {
         active: w.flags & STATE_ACTIVE != 0,
         minimized: w.flags & STATE_MINIMIZED != 0,
         maximized: w.flags & STATE_MAXIMIZED != 0,
+        fullscreen: w.flags & STATE_FULLSCREEN != 0,
     }
 }
 
