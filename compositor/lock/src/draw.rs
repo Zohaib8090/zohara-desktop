@@ -34,6 +34,8 @@ pub struct Show<'a> {
     pub name: &'a str,
     pub characters: usize,
     pub status: &'a Status,
+    /// The account has no password: the field says how to go on.
+    pub no_password: bool,
     pub caps_lock: bool,
     /// Where everything is (`layout`).
     pub layout: &'a Layout,
@@ -269,6 +271,7 @@ fn words(canvas: &mut Canvas<'_>, font: &FontVec, field: &Rect, show: &Show<'_>)
         let hint = match show.status {
             Status::Checking => "Checking…",
             Status::Unlocking => "Unlocking…",
+            _ if show.no_password => "Press Enter or tap here",
             _ => "Password",
         };
         canvas.text(font, hint, 18.0 * s, field.x + field.w / 2.0, field.y + field.h / 2.0 + 6.0 * s, SOFT);
@@ -362,6 +365,7 @@ mod tests {
             name: "A very long name indeed ".repeat(20).leak(),
             characters,
             status,
+            no_password: false,
             caps_lock: true,
             layout,
             label,

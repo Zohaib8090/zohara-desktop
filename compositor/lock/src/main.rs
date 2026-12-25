@@ -137,6 +137,8 @@ struct App {
     name: String,
     font: Option<FontVec>,
     answers: Sender<Result<(), String>>,
+    /// Where the answer to "has the account no password?" goes (`look_at_account`).
+    account: Option<Sender<bool>>,
     drawn_minute: Option<u8>,
     stale: bool,
     /// The password was right before the compositor had said "locked": unlock as soon as it does.
@@ -197,6 +199,7 @@ impl App {
             name: &self.name,
             characters: self.entry.characters(),
             status: &self.entry.status,
+            no_password: self.entry.no_password,
             caps_lock: self.keyboard.caps_lock,
             layout: &layout,
             label: &label,
@@ -369,6 +372,8 @@ impl App {
     fn act(&mut self, target: Target, finger: bool) {
         match target {
             Target::Key(act) => self.key(act),
+            // nothing to type: the field itself is the button
+            Target::Field if self.entry.no_password && self.entry.characters() == 0 => self.send(Key::Enter),
             Target::Field => self.keys_shown |= finger,
             Target::KeyboardButton => {
                 self.keys_shown = !self.keys_shown;
@@ -437,9 +442,22 @@ impl App {
             self.accepted = true;
             self.unlock_when_possible();
         } else if matches!(self.entry.status, entry::Status::Refused(_)) {
+            self.look_at_account();
             self.shake();
         }
         self.draw_all();
+    }
+
+    /// Asks, on a thread of its own, whether the account has no password. At the start, and again after a refusal.
+    fn look_at_account(&self) {
+        let Some(say) = self.account.clone() else { return };
+        let login = self.login.clone();
+        let asked = std::thread::Builder::new().name("account".into()).spawn(move || {
+            let _ = say.send(user::has_no_password(&login));
+        });
+        if let Err(e) = asked {
+            eprintln!("zohara-lock: no look at the account: {e}");
+        }
     }
 
     /// Unlocking is only possible once the compositor has said "locked"; before that the request would be dropped and
@@ -620,6 +638,7 @@ fn run() -> Result<u8, String> {
         name: user.shown,
         font: draw::load_font(),
         answers,
+        account: None,
         drawn_minute: None,
         stale: false,
         accepted: false,
@@ -669,6 +688,21 @@ fn run() -> Result<u8, String> {
 fn start_extras(app: &mut App) {
     let handle = app.handle.clone();
     let without = |what: &str, e: &dyn std::fmt::Display| eprintln!("zohara-lock: no {what}: {e}");
+
+    let (say, told) = channel();
+    let heard = handle.insert_source(told, |event, (), app: &mut App| {
+        if let Event::Msg(no_password) = event {
+            app.entry.no_password = no_password;
+            app.draw_all();
+        }
+    });
+    match heard {
+        Ok(_) => {
+            app.account = Some(say);
+            app.look_at_account();
+        }
+        Err(e) => without("look at the account", &e),
+    }
 
     let (picture, read) = channel();
     let heard = handle.insert_source(read, |event, (), app: &mut App| {
