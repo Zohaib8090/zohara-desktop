@@ -524,6 +524,7 @@ mod tests {
 
     #[test]
     fn a6_launches_app_via_exec() {
+        let _program = crate::system::PROGRAM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("launch");
         let marker = dir.join("launched.txt");
         let app_file = dir.join("org.zohara.launcher.desktop");
@@ -555,6 +556,7 @@ mod tests {
 
     /// Starts the app and returns what it wrote about `__NV_PRIME_RENDER_OFFLOAD`: its value, or nothing.
     fn offload_seen_by(svc: &DesktopAppsService, dir: &Path, id: &str) -> String {
+        let _program = crate::system::PROGRAM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let out = dir.join(format!("{id}.out"));
         let done = dir.join(format!("{id}.done"));
         // what an earlier start of the same app left must not be mistaken for this one
@@ -691,6 +693,7 @@ mod tests {
 
     #[test]
     fn reaps_launched_children_without_zombies() {
+        let _program = crate::system::PROGRAM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("reap");
         for i in 0..5 {
             fs::write(

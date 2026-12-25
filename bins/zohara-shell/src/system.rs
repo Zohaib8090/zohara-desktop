@@ -209,6 +209,10 @@ pub enum Toggle {
     /// The lock has started: the pickers close.
     ClosePickers,
     PowerMenu,
+    /// The on-screen keyboard shown or hidden.
+    Keyboard,
+    /// The accessibility page of quick settings (Super+Ctrl+A).
+    Accessibility,
 }
 
 impl Toggle {
@@ -221,6 +225,8 @@ impl Toggle {
             "emoji" => Self::Emoji,
             "close-pickers" => Self::ClosePickers,
             "power-menu" => Self::PowerMenu,
+            "keyboard" => Self::Keyboard,
+            "accessibility" => Self::Accessibility,
             _ => return None,
         })
     }
@@ -234,6 +240,8 @@ impl Toggle {
             Self::Emoji => "emoji",
             Self::ClosePickers => "close-pickers",
             Self::PowerMenu => "power-menu",
+            Self::Keyboard => "keyboard",
+            Self::Accessibility => "accessibility",
         };
         format!("toggle {word}")
     }
@@ -298,6 +306,11 @@ fn held_from(words: &[&str]) -> Option<[Option<bool>; 4]> {
         held[HELD.iter().position(|(w, _)| *w == name)?] = Some(locked);
     }
     Some(held)
+}
+
+/// Whether one of the held modifiers is locked: its card then stays up until it is let go.
+pub fn any_locked(held: [Option<bool>; 4]) -> bool {
+    held.contains(&Some(true))
 }
 
 fn held_words(held: [Option<bool>; 4]) -> String {
@@ -550,6 +563,8 @@ mod tests {
             Toggle::Emoji,
             Toggle::ClosePickers,
             Toggle::PowerMenu,
+            Toggle::Keyboard,
+            Toggle::Accessibility,
         ] {
             assert_eq!(Toggle::from_line(&toggle.to_line()), Some(toggle));
         }
@@ -596,6 +611,9 @@ mod tests {
         assert_eq!(Notice::from_args(&words("held shift ctrl-locked")), Some(held.clone()));
         assert_eq!(Notice::from_line(&held.to_line()), Some(held.clone()));
         assert_eq!(held.text(), "Held: Shift, Ctrl (locked)");
+        assert!(any_locked([Some(false), Some(true), None, None]));
+        assert!(!any_locked([Some(false), None, None, None]), "a held key alone is not locked");
+        assert!(!any_locked([None; 4]));
         assert_eq!(Notice::from_line("notice held none"), Some(Notice::Held([None; 4])));
         assert_eq!(Notice::from_args(&words("held")), None);
         assert_eq!(Notice::from_args(&words("held shift password")), None);

@@ -7,6 +7,7 @@ pub mod gpu;
 pub mod launcher;
 pub mod media;
 pub mod network;
+pub mod osk_shape;
 pub mod shot;
 pub mod system;
 pub mod tiles;

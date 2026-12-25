@@ -12,8 +12,9 @@
 //!   --test-mode              Fix clock to "12:00" and use deterministic app list.
 //!   --event-log <path>       Append shell events (one per line).
 //!   --taskbar <n>            Tells the running shell to start or show the nth program of the taskbar (1 to 9).
-//!   --toggle <what>          Tells the running shell to open or close start-menu, quick-settings, notifications,
-//!                            clipboard, emoji or power-menu (the compositor's keys use it), then leaves. close-pickers closes the pickers
+//!   --toggle <what>          Tells the running shell to open or close start-menu, quick-settings, accessibility (the
+//!                            quick settings' accessibility page), notifications, clipboard, emoji, power-menu or
+//!                            keyboard (the compositor's keys use it), then leaves. close-pickers closes the pickers
 //!                            when the screen locks.
 //!   --notice <caps|num> <on|off>
 //!                            Names Caps Lock or Num Lock on the screen (the compositor uses it), then leaves.
@@ -230,6 +231,7 @@ fn main() {
     // the compositor's connection for window pictures comes in on standard input: kept before anything can start a program
     let args: Vec<String> = std::env::args().collect();
     shell_parts::guard::keep_picture_connection(&args);
+    shell_parts::guard::keep_keys_connection(&args);
     let test_mode = args.iter().any(|a| a == "--test-mode");
     let event_log = arg_val(&args, "--event-log");
     let ctl_fifo = arg_val(&args, "--ctl-fifo");
@@ -479,6 +481,8 @@ fn main() {
             first_edge(&initial_preset),
             cb.clone(),
         );
+        // the on-screen keyboard: Super+Ctrl+O, its quick settings tile, or a text field and a finger
+        let keyboard = shell_surface::Keyboard::new(app);
         // Super+period: the emoji picker; its notice of a copy is an OSD of its own
         let emoji = shell_surface::EmojiPanel::new(
             app,
@@ -708,6 +712,7 @@ fn main() {
             let clips_keys = Rc::clone(&clips);
             let emoji_keys = Rc::clone(&emoji);
             let power_keys = Rc::clone(&power);
+            let keyboard_keys = Rc::clone(&keyboard);
             let notices_keys = Rc::clone(&notices);
             let shots_keys = Rc::clone(&shots);
             // whose word a screenshot's report is
@@ -780,7 +785,9 @@ fn main() {
                     if let Some(notice) = system::Notice::from_line(line) {
                         match notice {
                             system::Notice::Held(held) if held == [None; 4] => osd.hide_held(),
-                            system::Notice::Held(_) => osd.show_held(notice.icon(), &notice.text()),
+                            system::Notice::Held(held) => {
+                                osd.show_held(notice.icon(), &notice.text(), system::any_locked(held))
+                            }
                             _ => osd.show_text(notice.icon(), &notice.text()),
                         }
                         if let Some(log) = &log {
@@ -790,38 +797,46 @@ fn main() {
                     }
                     // the start menu, quick settings and the notification list, as the keys ask
                     if let Some(toggle) = system::Toggle::from_line(line) {
-                        // one card at a time: opening one closes the others
-                        if toggle != system::Toggle::StartMenu {
+                        // one card at a time: opening one closes the others. The keyboard is for typing into what is
+                        // open, so it closes nothing
+                        let typing = toggle == system::Toggle::Keyboard;
+                        if toggle != system::Toggle::StartMenu && !typing {
                             menu_keys.borrow().close();
                         }
-                        if toggle != system::Toggle::QuickSettings {
+                        // the accessibility page is part of quick settings: it opens or closes the panel itself
+                        if !matches!(toggle, system::Toggle::QuickSettings | system::Toggle::Accessibility) && !typing {
                             quick_keys.close();
                         }
-                        if toggle != system::Toggle::Notifications {
+                        if toggle != system::Toggle::Notifications && !typing {
                             notices_keys.set_open(false);
                         }
-                        if toggle != system::Toggle::Clipboard {
+                        if toggle != system::Toggle::Clipboard && !typing {
                             clips_keys.close();
                         }
-                        if toggle != system::Toggle::Emoji {
+                        if toggle != system::Toggle::Emoji && !typing {
                             emoji_keys.close();
                         }
-                        if toggle != system::Toggle::PowerMenu {
+                        if toggle != system::Toggle::PowerMenu && !typing {
                             power_keys.close();
                         }
                         // the screenshot card gives way, to the lock too; its entry stays in the list
-                        shots_keys.close();
+                        if !typing {
+                            shots_keys.close();
+                        }
                         if toggle == system::Toggle::ClosePickers {
                             shots_keys.stop_count();
                         }
                         match toggle {
                             system::Toggle::StartMenu => menu_keys.borrow().toggle(),
                             system::Toggle::QuickSettings => quick_keys.toggle(),
+                            system::Toggle::Accessibility => quick_keys.toggle_accessibility(),
                             system::Toggle::Notifications => notices_keys.toggle(),
                             system::Toggle::Clipboard => clips_keys.toggle(),
                             system::Toggle::Emoji => emoji_keys.toggle(),
-                            system::Toggle::ClosePickers => {}
+                            // the lock has started: the keyboard goes with the pickers
+                            system::Toggle::ClosePickers => keyboard_keys.hide(),
                             system::Toggle::PowerMenu => power_keys.toggle(),
+                            system::Toggle::Keyboard => keyboard_keys.toggle(),
                         }
                         continue;
                     }
