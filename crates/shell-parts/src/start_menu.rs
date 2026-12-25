@@ -69,6 +69,9 @@ pub struct StartMenuHandle {
     apps_service: Rc<dyn AppsService>,
     pinned: Rc<RefCell<Vec<AppId>>>,
     open_folder: Rc<RefCell<Option<String>>>,
+    all_apps: Rc<RefCell<bool>>,
+    body: GtkBox,
+    scroll: ScrolledWindow,
     query: Rc<RefCell<String>>,
     on_event: Option<PartEventCallback>,
     on_close: Option<Rc<dyn Fn()>>,
@@ -98,6 +101,7 @@ impl StartMenuHandle {
         self.search_entry.set_text("");
         self.query.borrow_mut().clear();
         *self.open_folder.borrow_mut() = None;
+        *self.all_apps.borrow_mut() = false;
         (self.refresh_fn)();
     }
 
@@ -128,10 +132,22 @@ impl StartMenuHandle {
     /// Open a category folder view.
     pub fn open_folder(&self, category: &str) {
         *self.open_folder.borrow_mut() = Some(category.to_owned());
+        *self.all_apps.borrow_mut() = false;
         if let Some(cb) = &self.on_event {
             cb(&format!("folder:{category}"));
         }
         (self.refresh_fn)();
+    }
+
+    /// Open the list of every program, A to Z.
+    pub fn open_all_apps(&self) {
+        *self.open_folder.borrow_mut() = None;
+        *self.all_apps.borrow_mut() = true;
+        if let Some(cb) = &self.on_event {
+            cb("all-apps:open");
+        }
+        (self.refresh_fn)();
+        start_of_all_apps(&self.body, Some(&self.scroll));
     }
 
     /// Launch an app by id via `AppsService`.
@@ -199,6 +215,7 @@ pub fn build_start_menu(
 
     let pinned: Rc<RefCell<Vec<AppId>>> = Rc::new(RefCell::new(Vec::new()));
     let open_folder: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let all_apps: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let query: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
     let slot: Slot = Rc::new(RefCell::new(None));
     let refresh_slot: RefreshSlot = Rc::downgrade(&slot);
@@ -210,6 +227,8 @@ pub fn build_start_menu(
         let apps_service = Rc::clone(&apps_service);
         let pinned = Rc::clone(&pinned);
         let open_folder = Rc::clone(&open_folder);
+        let all_apps = Rc::clone(&all_apps);
+        let scroll = scroll.downgrade();
         let query = Rc::clone(&query);
         let on_event = on_event.clone();
         let on_close = on_close.clone();
@@ -220,8 +239,16 @@ pub fn build_start_menu(
             let apps = apps_service.list_apps();
             let q = query.borrow().trim().to_ascii_lowercase();
             let current_folder = open_folder.borrow().clone();
+            let answer = shell_model::calc::answer(query.borrow().trim());
 
             if !q.is_empty() {
+                if let Some(text) = answer {
+                    let row = Label::new(Some(&format!("= {text}    Enter copies it")));
+                    row.set_xalign(0.0);
+                    row.set_selectable(true);
+                    row.add_css_class("zohara-menu-sum");
+                    body.append(&row);
+                }
                 let title = Label::new(Some("Search Results"));
                 title.set_xalign(0.0);
                 title.add_css_class("zohara-menu-section");
@@ -278,12 +305,29 @@ pub fn build_start_menu(
                 return;
             }
 
+            if *all_apps.borrow() {
+                render_all_apps(
+                    sizes,
+                    &body,
+                    &scroll,
+                    &apps_service,
+                    &pinned,
+                    &all_apps,
+                    &on_event,
+                    &on_close,
+                    &refresh_slot,
+                );
+                return;
+            }
+
             render_main_sections(
                 sizes,
                 &body,
+                &scroll,
                 &apps_service,
                 &pinned,
                 &open_folder,
+                &all_apps,
                 show_recommended,
                 &on_event,
                 &on_close,
@@ -294,6 +338,15 @@ pub fn build_start_menu(
 
     *slot.borrow_mut() = Some(Rc::clone(&refresh_fn));
     (refresh_fn)();
+
+    // Enter copies the answer to a sum, when there is one. It is worked out from what the box says now: the search
+    // itself is told of a change only a moment later, and would give the answer to what was typed before
+    search_entry.connect_activate(|entry| {
+        let answer = shell_model::calc::answer(entry.text().trim());
+        if let (Some(text), Some(display)) = (answer, gtk4::gdk::Display::default()) {
+            display.clipboard().set_text(&text);
+        }
+    });
 
     // Live search typing
     {
@@ -372,6 +425,9 @@ pub fn build_start_menu(
         apps_service,
         pinned,
         open_folder,
+        all_apps,
+        body,
+        scroll,
         query,
         on_event,
         on_close,
@@ -398,9 +454,11 @@ fn primary_category(app: &AppEntry) -> String {
 fn render_main_sections(
     sizes: Sizes,
     body: &GtkBox,
+    scroll: &gtk4::glib::WeakRef<ScrolledWindow>,
     apps_service: &Rc<dyn AppsService>,
     pinned: &Rc<RefCell<Vec<AppId>>>,
     open_folder: &Rc<RefCell<Option<String>>>,
+    all_apps: &Rc<RefCell<bool>>,
     show_recommended: bool,
     on_event: &Option<PartEventCallback>,
     on_close: &Option<Rc<dyn Fn()>>,
@@ -460,8 +518,31 @@ fn render_main_sections(
     // Category folders (3 apps start straight from tile; more opens folder)
     let all_title = Label::new(Some("All Apps"));
     all_title.set_xalign(0.0);
+    all_title.set_hexpand(true);
     all_title.add_css_class("zohara-menu-section");
-    body.append(&all_title);
+    let all_head = GtkBox::new(Orientation::Horizontal, 8);
+    all_head.append(&all_title);
+    let az = Button::with_label("A to Z");
+    az.set_tooltip_text(Some("Every program, A to Z"));
+    {
+        let all_apps = Rc::clone(all_apps);
+        let ev = on_event.clone();
+        let rs = refresh_slot.clone();
+        let body = body.downgrade();
+        let scroll = scroll.clone();
+        az.connect_clicked(move |_| {
+            *all_apps.borrow_mut() = true;
+            if let Some(cb) = &ev {
+                cb("all-apps:open");
+            }
+            redraw(&rs);
+            if let Some(body) = body.upgrade() {
+                start_of_all_apps(&body, scroll.upgrade().as_ref());
+            }
+        });
+    }
+    all_head.append(&az);
+    body.append(&all_head);
 
     let mut by_cat: BTreeMap<String, Vec<AppEntry>> = BTreeMap::new();
     for app in apps {
@@ -509,6 +590,128 @@ fn render_main_sections(
         folders_flow.insert(&tile, -1);
     }
     body.append(&folders_flow);
+}
+
+/// A list of every program just opened starts at its top, with the keyboard on the way back. The menu may have been
+/// scrolled down to reach the button that opens it.
+fn start_of_all_apps(body: &GtkBox, scroll: Option<&ScrolledWindow>) {
+    if let Some(scroll) = scroll {
+        scroll.vadjustment().set_value(0.0);
+    }
+    if let Some(back) = body.first_child().and_then(|h| h.first_child()) {
+        back.grab_focus();
+    }
+}
+
+/// The letter a program's name goes under, "#" when it does not start with a letter.
+fn heading_of(name: &str) -> char {
+    match name.trim().chars().next() {
+        Some(c) if c.is_alphabetic() => c.to_uppercase().next().unwrap_or(c),
+        _ => '#',
+    }
+}
+
+/// The programs (indexes into `names`) under each heading, in order: "#" first, then A to Z, each name in its place.
+pub fn letter_sections(names: &[&str]) -> Vec<(char, Vec<usize>)> {
+    let mut order: Vec<usize> = (0..names.len()).collect();
+    // by heading first: symbols sort both before and after the letters, and "#" is one heading
+    order.sort_by_cached_key(|&i| {
+        let letter = heading_of(names[i]);
+        (letter != '#', letter, names[i].trim().to_lowercase())
+    });
+    let mut sections: Vec<(char, Vec<usize>)> = Vec::new();
+    for i in order {
+        let letter = heading_of(names[i]);
+        match sections.last_mut() {
+            Some((last, list)) if *last == letter => list.push(i),
+            _ => sections.push((letter, vec![i])),
+        }
+    }
+    sections
+}
+
+/// Every program, A to Z: a row of letters that jump to their heading, then the programs under each heading. The way
+/// back is the first button, so that the keyboard reaches it first.
+#[allow(clippy::too_many_arguments)]
+fn render_all_apps(
+    sizes: Sizes,
+    body: &GtkBox,
+    scroll: &gtk4::glib::WeakRef<ScrolledWindow>,
+    apps_service: &Rc<dyn AppsService>,
+    pinned: &Rc<RefCell<Vec<AppId>>>,
+    all_apps: &Rc<RefCell<bool>>,
+    on_event: &Option<PartEventCallback>,
+    on_close: &Option<Rc<dyn Fn()>>,
+    refresh_slot: &RefreshSlot,
+) {
+    let header = GtkBox::new(Orientation::Horizontal, 8);
+    let back = Button::with_label("← Back");
+    {
+        let all_apps = Rc::clone(all_apps);
+        let ev = on_event.clone();
+        let rs = refresh_slot.clone();
+        back.connect_clicked(move |_| {
+            *all_apps.borrow_mut() = false;
+            if let Some(cb) = &ev {
+                cb("all-apps:closed");
+            }
+            redraw(&rs);
+        });
+    }
+    header.append(&back);
+    let title = Label::new(Some("All apps"));
+    title.add_css_class("zohara-menu-section");
+    header.append(&title);
+    body.append(&header);
+
+    let apps = apps_service.list_apps();
+    let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+    let letters = FlowBox::new();
+    letters.set_selection_mode(SelectionMode::None);
+    letters.set_homogeneous(true);
+    letters.set_min_children_per_line(9);
+    letters.set_max_children_per_line(9);
+    let mut blocks: Vec<(Label, GtkBox)> = Vec::new();
+    for (letter, indexes) in letter_sections(&names) {
+        let heading = Label::new(Some(&letter.to_string()));
+        heading.set_xalign(0.0);
+        heading.add_css_class("zohara-menu-section");
+        let list = GtkBox::new(Orientation::Vertical, sizes.spacing / 2);
+        for i in indexes {
+            list.append(&make_app_button(
+                Shape::Row,
+                sizes,
+                &apps[i],
+                apps_service,
+                pinned,
+                on_event,
+                on_close,
+                refresh_slot,
+            ));
+        }
+        let jump = Button::with_label(&letter.to_string());
+        jump.set_tooltip_text(Some(&format!("Go to {letter}")));
+        {
+            let body = body.downgrade();
+            let scroll = scroll.clone();
+            let heading = heading.clone();
+            jump.connect_clicked(move |_| {
+                let (Some(body), Some(scroll)) = (body.upgrade(), scroll.upgrade()) else {
+                    return;
+                };
+                if let Some(at) = heading.compute_bounds(&body) {
+                    scroll.vadjustment().set_value(f64::from(at.y()));
+                }
+            });
+        }
+        letters.insert(&jump, -1);
+        blocks.push((heading, list));
+    }
+    body.append(&letters);
+    for (heading, list) in &blocks {
+        body.append(heading);
+        body.append(list);
+    }
 }
 
 fn build_app_grid(
@@ -632,4 +835,44 @@ fn make_app_button(
     }
     btn.add_controller(right_click);
     btn
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn programs_go_under_their_first_letter_in_name_order() {
+        let names = ["Zed", "apple", "Apple2", "7zip", "banana", "  Calc"];
+        assert_eq!(
+            letter_sections(&names),
+            vec![
+                ('#', vec![3]),
+                ('A', vec![1, 2]),
+                ('B', vec![4]),
+                ('C', vec![5]),
+                ('Z', vec![0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn symbols_on_both_sides_of_the_letters_share_one_hash_heading() {
+        let names = ["~notes", "apple", "7zip", "{tool}"];
+        assert_eq!(
+            letter_sections(&names),
+            vec![('#', vec![2, 3, 0]), ('A', vec![1])]
+        );
+    }
+
+    #[test]
+    fn no_programs_no_headings() {
+        assert!(letter_sections(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_name_that_starts_with_a_symbol_is_under_the_hash() {
+        assert_eq!(heading_of("~notes"), '#');
+        assert_eq!(heading_of("élan"), 'É');
+    }
 }

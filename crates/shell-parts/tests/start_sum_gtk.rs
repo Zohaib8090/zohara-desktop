@@ -1,0 +1,59 @@
+//! Enter on a sum in the start menu copies the answer to what the box says now, also when it is pressed before the
+//! search has been told of the last characters. Needs a display, so it is ignored in a normal run (see
+//! `task_groups_gtk.rs`).
+
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gtk4::prelude::*;
+use shell_adapter::fakes::FakeAppsService;
+use shell_model::preset::LauncherConfig;
+use shell_parts::build_start_menu;
+
+fn pump(ms: u64) {
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        gtk4::glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn copied() -> String {
+    let clipboard = gtk4::gdk::Display::default().unwrap().clipboard();
+    gtk4::glib::MainContext::default()
+        .block_on(clipboard.read_text_future())
+        .ok()
+        .flatten()
+        .map(String::from)
+        .unwrap_or_default()
+}
+
+#[test]
+#[ignore = "needs a display; run under xvfb-run"]
+fn enter_copies_the_answer_to_what_is_in_the_box() {
+    gtk4::init().unwrap();
+    let menu = build_start_menu(
+        &LauncherConfig {
+            style: "grid".to_owned(),
+            width: 520,
+            recommended: true,
+        },
+        &Default::default(),
+        Rc::new(FakeAppsService::new(Vec::new())),
+        None,
+        None,
+    );
+    let win = gtk4::Window::new();
+    win.set_child(Some(menu.widget()));
+    win.present();
+    pump(500);
+
+    let entry = menu.search_entry();
+    entry.set_text("12+3");
+    pump(500);
+    // the last character, and Enter at once
+    entry.set_text("12+34");
+    entry.emit_activate();
+    pump(100);
+    assert_eq!(copied(), "46");
+}
