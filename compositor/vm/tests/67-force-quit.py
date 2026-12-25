@@ -11,10 +11,11 @@ sh(ENV + " setsid python3 -u win.py STUCK > stuck.log 2>&1 < /dev/null &"); nap(
 pid = sh("pgrep -f '[w]in.py STUCK' | head -1").strip()
 check("the test window's program is running", pid.isdigit(), pid)
 try:
-    # a program that answers: the menu has no Force quit. Its rows are, from the top: ten; Up twice is "On all desktops"
-    key('alt', 'spc'); key('up'); key('up'); key('ret'); nap(1)
+    # a program that answers: the menu has no Force quit. Its rows are, from the top: eleven; Up three times is "On all
+    # desktops" (under it are "Small, in the corner" and Close)
+    key('alt', 'spc'); key('up'); key('up'); key('up'); key('ret'); nap(1)
     check("a window that answers is not offered Force quit", 'force quit' not in log_lines().lower(), log_lines()[-300:])
-    key('alt', 'spc'); key('up'); key('up'); key('ret'); nap(1)   # the same again, so the window is as it was
+    key('alt', 'spc'); key('up'); key('up'); key('up'); key('ret'); nap(1)   # the same again, so the window is as it was
 
     # stop the program: it cannot answer. Alt+F4 asks it to close, which pings it; after 5 seconds it is not responding
     sh(f"kill -STOP {pid}"); nap(1)
