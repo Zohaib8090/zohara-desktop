@@ -53,12 +53,13 @@ starting (or has no screen or terminal), the script starts Plasma instead, so no
 | Keyboard light keys | A third up or down, or off and on, with the level shown (`keyboard-light-up`, `-down`, `-toggle`), on a keyboard whose light the system offers |
 | Touchpad key | The touchpad off or on until the session ends, with a notice (`touchpad-toggle`, `touchpad-on`, `touchpad-off`); nothing without a touchpad |
 | Brightness keys | Change the screen's light and show it (through `logind`), also on the lock screen |
-| Super+Shift+S | Drag a rectangle, with the pointer or a finger, and only that part is saved and put on the clipboard. Escape or another button gives up |
+| Super+Shift+S | The chooser (see "The chooser" under Screenshots): a toolbar at the top of the screen. Drag an area and Enter or a double click saves that part; or a window or a whole screen under the pointer. Escape goes back; Cancel or another button gives up |
 | Alt+F4, Super+Q | Close the window |
 | Alt+Space | The window menu (arrows, Enter, Escape) |
 | Super+Enter | Terminal |
 | Super+L | Starts the lock screen program (`zohara-lock`, or `swaylock` where that is not installed; `ZOHARA_LOCK` names another) |
 | Print Screen | Saves a picture to `Screenshots` in the pictures folder (`grim` must be installed), puts it on the clipboard (`wl-clipboard`) and shows a card with it; see "Screenshots". `ZOHARA_SCREENSHOT` names one program with its arguments instead (no shell); it alone gets the connection that may read the screen |
+| Super+Shift+C | The colour picker: a round magnifier at the pointer; a click or Enter copies the colour, Escape gives up (`pick-colour`; see "Colour picker") |
 | Alt+Print | The window in use alone (`screenshot-window`): its content, without the title bar the desktop draws. Needs `grim` 1.5 or later |
 | Ctrl+Alt+F1 to F12 | Another console |
 | Ctrl+Alt+Backspace | End the session at once |
@@ -80,7 +81,20 @@ can be saved (full disk, no folder, no `grim`) the card says why, also with `car
   picture small, **Copy** (stays on the clipboard after the card is gone, `wl-copy` serves it), **Open** (`xdg-open`),
   **Show in folder** (`org.freedesktop.FileManager1`, else the folder is opened), **Delete** (`gio trash`, never erased).
   It goes after 8 seconds, stays while the pointer is on it, closes with its cross, another panel or the lock. It never
-  takes the keyboard. By keyboard: the same four buttons are on its entry in the notification list (Super+Shift+N).
+  takes the keyboard. By keyboard: the same buttons are on its entry in the notification list (Super+Shift+N).
+* **Edit** (card and list, between Copy and Open) opens the picture editor, a shell window (`shot_edit.rs`), not the card's
+  layer: Pen, Highlight, Arrow, Box, Text, Blur, Crop as toggles; six colours; Thin, Medium, Thick; Undo and Redo (also
+  Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z). Copy puts the edited picture on the clipboard. **Save** (Ctrl+S) asks "Replace the
+  screenshot?" and writes over the file, only if the file is still the one the screenshot wrote. **Save as new file**
+  writes `<name> (edited).png` beside it (a number when taken; no file that is there is written into) and does not ask.
+  **Close** asks when there are changes. Save writes a new file whole and then gives it the name, so a full disk leaves
+  the old picture. The blur is real pixelation (blocks of 12 pixels or a hundredth of the longer side, averaged; a thin
+  drag is widened to a block, and no sliver is left at its edge) on the full picture; a mark is drawn over what is under
+  it when it was made. A click without a drag leaves no shape and no crop. The window copy is at most 1000 pixels on its
+  longest side and fits the first screen; the full picture is made only for Copy and Save. Not done: text is drawn with
+  cairo's simple text, so scripts that join their letters (Urdu, Hindi) are not shaped. Only the file the editor was opened on is read. The window is hidden while the screen is locked and
+  shows again after. Known limit: after Save over the file, the list entry's Copy, Open and Delete say the file changed
+  and do nothing (its Written identity is from the screenshot); the editor's own saved file is current.
 * **Do not disturb**: no card and no popup for a saved picture; the entry is in the list. A failure is still shown.
 * **Lock**: no card over it, no picture behind it, and a delayed picture that was waiting is given up.
 * The card and the count are not in pictures: the compositor leaves out the `zohara-screenshot` surfaces of the shell it
@@ -98,7 +112,37 @@ can be saved (full disk, no folder, no `grim`) the card says why, also with `car
   process alone, as the kernel names the sender: any program can write to the socket, and could read the picture.
   A hand-started shell's button starts the area pick at once, as before.
 * A window with `hide_from_capture` is dark in pictures of the screen or a part; Alt+Print on it takes nothing and says so.
+* **The chooser** (Super+Shift+S, and quick settings' Area): a toolbar of eight boxes at the top of the screen under the
+  pointer: Area, Window, Screen, Now, 3 s, 10 s, Pointer on/off, Cancel. The choice of source, delay and pointer stays
+  while it is open. Area: drag with the pointer or a finger; the area then has eight handles (drag one to change a side or
+  corner, drag inside to move it; a press reaches a handle a few points outside its square too) and shows its size in
+  the screen's pixels above it. A release keeps the area. Arrow keys move it by 10 points, Ctrl+arrow by 1 (a point is more than one pixel where the
+  interface size is above 100 percent); Shift+arrow grows or shrinks
+  the side the arrow points at (one reading of "Shift for one direction"). Enter or a double click on the area takes it.
+  Window: the window under the pointer is lit and a click (or Enter) takes it alone, without what covers it; a window kept
+  out of captures says so. Screen: the screen under the pointer, taken as its own part. A delay (3 s or 10 s) counts on
+  the screen from the choice. While it counts there is no shade and the programs have the keys, the pointer and the
+  fingers again (open a menu, hover something), except Escape; the window of the Window source is the one chosen at the
+  start, the area or screen is taken as it looks at the end. The count and the toolbar are never in the picture.
+  Escape: while counting, stops the count; with an area, takes the area away; otherwise closes the chooser. Locking ends it.
+  Nothing of the chooser is drawn in a capture except the shade, as before. The pointer option is grim's `-c`; a program
+  named by `ZOHARA_SCREENSHOT` finds it in `ZOHARA_POINTER=1`. There is a toolbar on every screen, so a finger on
+  another screen than the pointer finds it. Not done: keyboard focus on the toolbar.
 * A card entry is only as good as its file: moved, renamed or changed, its buttons say that nothing was done.
+
+## Colour picker
+
+* Opened by Super+Shift+C, by `zohara-shell --pick-colour`, or by the "Colour picker" tile of quick settings (hidden until
+  ticked on the Edit page). A round magnifier follows the pointer (above a finger): the pixels round it enlarged, the one
+  in the middle framed, its `#RRGGBB` under it. A left click, a lifted finger or Enter takes that colour; Escape, another
+  button, the lock or Super+Shift+S closes it. No program gets the keys, the pointer or a finger meanwhile.
+* The compositor reads its own picture as a capture has it (`colour_picker.rs`): without the night light, the colour
+  filters, the magnifier, the pointer and the picker itself; a window kept out of captures and the password dialog are
+  not in it. It sends the running shell `colour R G B FORM`; the shell takes it from the compositor alone, puts the text on
+  the clipboard (`wl-copy`) and shows "Copied ...".
+* `[colour_pick] form = "rgb"` copies `rgb(r, g, b)` instead of `#RRGGBB` (`hex`, the usual).
+* Real screens only: inside a window on another desktop it does not open. Without a running shell the colour is not
+  copied. Arrow keys do not nudge the point.
 
 ## Start menu power entries
 
@@ -231,7 +275,8 @@ Bluetooth, real battery or real screen light there.
   - `start` (`maximised`, `left`, `right`), or `size = [w, h]`, `position = [x, y]` (from the usable area's top left),
     `center = true`; a size alone centres. Never off the screen or bigger than it.
   - `desktop` (1 to 16; a number past the last desktop goes to the last one), `screen` (a connector, or "make model serial"), `above`, `on_all_desktops` (wins over `desktop`).
-  - `opacity` (0.2 to 1; not while full screen), `animation = false` (no arriving, leaving or stretching pictures),
+  - `opacity` (0.2 to 1; not while full screen), `pip = true` (opens small in a corner, see "Small windows"),
+    `animation = false` (no arriving, leaving or stretching pictures),
     `corner_radius` (0 to 24; only frames the compositor draws). `blur = false` and `shadow = false` are accepted and do
     nothing: the compositor draws neither.
   - `idle_inhibit = "fullscreen"`: the screen stays on while the window is full screen on the desktop shown.
@@ -387,11 +432,29 @@ least 320 points wide. The zones are on the part of the screen the bars leave fr
 
 VM test 97 (`compositor/vm/tests/97-snap-layouts.py`) passes.
 
+## Small windows, opacity and dimming
+
+* **Picture-in-picture.** A small window is a quarter of the screen wide (at least 240 points, its own proportions, at
+  most half the height), above the others, on all desktops, also over a full-screen window, in a corner of its screen. It
+  comes by the window menu's "Small, in the corner" ("Normal size" ends it), by a window rule `pip = true`, or for a
+  window no bigger than half the screen whose title is exactly "Picture-in-Picture" (Firefox) or "Picture in picture"
+  (Chromium) when it opens. A browser that writes the title in another language is not recognised.
+* Dragged by its title bar (or Super and the button) and let go, it goes to the nearest corner; flicked (faster than 900
+  points a second) to the corner that way; pushed more than a quarter past the left or right side of the screens, it
+  stays half out. It never snaps or maximises by dragging. Maximise, snap, stretch or full screen make it an ordinary
+  window again (it goes back to its old size afterwards). Its small size is not remembered as the program's.
+* **Opacity.** Super+Ctrl and the wheel over a window: a tenth a notch, never under 20 percent. The window rule
+  `opacity` sets it at the start; "Full opacity" in the window menu makes it solid. Not for a full-screen window.
+* **Dimming.** `[appearance] dim_inactive = true` (off unless set) darkens every window but the one in use (the one with
+  the keyboard, or the last one while a panel has it). Small windows are not dimmed.
+* VM test 128 (`compositor/vm/tests/128-pick-pip.py`): written, not yet run.
+
 ## Window menu
 
 A right click or a held finger on a title bar the compositor draws, or Alt+Space for the window in use (also one that
 draws its own title bar), opens a menu: minimise, maximise or restore, full screen or back, snap left, snap right,
-move, resize, keep above others, on all desktops, close. Arrows and Enter work it; Escape, a click or tap elsewhere, any shortcut, or the window losing the keyboard
+move, resize, keep above others, on all desktops, small in the corner, close (and "Full opacity" above Close while the
+window is seen through). Arrows and Enter work it; Escape, a click or tap elsewhere, any shortcut, or the window losing the keyboard
 closes it. It takes no grab: while it is open programs get no pointer and no keys except modifiers. A click elsewhere
 also counts as a normal click there. Sizes: `[ui.window_menu] width` (140 to 480, usually 200), `row` (20 to 64,
 usually 32), `text`, `radius` in `desktop.toml`.
@@ -589,7 +652,7 @@ terminal = "Super+T"
 close = ["Alt+F4", "Super+Q"]
 ```
 
-Actions: `terminal`, `close`, `maximise`, `lower`, `minimise`, `fullscreen`, `next-window`, `next-program-window` (Alt+`), `screenshot`, `snap-left`, `snap-right`, `lock`, `window-menu`, `next-layout`, `volume-up`, `volume-down`, `volume-mute`, `mic-mute`, `brightness-up`, `brightness-down`, `quick-settings`, `notifications`, `clipboard`, `emoji`, `power-menu`, `last-desktop` (Super+BackSpace), `maximise-vertical` (Super+Alt+Up), `maximise-horizontal` (Super+Alt+Right), `snap-layouts` (Super+Z).
+Actions: `pick-colour` (Super+Shift+C), `terminal`, `close`, `maximise`, `lower`, `minimise`, `fullscreen`, `next-window`, `next-program-window` (Alt+`), `screenshot`, `snap-left`, `snap-right`, `lock`, `window-menu`, `next-layout`, `volume-up`, `volume-down`, `volume-mute`, `mic-mute`, `brightness-up`, `brightness-down`, `quick-settings`, `notifications`, `clipboard`, `emoji`, `power-menu`, `last-desktop` (Super+BackSpace), `maximise-vertical` (Super+Alt+Up), `maximise-horizontal` (Super+Alt+Right), `snap-layouts` (Super+Z).
 Hiding the pointer is a `[mouse]` setting only (`touchpad` refuses it): `hide_after = 30` hides it after that many seconds
 without a movement (1 to 86400; 0, the default, never), `hide_while_typing = true` hides it while keys are pressed. It comes
 back at the first movement, click or scroll; a touch does not bring it back. Hiding only changes the drawing: the pointer
@@ -1672,3 +1735,116 @@ page, the three tiles, on pretend radios). NOT RUN: test 115 has not been run in
 - Tests: unit tests (compositor, shell). VM test 122 (`compositor/vm/tests/122-notices-tablet.py`) is written and NOT
   RUN. The virtual touchscreen of the tests now draws the Tablet tile as the third of the second row: a test that clicks a
   tile of that row by place may need its number changed.
+
+## Privacy signs (F098)
+
+- The taskbar's status button (quick settings part) shows three small pictures while something uses a sense or the
+  screen: a microphone (a program records from a microphone source), a camera (a program of this person holds a
+  `/dev/video` device open) and a screen (a program holds a picture session of the compositor, see below). Each one stays
+  about two seconds after its last use, so a short screenshot still shows. Its tooltip names the programs.
+- Quick settings has a line under the note of the main page naming the same programs (`Microphone: ...`, `Camera: ...`,
+  `Screen: ...`); it is there only while one of them is in use.
+- Microphone: the recording streams of `pactl`. Which streams count comes from the short listings (stream and source
+  numbers); the long listing only gives names, as a property may hold new lines that look like other fields. A stream
+  from a monitor (the sound of an output) does not count. No stream is left out for its name: the desktop has no level
+  meter of its own, and any program could take the name of one. A meter in another app (Settings) does show the sign.
+- Camera: the programs PipeWire feeds from a `v4l2_input.` or `libcamera_input.` node (`pw-link -l`), and the processes
+  of this person holding a `/dev/video` device open (another user's need root). When PipeWire names who it feeds, its
+  own processes are not listed beside them. A camera used through a portal shows as the portal's program.
+- Screen: the compositor writes `zohara-screen-readers-$WAYLAND_DISPLAY` (one name a line) for the programs holding a
+  capture session, never the shell's own thumbnails. A name stays two seconds after its last session, as a screenshot's
+  session is over long before the shell reads the file again. Print Screen is listed as `Screenshot` (its connection is a
+  socket pair of the compositor's own, so its process number is the compositor's).
+- Over a full-screen window (on any screen), or with no always-shown bar that has the status button, a small orange sign
+  is shown at the top of the screen on the overlay layer (`shell-surface/src/privacy_dot.rs`). It takes no key or click.
+- Names are cleaned by `shell_model::privacy::clean_name` (letters, digits and `-_.+()&:` stay; cut to 40 characters;
+  unique; at most 16 programs). A name with nothing left is
+  "Program", never dropped. Nothing in them is put in a command or a path.
+- The signs are read every second, off the drawing thread, with two seconds' limit on each listing.
+- Code: `crates/shell-model/src/privacy.rs` (pure), `crates/shell-services/src/privacy.rs` (readers),
+  `crates/shell-parts/src/status.rs` (the pictures and the loop), `crates/shell-surface/src/quick.rs` (the line),
+  `compositor/src/session/capture.rs` (`screen_readers`, `readers_text`), `control.rs` (`sync_readers_file`).
+- Tests: unit tests in the three crates (cleaning, monitors, the hold, the file). VM test 123
+  (`compositor/vm/tests/123-in-use.py`) is written and NOT RUN: it uses `pw-record`, a stand-in device `/dev/video99`
+  made with `sudo mknod` in the VM, and a Print picture. It checks the names the shell logs as shown, and saves the
+  taskbar as pictures (1230 to 1233): the look of the signs is NOT checked, nor the sign over a full-screen window.
+- Limits: nothing shows on the lock screen. Another program's overlay surface can be placed over the signs. In a Plasma
+  session there is no screen sign (no readers file). Direct ALSA recording that bypasses PipeWire is not seen.
+
+## Removable drives (F105)
+
+- The taskbar's drive button (`PartSpec::Drives`, kind `drives`) is in the default bar after the notifications. It is
+  hidden while no removable drive is there. A click opens a card with each drive: its name (the model, else the label),
+  its size, its free room (only once mounted), and two buttons. The card is rebuilt only when the drives change, so a
+  passphrase being typed is kept.
+- Open mounts the block through UDisks2 with NO options of ours, so UDisks2's own defaults apply (nosuid and nodev are
+  among them). A mounted drive's Open only opens its folder in the file manager (`file:` address made by GIO). A locked
+  (LUKS) drive shows a password field: the text is taken out and the field cleared before anything is sent, and the
+  passphrase is never logged.
+- Eject unmounts every file system of the drive, locks any unlocked volume, then powers the drive off; a card reader
+  that cannot be powered off has the card ejected, and with neither offered, unmounted is the end. The card and a notice
+  then say "Safe to remove: NAME" (the button goes with the last drive, so the notice is what stays). A failure says why:
+  a program is using it (`DeviceBusy`), or not allowed.
+- An unlocked (LUKS) volume has no drive of its own in UDisks2: it is put with the drive of its locked block
+  (`removable::fold_unlocked`).
+- A new drive gets a notice (GNotification `Drive connected`) with an Open button whose action is `app.open-drive`
+  (target: the block's path, checked by `udisks_bus::is_block_path`). A locked drive gets no Open button: the notice
+  says to use the drive button. The drives that are there at the start give no notice.
+- A disk that is not removable, an optical drive and a block UDisks2 hides are never listed. A drive with any system
+  volume (`HintSystem`, `/`, `/home`, `/usr`, `/var`, `/boot`, `/efi`, the live stick's `/run/archiso`, or active swap)
+  is not listed at all. Of several volumes the card shows a mounted one, else the largest; Eject takes them all. The
+  notice's action and Eject act only on what is listed, as anything on the session bus may call the action.
+- Names (model, label) are hostile text: cleaned and bounded to 40 characters, drawn with `set_text`, never as markup or a
+  command. In a notice's body, which is read as markup, they are escaped (`removable::notice_text`).
+- Code: `crates/shell-model/src/removable.rs` (pure rules, unit tests), `crates/shell-parts/src/udisks_bus.rs` (the bus:
+  read, open, eject, parsing tests), `crates/shell-parts/src/drives.rs` (the button, card, notice, poll every 2 s).
+- Tests: unit tests in the container. VM test `compositor/vm/tests/124-drives.py` is written and NOT RUN: a
+  `scsi_debug` disk with `removable=1` stands in for a stick, and the notice's action is called with gdbus. It checks
+  that the shell lists just that one and lets go of it, the mount options and the folder. NOT TESTED: the card's buttons with the pointer (screenshots 1240 to
+  1241 are saved to look at), the drive button's place on the bar, a LUKS drive, eject while a file is open, a real stick.
+- Limits: the copy of a passphrase that GLib holds for the bus message is freed, not wiped. A preset with no `drives` part
+  still gets the button, put after its first status (quick settings) button as the bar is built (`with_drive_button`);
+  the saved file is not changed. A preset with neither part has no drive button and no notice.
+- Not built: a notice that asks for a passphrase (a notice cannot take one; the card does it), and a Settings page for
+  drives.
+
+## Clock card and focus timer (D103)
+
+- A click on the clock (`PartContext::on_clock_click`, set by `SurfaceManager::set_clock_card`) opens the card: a
+  full-screen layer window with the card in the middle (`shell-surface/src/clock_card.rs`, the picker pattern). The
+  second click outside it, or Escape, closes it. The old GTK popover calendar is gone.
+- Month: today is marked, the day under the cursor is ringed. Keys: Left and Right move the day one, Up and Down a week,
+  Page Up and Page Down a month, Home goes to today, Escape closes. The `<` and `>` buttons and the wheel change the
+  month one at a time (touchpad steps add up). `Today` puts the cursor back. A click on a day puts the cursor there.
+  The keys do not act while the typed length field has the focus.
+- Week numbers (ISO 8601, `Week numbers: on/off` button): the week of each row's Thursday. First day (`First day:`
+  button cycles from the locale through Monday, Sunday and Saturday): the locale's own, asked of
+  `locale first_weekday week-1stday` once; only if that fails, the territory through a short list in
+  `calendar::territory_start`. Day and month names are the locale's (GLib's `%a`, `%B`).
+- Saved choices: `~/.local/state/zohara/clock-card` (`weeks=0|1`, `first=locale|monday|sunday|saturday`).
+- Focus timer: 15, 25 and 45 minutes, or a typed length from 1 to 240 minutes (Enter or Start). While it runs the
+  lengths are off and `Stop` ends it. The clock shows the minutes left, rounded up: beside its time, and under it on a
+  side bar.
+- Limits: the run does not count while the computer is asleep (the monotonic clock stops); if do not disturb was on by
+  hand before the run, the end notice is kept in the list and not popped up.
+- Do not disturb: a run writes the person's own "on" file (`~/.local/state/zohara/do-not-disturb`) through
+  `system::set_quiet_hand`, which leaves the automatic state (schedule, full screen) untouched. If do not disturb was on
+  by the hand before the run, the run leaves it on; otherwise the file is removed at the end.
+- The end: a notice `Focus time is over` (GNotification, id `focus-timer`) and the file is removed. The 1-second timer
+  in the card does the end; a run that ends while the shell is not running is told when the shell starts again.
+- Time: a run is timed on `Instant` (monotonic), so a time-zone or clock change does not move it. The file
+  `~/.local/state/zohara/focus-timer` holds `length`, `started` (Unix seconds) and `hand`; after a restart the time
+  since `started` is counted on the wall clock (a clock set back adds no time, a clock set forward takes time away).
+- The file is read only up to 256 bytes; a file that is not understood is removed.
+- Test: `compositor/vm/tests/125-clock-card.py`, written and NOT RUN. Its four card points (length field, typed Start,
+  15 minute button, Stop) are guesses: look at `1254-card.png` and move them when a timer check misses.
+- NOT TESTED: the week and first-day buttons, the look of the card on a real preset, the minutes text on the clock with a
+  real run, a restart during a run, a clock change during a run, midnight (the cursor's today is read when the card
+  opens), locale names other than English.
+
+
+## Lock screen: an account without a password
+
+An account with no password (`passwd -S` says `NP`): the field says "Press Enter or tap here", and Enter alone or a press on
+the field is sent to the system's password check, which still decides. For every other account Enter with nothing typed is
+not sent, because it would count as a wrong try. After a refusal the account is looked at again. Test 141.
