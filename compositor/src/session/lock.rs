@@ -134,6 +134,9 @@ impl State {
         let Some(program) = words.next() else { return };
         let mut command = std::process::Command::new(program);
         command.args(words);
+        // it gets its own connection and no `WAYLAND_DISPLAY`, but the files of this session are named after the display
+        command.env("ZOHARA_LOCK_DISPLAY", &self.socket_name);
+        self.sync_lock_settings_file();
         self.spawn_on_own_connection(command, ClientState { locker: true, ..Default::default() }, false, "start the lock program");
     }
 

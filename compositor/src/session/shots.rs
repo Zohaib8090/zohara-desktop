@@ -80,11 +80,16 @@ fi"#;
 /// The layer-shell name of the shell's card and count (`shell-model/src/screenshot.rs`: the same there): they are not in
 /// pictures.
 const CARD: &str = "zohara-screenshot";
+/// The layer-shell name of the administrator password dialog (`shell-surface/src/admin.rs`: the same there): a password
+/// is never in a picture.
+pub(crate) const ADMIN: &str = "zohara-admin";
+/// The shell's surfaces that are left out of pictures.
+const LEFT_OUT: [&str; 2] = [CARD, ADMIN];
 
 /// Whether a shell surface is left out of pictures: only one of the shell we started, while it runs. Any program can
 /// give its surface that name, and must not be able to keep a window out of the person's pictures with it.
 pub fn left_out(namespace: &str, client: Option<u32>, shell: Option<u32>) -> bool {
-    namespace == CARD && shell.is_some() && client == shell
+    LEFT_OUT.contains(&namespace) && shell.is_some() && client == shell
 }
 
 /// Longest answer of the script that is read, and longest text of it that is passed on.
@@ -401,6 +406,9 @@ mod tests {
         assert!(!left_out(CARD, None, Some(7)));
         assert!(!left_out(CARD, Some(8), None), "no shell of our own, or it has stopped: nothing is left out");
         assert!(!left_out(CARD, None, None));
+        assert!(left_out(ADMIN, Some(7), Some(7)), "the administrator dialog is left out too");
+        assert!(!left_out(ADMIN, Some(8), Some(7)), "another program that took the dialog's name");
+        assert!(!left_out("zohara-notifications", Some(7), Some(7)));
         assert!(!left_out("zohara-notifications", Some(7), Some(7)));
     }
 
