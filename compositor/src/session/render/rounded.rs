@@ -4,13 +4,14 @@
 #[cfg(feature = "drm")]
 use smithay::backend::renderer::{
     gles::GlesFrame,
-    multigpu::{MultiRenderer, gbm::GbmGlesBackend},
+    multigpu::{MultiRenderer, MultiTexture, gbm::GbmGlesBackend},
 };
 use smithay::{
     backend::renderer::{
-        ImportAll, ImportMem, Renderer, Texture,
+        ContextId, ImportAll, ImportMem, Renderer, Texture,
+        utils::RendererSurfaceState,
         element::{Element, Id, Kind, RenderElement, surface::{WaylandSurfaceRenderElement, WaylandSurfaceTexture}},
-        gles::{GlesRenderer, GlesTexProgram, Uniform, UniformName, UniformType},
+        gles::{GlesRenderer, GlesTexProgram, GlesTexture, Uniform, UniformName, UniformType},
         utils::{CommitCounter, DamageSet, OpaqueRegions},
     },
     utils::{Buffer as BufferCoords, Physical, Rectangle, Scale, Transform, user_data::UserDataMap},
@@ -66,10 +67,32 @@ void main() {
 }
 "#;
 
+/// Where a surface's picture is kept after it was drawn: under which renderer.
+#[derive(Clone)]
+pub enum DrawnWith {
+    Gles(ContextId<GlesTexture>),
+    /// The renderer for several graphics cards keeps its own textures, each holding one for each card.
+    #[cfg(feature = "drm")]
+    Multi(ContextId<MultiTexture>, ContextId<GlesTexture>),
+}
+
+impl DrawnWith {
+    pub fn texture(&self, surface: &RendererSurfaceState) -> Option<GlesTexture> {
+        match self {
+            DrawnWith::Gles(context) => surface.texture::<GlesTexture>(context.clone()).cloned(),
+            #[cfg(feature = "drm")]
+            DrawnWith::Multi(context, under) => surface.texture::<MultiTexture>(context.clone())?.get::<Api>(under),
+        }
+    }
+}
+
 /// What rounding needs of a renderer: the one underneath that knows shaders.
 pub trait Shade: Renderer {
     fn gles(&mut self) -> &mut GlesRenderer;
+    fn drawn_with(&mut self) -> DrawnWith;
     fn use_program(frame: &mut Self::Frame<'_, '_>, program: Option<(GlesTexProgram, Vec<Uniform<'static>>)>);
+    /// Draws a texture of the renderer underneath.
+    fn draw_texture(frame: &mut Self::Frame<'_, '_>, texture: &GlesTexture, src: Rectangle<f64, BufferCoords>, dst: Rectangle<i32, Physical>, damage: &[Rectangle<i32, Physical>], transform: Transform, alpha: f32) -> Result<(), Self::Error>;
 }
 
 impl Shade for GlesRenderer {
@@ -77,11 +100,19 @@ impl Shade for GlesRenderer {
         self
     }
 
+    fn drawn_with(&mut self) -> DrawnWith {
+        DrawnWith::Gles(self.context_id())
+    }
+
     fn use_program(frame: &mut Self::Frame<'_, '_>, program: Option<(GlesTexProgram, Vec<Uniform<'static>>)>) {
         match program {
             Some((program, uniforms)) => frame.override_default_tex_program(program, uniforms),
             None => frame.clear_tex_program_override(),
         }
+    }
+
+    fn draw_texture(frame: &mut Self::Frame<'_, '_>, texture: &GlesTexture, src: Rectangle<f64, BufferCoords>, dst: Rectangle<i32, Physical>, damage: &[Rectangle<i32, Physical>], transform: Transform, alpha: f32) -> Result<(), Self::Error> {
+        frame.render_texture_from_to(texture, src, dst, damage, &[], transform, alpha, None, &[])
     }
 }
 
@@ -94,12 +125,21 @@ impl<'a> Shade for MultiRenderer<'a, 'a, Api, Api> {
         self.as_mut()
     }
 
+    fn drawn_with(&mut self) -> DrawnWith {
+        DrawnWith::Multi(self.context_id(), self.as_mut().context_id())
+    }
+
     fn use_program(frame: &mut Self::Frame<'_, '_>, program: Option<(GlesTexProgram, Vec<Uniform<'static>>)>) {
         let frame: &mut GlesFrame<'_, '_> = frame.as_mut();
         match program {
             Some((program, uniforms)) => frame.override_default_tex_program(program, uniforms),
             None => frame.clear_tex_program_override(),
         }
+    }
+
+    fn draw_texture(frame: &mut Self::Frame<'_, '_>, texture: &GlesTexture, src: Rectangle<f64, BufferCoords>, dst: Rectangle<i32, Physical>, damage: &[Rectangle<i32, Physical>], transform: Transform, alpha: f32) -> Result<(), Self::Error> {
+        let frame: &mut GlesFrame<'_, '_> = frame.as_mut();
+        frame.render_texture_from_to(texture, src, dst, damage, &[], transform, alpha, None, &[]).map_err(smithay::backend::renderer::multigpu::Error::Render)
     }
 }
 

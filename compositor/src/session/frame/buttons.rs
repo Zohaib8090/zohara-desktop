@@ -45,11 +45,7 @@ pub static BUTTONS: &[Button] = &[
         sign: &[((0.0, 0.0), (1.0, 1.0)), ((0.0, 1.0), (1.0, 0.0))],
         warns: true,
         essential: true,
-        press: |_, window| {
-            if let Some(t) = window.toplevel() {
-                t.send_close();
-            }
-        },
+        press: |_, window| windows::close(window),
     },
     Button {
         name: "maximise",

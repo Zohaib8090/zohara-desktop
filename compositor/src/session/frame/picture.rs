@@ -22,6 +22,7 @@ use super::{Button, Layout, Metrics, Part};
 use crate::{
     render::{Drawn, Elements, Screen},
     state::State,
+    windows,
 };
 
 /// Tried in this order.
@@ -45,6 +46,20 @@ struct Colours {
     text_alpha: f32,
 }
 
+/// A colour in the shade a dimmed parent has: black at 40 per cent over it (`dim_parent`), the same as the body's dim.
+pub(super) fn dimmed_rgb(c: Rgb) -> Rgb {
+    c.map(|v| (u16::from(v) * 3 / 5) as u8)
+}
+
+/// The same shade for pixels that are premultiplied, blue first: the colour channels go to three fifths, the alpha stays.
+pub(super) fn darken_pixels(pixels: &mut [u8]) {
+    for px in pixels.chunks_exact_mut(4) {
+        for c in &mut px[..3] {
+            *c = (u16::from(*c) * 3 / 5) as u8;
+        }
+    }
+}
+
 fn colours(light: bool, active: bool) -> Colours {
     let (bar, border, text) = match (light, active) {
         (false, true) => ([38, 40, 58], [70, 74, 104], [255, 255, 255]),
@@ -55,12 +70,21 @@ fn colours(light: bool, active: bool) -> Colours {
     Colours { bar, border, text, text_alpha: if active { 1.0 } else { 0.55 } }
 }
 
+impl Colours {
+    /// The bar, border and text as they are behind a modal dialog: one even shade, so the corners match the bar.
+    fn dimmed(self) -> Colours {
+        Colours { bar: dimmed_rgb(self.bar), border: dimmed_rgb(self.border), text: dimmed_rgb(self.text), ..self }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ButtonKey {
     /// The button's name in the table.
     button: &'static str,
     under_pointer: bool,
     light: bool,
+    /// Behind a modal dialog (`dim_parent`).
+    dim: bool,
     pixels: i32,
     scale: i32,
 }
@@ -90,7 +114,10 @@ impl Pictures {
             .entry(key)
             .or_insert_with(|| {
                 let side = key.pixels * key.scale;
-                let pixels = draw_button(button, key.under_pointer, key.light, side);
+                let mut pixels = draw_button(button, key.under_pointer, key.light, side);
+                if key.dim {
+                    darken_pixels(&mut pixels);
+                }
                 MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (side, side), key.scale, Transform::Normal, None)
             })
             .clone()
@@ -160,6 +187,8 @@ struct Kept {
     corners: Option<(CornerKey, [MemoryRenderBuffer; 4])>,
     commit: CommitCounter,
     colours: (Rgb, Rgb),
+    /// Where the title bar was drawn last: a closing program may give up its frame before it closes.
+    bar_at: Option<Rectangle<i32, Logical>>,
     /// How solid the frame was drawn last, as bits, to notice a change.
     alpha: u32,
     title: Option<(TitleKey, MemoryRenderBuffer)>,
@@ -167,8 +196,20 @@ struct Kept {
 
 impl Default for Kept {
     fn default() -> Self {
-        Self { ids: std::array::from_fn(|_| Id::new()), commit: CommitCounter::default(), alpha: 0,
+        Self { ids: std::array::from_fn(|_| Id::new()), commit: CommitCounter::default(), alpha: 0, bar_at: None,
             colours: Default::default(), title: None, corners: None }
+    }
+}
+
+impl State {
+    /// Where this window's title bar was last drawn, if it has had one.
+    pub fn last_title_bar(&self, window: &Window) -> Option<Rectangle<i32, Logical>> {
+        window.user_data().get::<RefCell<Kept>>()?.borrow().bar_at
+    }
+
+    /// The colour of the title bar of a window that is not in front.
+    pub fn title_colour(&self) -> [u8; 3] {
+        colours(self.frames.metrics.light, false).bar
     }
 }
 
@@ -183,17 +224,22 @@ where
     let active = window
         .toplevel()
         .is_some_and(|t| state.seat.get_keyboard().is_some_and(|k| k.current_focus().as_ref() == Some(t.wl_surface())));
-    let colour = colours(metrics.light, active);
+    // a flashed title bar (the program rang the bell) shows the other colours for a moment
+    let colour = colours(metrics.light, active != state.bell_flashing(window));
+    // a parent with a modal dialog open over it is dimmed as a whole, title bar and border too
+    let dim = state.dims_parent(window);
+    let colour = if dim { colour.dimmed() } else { colour };
     let scale = screen.scale;
     // both corners are rounded to pixels on their own, so neighbouring rectangles leave no gap at 125 per cent
     let pixel = |x: i32, y: i32| -> Point<i32, Physical> {
-        (Point::<f64, Logical>::from((f64::from(x - screen.area.loc.x), f64::from(y + look.down - screen.area.loc.y))).to_physical(scale)).to_i32_round()
+        (Point::<f64, Logical>::from((f64::from(x + look.across - screen.area.loc.x), f64::from(y + look.down - screen.area.loc.y))).to_physical(scale)).to_i32_round()
     };
     let integer = scale.ceil() as i32;
 
     window.user_data().insert_if_missing(RefCell::<Kept>::default);
     let Some(kept) = window.user_data().get::<RefCell<Kept>>() else { return };
     let mut kept = kept.borrow_mut();
+    kept.bar_at = Some(layout.title);
     if kept.colours != (colour.bar, colour.border) || kept.alpha != look.alpha.to_bits() {
         kept.colours = (colour.bar, colour.border);
         kept.alpha = look.alpha.to_bits();
@@ -202,7 +248,7 @@ where
 
     for &(button, area) in &layout.buttons {
         let lit = under_pointer.is_some_and(|(w, part)| w == window && *part == Part::Button(button));
-        let key = ButtonKey { button: button.name, under_pointer: lit, light: metrics.light, pixels: area.size.w.max(1), scale: integer };
+        let key = ButtonKey { button: button.name, under_pointer: lit, light: metrics.light, dim, pixels: area.size.w.max(1), scale: integer };
         let picture = state.frames.pictures.button(button, key);
         let at = pixel(area.loc.x, area.loc.y).to_f64();
         if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(renderer, at, &picture, Some(look.alpha), None, None, Kind::Unspecified) {
@@ -234,7 +280,7 @@ where
     let b = layout.border;
     let (t, c) = (layout.title, layout.client);
     let outer = Rectangle::<i32, Logical>::new((t.loc.x - b, t.loc.y - b).into(), (t.size.w + 2 * b, t.size.h + c.size.h + 2 * b).into());
-    let r = state.corner_radius(&layout);
+    let r = state.corner_radius(window, &layout);
     // inside the border
     let inner = (r - b).max(0);
     let rects: [(Rectangle<i32, Logical>, Rgb); 6] = [
@@ -273,7 +319,23 @@ where
     }
 }
 
+/// The title drawn on the bar.
 fn title_of(window: &Window) -> Option<String> {
+    shown_title(plain_title_of(window), windows::is_not_responding(window))
+}
+
+/// A window that is not responding says so before its title: a long title is cut at the end.
+fn shown_title(title: Option<String>, stuck: bool) -> Option<String> {
+    if !stuck {
+        return title;
+    }
+    Some(match title {
+        Some(t) => format!("(not responding) {t}"),
+        None => "(not responding)".to_string(),
+    })
+}
+
+fn plain_title_of(window: &Window) -> Option<String> {
     let surface = window.toplevel()?.wl_surface().clone();
     let title = with_states(&surface, |s| s.data_map.get::<XdgToplevelSurfaceData>().and_then(|d| d.lock().ok()?.title.clone()))?;
     (!title.is_empty()).then_some(title)
@@ -406,6 +468,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn not_responding_is_said_before_the_title() {
+        assert_eq!(shown_title(Some("Notes".into()), false).as_deref(), Some("Notes"));
+        assert_eq!(shown_title(Some("Notes".into()), true).as_deref(), Some("(not responding) Notes"));
+        assert_eq!(shown_title(None, true).as_deref(), Some("(not responding)"));
+        assert_eq!(shown_title(None, false), None);
+    }
+
+    #[test]
     fn buttons_and_titles_draw_at_any_size() {
         for side in [1, 8, 20, 96, 4000] {
             for button in super::super::buttons::BUTTONS {
@@ -441,5 +511,18 @@ mod corner_tests {
         assert_eq!(at(&bottom_right, 9, 9), [0, 0, 0, 0]);
         assert_eq!(at(&bottom_right, 0, 0), [0, 0, 0, 0], "the program shows");
         assert_eq!(at(&bottom_right, 8, 0), [50, 100, 200, 255]);
+    }
+
+    #[test]
+    fn a_dimmed_frame_is_black_at_forty_per_cent_in_one_shade() {
+        assert_eq!(dimmed_rgb([255, 255, 255]), [153, 153, 153]);
+        assert_eq!(dimmed_rgb([0, 0, 0]), [0, 0, 0]);
+        let dim = colours(false, true).dimmed();
+        assert_eq!(dim.bar, dimmed_rgb(colours(false, true).bar));
+        assert_eq!(dim.text_alpha, 1.0, "the alpha of the text is not dimmed");
+        // the same as the body's dim: a pixel is 60 per cent of itself
+        let mut pixels = vec![200u8, 100, 50, 255, 10, 10, 10, 0];
+        darken_pixels(&mut pixels);
+        assert_eq!(pixels, vec![120, 60, 30, 255, 6, 6, 6, 0]);
     }
 }

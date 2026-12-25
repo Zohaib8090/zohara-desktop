@@ -23,6 +23,10 @@ where
     if let Some(at) = state.space.element_location(window) {
         let at = at - window.geometry().loc - screen.area.loc;
         let parts: Vec<WaylandSurfaceRenderElement<R>> = window.render_elements(renderer, at.to_physical_precise_round(scale), scale, 1.0);
+        let first = out.len();
         out.extend(parts.into_iter().map(Elements::Surface));
+        if screen.capture && crate::windows::hidden_from_capture(window) {
+            super::blank(out, first, screen.scale);
+        }
     }
 }

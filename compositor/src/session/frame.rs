@@ -31,9 +31,18 @@ use crate::{
 };
 
 pub mod buttons;
+mod displays;
 mod menu;
+mod overview;
+pub mod layouts;
 mod picture;
+pub mod size_label;
+mod switcher;
+pub use displays::{DisplayPanel, draw as draw_displays};
+pub use layouts::{Picker, Strip, draw as draw_layouts};
 pub use menu::{MenuKey, WindowMenu, draw as draw_menu};
+pub use overview::{Overview, OverviewKey, draw as draw_overview};
+pub use switcher::{Held, Switcher, SwitcherKey, draw as draw_switcher, of_program};
 pub use buttons::Button;
 use buttons::Row;
 pub use picture::{Pictures, elements};
@@ -97,6 +106,23 @@ impl From<&Look> for Metrics {
             menu: menu::MenuMetrics::from(&sizes.window_menu),
         }
     }
+}
+
+impl Metrics {
+    /// The sizes at a text size (`text_size`): the title's text grows with it, and the bar grows to keep the text whole.
+    /// At 1 nothing changes.
+    pub fn at_text(self, factor: f64) -> Self {
+        if factor == 1.0 {
+            return self;
+        }
+        let text = (f64::from(self.text) * factor).round() as i32;
+        Self { title: self.title.max(grown(text)), text, menu: self.menu.at_text(factor), ..self }
+    }
+}
+
+/// A bar tall enough for text of this size: a little more than its height.
+pub fn grown(text: i32) -> i32 {
+    (f64::from(text) * 1.6).ceil() as i32
 }
 
 /// The room a frame takes on each side of a window.
@@ -265,23 +291,40 @@ struct Press {
 /// What the compositor keeps about frames.
 pub struct Frames {
     pub metrics: Metrics,
+    /// The preset's look, kept so that the metrics can be made again at another text size.
+    look: Look,
+    /// The text size in use, as a factor (`text_size`).
+    pub text: f64,
     press: Option<Press>,
     last_click: Option<(Window, Instant)>,
     /// Counts the holds, so that a late long press is for the right one.
     presses: u64,
     /// The pointer shows what a frame under it does.
     own_cursor: bool,
+    /// The maximise button under the pointer, with the count of the rest on it (see `maximise_hover`).
+    pub hover: Option<(Window, u64)>,
+    pub hovers: u64,
     pub pictures: Pictures,
 }
 
 impl Frames {
     pub fn new() -> Self {
-        Self { metrics: Metrics::from(&Look::default()), press: None, last_click: None, presses: 0, own_cursor: false, pictures: Pictures::new() }
+        Self { metrics: Metrics::from(&Look::default()), look: Look::default(), text: 1.0, press: None, last_click: None, presses: 0, own_cursor: false, hover: None, hovers: 0, pictures: Pictures::new() }
     }
 
     /// Takes the preset's look; true when the frames changed.
     pub fn set_look(&mut self, look: &Look) -> bool {
-        let metrics = Metrics::from(look);
+        self.look = look.clone();
+        let metrics = Metrics::from(look).at_text(self.text);
+        let changed = metrics != self.metrics;
+        self.metrics = metrics;
+        changed
+    }
+
+    /// Takes the size of all text; true when the frames changed.
+    pub fn set_text_size(&mut self, factor: f64) -> bool {
+        self.text = factor;
+        let metrics = Metrics::from(&self.look).at_text(factor);
         let changed = metrics != self.metrics;
         self.metrics = metrics;
         changed
@@ -335,8 +378,10 @@ impl State {
 
     /// The radius of this frame's outer corners, in points: none for a maximised or snapped window, and never more
     /// than the title bar and border leave room for.
-    pub fn corner_radius(&self, layout: &Layout) -> i32 {
-        let set = i32::from(self.config.appearance.corner_radius.unwrap_or(8).min(24));
+    pub fn corner_radius(&self, window: &Window, layout: &Layout) -> i32 {
+        // a window rule's radius first
+        let set = windows::corner_radius_of(window).or(self.config.appearance.corner_radius).unwrap_or(8);
+        let set = i32::from(set.min(24));
         if layout.border == 0 {
             return 0;
         }
@@ -345,7 +390,8 @@ impl State {
 
     /// The piece of a frame that is on top at a point.
     pub fn frame_at(&self, pos: Point<f64, Logical>) -> Option<(Window, Part)> {
-        if self.lock.locked {
+        // the overview covers the frames
+        if self.lock.locked || self.overview.is_some() {
             return None;
         }
         match self.hit(pos) {
@@ -364,7 +410,7 @@ impl State {
                 if again {
                     match windows::mode(&window) {
                         Mode::Maximized => self.unmaximize(&window),
-                        Mode::Normal | Mode::Snapped(_) => self.maximize(&window),
+                        Mode::Normal | Mode::Snapped(_) | Mode::Columns(_) => self.maximize(&window),
                         Mode::Fullscreen => {}
                     }
                 } else {
@@ -396,6 +442,14 @@ impl State {
         });
         if let Err(e) = added {
             eprintln!("zohara-session: holding a title bar will not open its menu: {e}");
+        }
+    }
+
+    /// The window whose maximise button is at a point.
+    pub fn maximise_at(&self, pos: Point<f64, Logical>) -> Option<Window> {
+        match self.frame_at(pos) {
+            Some((window, Part::Button(button))) if button.name == "maximise" => Some(window),
+            _ => None,
         }
     }
 
@@ -452,6 +506,8 @@ impl State {
         if windows::mode(&window) != Mode::Normal {
             return;
         }
+        // resized by hand: a stretch ends and the window keeps the size it has
+        windows::forget_stretch(&window);
         let Some(location) = self.space.element_location(&window) else { return };
         let rect = Rectangle::new(location, window.geometry().size);
         let serial = SERIAL_COUNTER.next_serial();
@@ -459,7 +515,8 @@ impl State {
             None => {
                 let start_data = PointerStart { focus: None, button: BTN_LEFT, location: at };
                 let pointer = self.seat.get_pointer().unwrap();
-                let grab = ResizeSurfaceGrab { start_data, resize: Resize::begin(window, edge, rect) };
+                let resize = Resize::begin(window, edge, rect).centred(self.resize_from_middle());
+                let grab = ResizeSurfaceGrab { start_data, resize };
                 pointer.set_grab(self, grab, serial, Focus::Clear);
             }
             Some(slot) => {
@@ -490,7 +547,15 @@ impl State {
         }
     }
 
+    /// The program draws its own frame, as a `no_border` rule asks: it is told so before its first configure, and keeps it.
+    pub fn let_program_frame(&mut self, toplevel: &ToplevelSurface) {
+        self.set_decoration(toplevel, Some(DecoMode::ClientSide));
+    }
+
     fn set_decoration(&mut self, toplevel: &ToplevelSurface, mode: Option<DecoMode>) {
+        // a window whose rule says it has no frame keeps none, whatever the program asks for
+        let no_frame = self.window_of(toplevel.wl_surface()).is_some_and(|w| windows::no_border(&w));
+        let mode = if no_frame { Some(DecoMode::ClientSide) } else { mode };
         toplevel.with_pending_state(|s| s.decoration_mode = mode);
         if let Some(window) = self.window_of(toplevel.wl_surface()) {
             remember(&window, mode);
@@ -662,4 +727,19 @@ mod tests {
         look.sizes.buttons.size = Some(48);
         assert_eq!(Metrics::from(&look).button, 12);
     }
+
+    #[test]
+    fn text_at_another_size_grows_the_bar_and_leaves_one_alone() {
+        let m = metrics(false);
+        assert_eq!(m.at_text(1.0), m, "the usual size changes nothing");
+        let big = m.at_text(2.0);
+        assert_eq!(big.text, m.text * 2);
+        assert!(big.title >= grown(big.text), "the bar is tall enough for the text: {big:?}");
+        assert_eq!(big.menu.text, m.menu.text * 2);
+        assert!(big.menu.row >= grown(big.menu.text));
+        assert_eq!(big.menu.width, m.menu.width * 2);
+        let small = m.at_text(0.8);
+        assert!(small.text < m.text && small.title == m.title, "a smaller text keeps the bar");
+    }
+
 }

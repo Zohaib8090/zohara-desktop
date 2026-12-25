@@ -11,6 +11,7 @@ use smithay::{
     },
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
     utils::{Logical, Point},
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
     wayland::compositor::with_states,
 };
 
@@ -24,7 +25,9 @@ where
 {
     let (geo, scale) = (screen.area, screen.scale);
     let on_screen = |at: Point<f64, Logical>| geo.to_f64().contains(at);
-    if on_screen(state.pointer_location) {
+    // a capture gets no picture a hidden window's program hangs on the pointer: it may show what is in the window
+    let secret = |surface: &WlSurface| screen.capture && state.of_hidden_program(surface);
+    if !state.idle.pointer_hidden && on_screen(state.pointer_location) {
         let at = (state.pointer_location - geo.loc.to_f64()).to_physical(scale);
         match &state.cursor_status {
             CursorImageStatus::Hidden => {}
@@ -36,16 +39,17 @@ where
                     out.push(e.into());
                 }
             }
-            CursorImageStatus::Surface(surface) => {
+            CursorImageStatus::Surface(surface) if !secret(surface) => {
                 let tip = with_states(surface, |s| s.data_map.get::<CursorImageSurfaceData>().map(|a| a.lock().unwrap().hotspot)).unwrap_or_default();
                 let at = (at - tip.to_f64().to_physical(scale)).to_i32_round();
                 let parts: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(renderer, surface, at, scale, 1.0, Kind::Cursor);
                 // the pointer is drawn above the drag picture
                 out.extend(parts.into_iter().map(Elements::Surface));
             }
+            CursorImageStatus::Surface(_) => {}
         }
     }
-    if let Some(icon) = &state.drag_icon {
+    if let Some(icon) = state.drag_icon.as_ref().filter(|i| !secret(&i.surface)) {
         if on_screen(icon.at) {
             let at = (icon.at + icon.offset.to_f64() - geo.loc.to_f64()).to_physical(scale).to_i32_round();
             let parts: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(renderer, &icon.surface, at, scale, 1.0, Kind::Unspecified);
