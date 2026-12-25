@@ -10,6 +10,8 @@ const MOST_READ: usize = 16 * 1024;
 /// The longest a tag may be to be read as one.
 const MOST_TAG: usize = 2200;
 const MOST_LINK: usize = 2048;
+/// The most changes of style in a body; the rest is plain. Each run keeps its own copy of its link.
+const MOST_RUNS: usize = 64;
 
 /// Tags that are dropped or acted on. Any other `<word>` is left as text: `Vec<String>` and `<user@host>` are not HTML.
 const TAGS: &[&str] = &[
@@ -238,16 +240,15 @@ impl Builder {
             return;
         }
         self.length += 1;
+        let plain = Run::default();
+        let style = if self.runs.len() < MOST_RUNS { &self.style } else { &plain };
         match self.runs.last_mut() {
-            Some(last)
-                if (last.bold, last.italic, &last.link)
-                    == (self.style.bold, self.style.italic, &self.style.link) =>
-            {
+            Some(last) if (last.bold, last.italic, &last.link) == (style.bold, style.italic, &style.link) => {
                 last.text.push(c);
             }
             _ => self.runs.push(Run {
                 text: c.into(),
-                ..self.style.clone()
+                ..style.clone()
             }),
         }
     }
@@ -376,6 +377,15 @@ mod tests {
 
     fn shown(text: &str) -> String {
         markup(&body(text, clean::BODY), false)
+    }
+
+    #[test]
+    fn many_changes_of_style_in_a_long_link_are_bounded() {
+        let link = format!("<a href=\"https://example.org/{}\">{}</a>", "a".repeat(2000), "x<b>y</b>".repeat(600));
+        let runs = body(&link, clean::BODY);
+        assert!(runs.len() <= MOST_RUNS + 1, "{}", runs.len());
+        let kept: usize = runs.iter().map(|r| r.text.chars().count()).sum();
+        assert_eq!(kept, clean::BODY, "the words stay");
     }
 
     #[test]

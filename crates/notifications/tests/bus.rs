@@ -203,3 +203,44 @@ fn a_taken_name_is_left_to_its_owner() {
         })
         .unwrap();
 }
+
+#[test]
+fn a_reply_goes_to_the_program_that_asked_and_to_no_other() {
+    let context = glib::MainContext::new();
+    context
+        .with_thread_default(|| {
+            let bus = Bus::start();
+            let center = Center::new();
+            center.serve_on(&bus.connect());
+            wait(&context, || center.owns_name());
+
+            let (asker, other) = (bus.connect(), bus.connect());
+            let listen = |to: &gio::DBusConnection| {
+                let heard: Rc<RefCell<Vec<String>>> = Rc::default();
+                let into = Rc::clone(&heard);
+                #[allow(deprecated)]
+                to.signal_subscribe(None, Some(NAME), Some("NotificationReplied"), Some(PATH), None,
+                    gio::DBusSignalFlags::NONE,
+                    move |_, _, _, _, _, args| into.borrow_mut().push(args.print(false).to_string()));
+                heard
+            };
+            let (heard, overheard) = (listen(&asker), listen(&other));
+            let ask = || Some(notify("?", 0, &["inline-reply", "Answer"]));
+            let id: u32 = call(&context, &asker, "Notify", ask()).child_value(0).get().unwrap();
+            let sender = center.with_store(|s| s.get(id).unwrap().sender.clone());
+            // a box drawn for another program's question answers nothing
+            center.reply(id, ":1.999", "secret");
+            assert_eq!(center.with_store(|s| s.len()), 1);
+            center.reply(id, &sender, "two\nlines");
+            wait(&context, || !heard.borrow().is_empty());
+            assert_eq!(*heard.borrow(), ["(1, 'two lines')"]);
+            assert!(overheard.borrow().is_empty());
+
+            // one that leaves the bus takes its reply box with it
+            let id: u32 = call(&context, &asker, "Notify", ask()).child_value(0).get().unwrap();
+            assert!(center.with_store(|s| s.get(id).unwrap().reply.is_some()));
+            asker.close_sync(gio::Cancellable::NONE).unwrap();
+            wait(&context, || center.with_store(|s| s.get(id).unwrap().reply.is_none()));
+        })
+        .unwrap();
+}

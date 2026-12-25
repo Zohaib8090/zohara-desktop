@@ -28,7 +28,7 @@ pub enum Cue {
 /// already shown. A `sound-file` comes first, then `sound-name`, then the freedesktop default for its urgency. The file
 /// is not looked at here: that can be slow, so the player does it away from the shell's own thread.
 pub fn cue_for(request: &Request<'_>) -> Option<Cue> {
-    if request.suppress_sound || (request.progress && request.replaces != 0) {
+    if request.suppress_sound || (request.value.is_some() && request.replaces != 0) {
         return None;
     }
     let name = request.sound_name.trim();
@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn a_new_value_of_a_progress_bar_is_silent() {
         let first = Request {
-            progress: true,
+            value: Some(10),
             ..request()
         };
         assert!(cue_for(&first).is_some());

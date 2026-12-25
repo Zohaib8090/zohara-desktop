@@ -9,8 +9,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gio::prelude::*;
 
+use crate::settings::{self, Program, Settings};
 use crate::sound;
 use crate::store::{Notification, Request, Store};
+use crate::clean;
 
 pub const NAME: &str = "org.freedesktop.Notifications";
 pub const PATH: &str = "/org/freedesktop/Notifications";
@@ -35,6 +37,7 @@ const INTERFACE: &str = r#"<node><interface name="org.freedesktop.Notifications"
  </method>
  <signal name="NotificationClosed"><arg type="u"/><arg type="u"/></signal>
  <signal name="ActionInvoked"><arg type="u"/><arg type="s"/></signal>
+ <signal name="NotificationReplied"><arg type="u"/><arg type="s"/></signal>
 </interface></node>"#;
 
 type Hook = Rc<dyn Fn()>;
@@ -52,13 +55,22 @@ pub struct Center {
     owned: Cell<bool>,
     changed: RefCell<Option<Hook>>,
     sound: RefCell<Option<SoundHook>>,
+    /// Told when a program leaves the bus.
+    leavers: RefCell<Option<gio::SignalSubscription>>,
     /// The notifications the shell made itself and what their actions do. No other program hears of them.
     own: RefCell<HashMap<u32, OwnAction>>,
+    /// What the person set for each program, from its state file.
+    settings: RefCell<Settings>,
+    /// Whether do not disturb is on; the shell knows. Without a source it is off.
+    quiet: RefCell<Option<Rc<dyn Fn() -> bool>>>,
 }
 
 impl Center {
     pub fn new() -> Rc<Self> {
         let center = Self::default();
+        if let Some(path) = settings::default_path() {
+            *center.settings.borrow_mut() = Settings::load(&path);
+        }
         // a test cannot wait an hour
         if let Some(seconds) = std::env::var("ZOHARA_SNOOZE_SECONDS").ok().and_then(|s| s.parse().ok()) {
             center.store.borrow_mut().set_snooze(Duration::from_secs(seconds));
@@ -69,6 +81,62 @@ impl Center {
     /// How long a popup stays when its program does not say.
     pub fn set_usual(&self, stays: Duration) {
         self.store.borrow_mut().set_usual(stays);
+    }
+
+    /// What is set for a program.
+    pub fn program(&self, app: &str) -> Program {
+        self.settings.borrow().get(app)
+    }
+
+    /// Sets what is kept for a program and writes the state file.
+    pub fn set_program(&self, app: &str, program: Program) -> std::io::Result<()> {
+        let mut settings = self.settings.borrow().clone();
+        if !settings.set(app, program) {
+            return Err(std::io::Error::other("no name, or too many programs have settings"));
+        }
+        *self.settings.borrow_mut() = settings.clone();
+        self.changed();
+        match settings::default_path() {
+            Some(path) => settings.save(&path),
+            None => Ok(()),
+        }
+    }
+
+    pub fn set_quiet_source(&self, source: Rc<dyn Fn() -> bool>) {
+        *self.quiet.borrow_mut() = Some(source);
+    }
+
+    pub fn quiet_on(&self) -> bool {
+        let source = self.quiet.borrow().clone();
+        source.is_some_and(|on| on())
+    }
+
+    /// The person answered in the box. Only one that asked for an answer is told it, and only its own program: `sender`
+    /// is who asked when the box was drawn, and an id that is now another program's gets nothing.
+    pub fn reply(&self, id: u32, sender: &str, text: &str) {
+        let text = clean::line(text, clean::REPLY);
+        let found = self
+            .store
+            .borrow()
+            .get(id)
+            .filter(|n| n.reply.is_some() && !n.sender.is_empty() && n.sender == sender)
+            .map(|n| (n.sender.clone(), n.resident));
+        let Some((sender, resident)) = found.filter(|_| !text.is_empty()) else {
+            return;
+        };
+        self.emit(&sender, "NotificationReplied", &(id, text.as_str()).to_variant());
+        if !resident {
+            self.dismiss(id);
+        }
+    }
+
+    /// Takes out all of one program's notifications, as the person asked for the whole group.
+    pub fn clear_app(&self, app: &str) {
+        let gone = self.store.borrow_mut().clear_app(app);
+        for n in &gone {
+            self.tell_closed(n, DISMISSED);
+        }
+        self.changed();
     }
 
     /// The person put it away for an hour.
@@ -175,7 +243,10 @@ impl Center {
     fn notify(&self, request: &Request<'_>, sender: &str) -> u32 {
         // a program cannot take over one of the shell's own: its labels would stand on the shell's buttons
         let mut request = request.clone();
-        if self.own.borrow().contains_key(&request.replaces) {
+        // nor one of another program; a `value` for an id that is not there is not an update, and may sound
+        if self.own.borrow().contains_key(&request.replaces)
+            || !self.store.borrow().replaceable(request.replaces, sender, request.app)
+        {
             request.replaces = 0;
         }
         let request = &request;
@@ -183,10 +254,24 @@ impl Center {
         if let Some(old) = evicted {
             self.tell_closed(&old, UNDEFINED);
         }
+        // the program's settings, and do not disturb, decide whether it pops up and whether it sounds
+        let program = self.settings.borrow().get(request.app);
+        let through = program.comes_through(self.quiet_on(), request.urgency >= 2);
+        if !program.popups || !through {
+            self.store.borrow_mut().without_popup(id);
+            // one that is not to be kept and is not shown has nowhere to be
+            if request.transient && !self.store.borrow().is_snoozed(id) {
+                let gone = self.store.borrow_mut().close(id);
+                if let Some(gone) = gone {
+                    self.tell_closed(&gone, EXPIRED);
+                }
+            }
+        }
         self.changed();
         // what was put away makes no sound either
         let away = self.store.borrow().is_snoozed(id);
-        if let Some(cue) = sound::cue_for(request).filter(|_| !away) {
+        let sounds = program.sound && through;
+        if let Some(cue) = sound::cue_for(request).filter(|_| !away && sounds) {
             let hook = self.sound.borrow().clone();
             if let Some(hook) = hook {
                 hook(&cue);
@@ -290,7 +375,9 @@ impl Center {
             }
             // of the markup only bold, italic and web links are read (`markup`)
             "GetCapabilities" => {
-                let can = vec!["actions", "body", "body-hyperlinks", "body-markup", "persistence"];
+                let can = vec![
+                    "action-icons", "actions", "body", "body-hyperlinks", "body-markup", "inline-reply", "persistence",
+                ];
                 reply.return_value(Some(&(can,).to_variant()));
             }
             "GetServerInformation" => {
@@ -328,13 +415,14 @@ impl Center {
         let flag = |name| hints.lookup::<bool>(name).ok().flatten().unwrap_or(false);
         request.transient = flag("transient");
         request.resident = flag("resident");
+        request.action_icons = flag("action-icons");
         if let Ok(Some(urgency)) = hints.lookup::<u8>("urgency") {
             request.urgency = urgency;
         }
         let entry = hints.lookup::<String>("desktop-entry").ok().flatten();
         request.desktop_entry = entry.as_deref().unwrap_or_default();
         request.suppress_sound = flag("suppress-sound");
-        request.progress = hints.lookup::<i32>("value").ok().flatten().is_some();
+        request.value = hints.lookup::<i32>("value").ok().flatten();
         let name = hints.lookup::<String>("sound-name").ok().flatten();
         request.sound_name = name.as_deref().unwrap_or_default();
         let file = hints.lookup::<String>("sound-file").ok().flatten();
@@ -363,7 +451,7 @@ fn register(center: &Weak<Center>, bus: &gio::DBusConnection) {
     let (Some(info), Some(strong)) = (info, center.upgrade()) else {
         return;
     };
-    let weak = center.clone();
+    let (weak, left) = (center.clone(), center.clone());
     let registered = bus
         .register_object(PATH, &info)
         .method_call(move |_, sender, _, _, method, args, reply| {
@@ -372,6 +460,27 @@ fn register(center: &Weak<Center>, bus: &gio::DBusConnection) {
             }
         })
         .build();
+    let bus_name = "org.freedesktop.DBus";
+    let leavers = bus.subscribe_to_signal(
+        Some(bus_name),
+        Some(bus_name),
+        Some("NameOwnerChanged"),
+        Some("/org/freedesktop/DBus"),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |signal| {
+            let names = signal.parameters.get::<(String, String, String)>();
+            if let (Some(center), Some((name, _, now))) = (left.upgrade(), names)
+                && now.is_empty()
+            {
+                let asked = center.store.borrow_mut().sender_left(&name);
+                if asked {
+                    center.changed();
+                }
+            }
+        },
+    );
+    *strong.leavers.borrow_mut() = Some(leavers);
     match registered {
         Ok(_) => *strong.bus.borrow_mut() = Some(bus.clone()),
         Err(e) => eprintln!("zohara-shell: no notifications: {e}"),

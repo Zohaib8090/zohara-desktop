@@ -8,6 +8,8 @@ pub const BODY_LINES: usize = 12;
 pub const LABEL: usize = 32;
 pub const KEY: usize = 64;
 pub const ICON_NAME: usize = 128;
+/// A reply typed into a card.
+pub const REPLY: usize = 500;
 
 pub(crate) fn turns_direction(c: char) -> bool {
     matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')

@@ -1,5 +1,6 @@
 //! The notifications that are kept, and which of them are popups. Time is passed in, so it can be tested.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::{clean, markup};
@@ -10,6 +11,10 @@ pub const MOST_KEPT: usize = 50;
 pub const MOST_POPUPS: usize = 4;
 /// How many buttons one notification may have, besides what a click on it does.
 pub const MOST_ACTIONS: usize = 4;
+/// How many popups of one program are on the screen at once; the rest are counted, not shown.
+pub const MOST_POPUPS_PER_APP: usize = 3;
+/// The action that asks for a written answer.
+pub const REPLY_KEY: &str = "inline-reply";
 
 const USUAL: Duration = Duration::from_secs(5);
 /// How long "Snooze" puts a notification away.
@@ -37,8 +42,10 @@ pub struct Request<'a> {
     pub resident: bool,
     /// Milliseconds; 0 = never, below 0 = as usual.
     pub timeout: i32,
-    /// There is a `value` hint: the notification is a progress bar.
-    pub progress: bool,
+    /// The `value` hint (a progress from 0 to 100, cut to that range): a progress bar, updated in place.
+    pub value: Option<i32>,
+    /// The `action-icons` hint: the actions' keys are names of icons.
+    pub action_icons: bool,
     /// The `suppress-sound` hint: no sound.
     pub suppress_sound: bool,
     /// The `sound-name` hint: a name in the sound theme.
@@ -69,6 +76,12 @@ pub struct Notification {
     pub critical: bool,
     pub transient: bool,
     pub resident: bool,
+    /// The progress of a progress bar, 0 to 100.
+    pub value: Option<u8>,
+    /// Its buttons are drawn as the icons their keys name.
+    pub action_icons: bool,
+    /// It takes a written answer (the `inline-reply` action): the words to show in the empty box.
+    pub reply: Option<String>,
     /// Still on the screen as a popup.
     pub popup: bool,
     deadline: Option<Instant>,
@@ -84,6 +97,26 @@ impl Notification {
     pub fn has_action(&self, key: &str) -> bool {
         (key == "default" && self.has_default) || self.actions.iter().any(|a| a.0 == key)
     }
+
+    /// Whether a card that shows this one can show `new` by changing what is there: nothing else differs, or it is a
+    /// progress bar and only its value and words do. A reply box belongs to one sender.
+    pub fn changes_in_place(&self, new: &Self) -> bool {
+        let words = self.summary == new.summary && self.runs == new.runs;
+        let progress = self.value.is_some() && new.value.is_some() && self.body.is_empty() == new.body.is_empty();
+        (progress || (words && self.value == new.value))
+            && (self.id, &self.app, &self.icon, self.at) == (new.id, &new.app, &new.icon, new.at)
+            && (&self.actions, self.has_default, &self.reply) == (&new.actions, new.has_default, &new.reply)
+            && (self.critical, self.transient, self.resident) == (new.critical, new.transient, new.resident)
+            && self.action_icons == new.action_icons
+            && (self.reply.is_none() || self.sender == new.sender)
+    }
+}
+
+/// The notifications of one program, newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group<'a> {
+    pub app: &'a str,
+    pub items: Vec<&'a Notification>,
 }
 
 #[derive(Debug, Default)]
@@ -105,7 +138,17 @@ impl Store {
         sender: &str,
         now: Instant,
     ) -> (u32, Option<Notification>) {
-        let replaced = self.close(request.replaces);
+        let replaces = if self.replaceable(request.replaces, sender, request.app) {
+            request.replaces
+        } else {
+            0
+        };
+        let at = self.items.iter().position(|n| n.id == replaces);
+        let replaced = self.close(replaces);
+        // a progress bar updated in place keeps its place, its pop-up time and its popup state
+        // one that has just become critical is shown anew instead
+        let raised = request.urgency >= 2 && replaced.as_ref().is_some_and(|old| !old.critical);
+        let in_place = at.filter(|_| request.value.is_some() && replaced.is_some() && !raised);
         let held = replaced.as_ref().is_some_and(|old| old.held);
         // a program that updates what was put away does not bring it back, unless it has become critical
         let snoozed = replaced
@@ -118,12 +161,15 @@ impl Store {
         };
         let mut actions = Vec::new();
         let mut has_default = false;
+        let mut reply = None;
         for pair in request.actions.as_chunks::<2>().0 {
             let Some(key) = clean::action_key(pair[0]) else {
                 continue;
             };
             if key == "default" {
                 has_default = true;
+            } else if key == REPLY_KEY {
+                reply = Some(clean::line(pair[1], clean::LABEL));
             } else if actions.len() < MOST_ACTIONS {
                 actions.push((key.to_owned(), clean::line(pair[1], clean::LABEL)));
             }
@@ -137,7 +183,7 @@ impl Store {
             )),
         };
         let runs = markup::body(request.body, clean::BODY);
-        self.items.push(Notification {
+        let mut item = Notification {
             id,
             sender: sender.to_owned(),
             app: clean::line(request.app, clean::APP),
@@ -152,18 +198,57 @@ impl Store {
             critical,
             transient: request.transient,
             resident: request.resident,
+            value: request.value.map(|v| v.clamp(0, 100) as u8),
+            action_icons: request.action_icons,
+            reply,
             popup: snoozed.is_none(),
             deadline: stays.filter(|_| !held && snoozed.is_none()).map(|d| now + d),
             stays,
             held,
             snoozed,
-        });
+        };
+        match (in_place, replaced) {
+            (Some(at), Some(old)) => {
+                item.at = old.at;
+                item.popup = old.popup;
+                // the same time asked for does not start again; another one is taken
+                if item.stays == old.stays {
+                    item.deadline = old.deadline;
+                } else if !old.popup {
+                    item.deadline = None;
+                }
+                item.snoozed = old.snoozed;
+                item.held = old.held;
+                self.items.insert(at.min(self.items.len()), item);
+            }
+            _ => self.items.push(item),
+        }
         let evicted = (self.items.len() > MOST_KEPT).then(|| {
-            // one that was put away to be seen again goes last
-            let at = self.items.iter().position(|n| n.snoozed.is_none() && n.id != id);
+            // one that was put away to be seen again goes late, and one the person is busy with too
+            let at = (self.items.iter().position(|n| n.snoozed.is_none() && !n.held && n.id != id))
+                .or_else(|| self.items.iter().position(|n| n.id != id));
             self.items.remove(at.unwrap_or(0))
         });
         (id, evicted)
+    }
+
+    /// Whether `replaces_id` may take the place of that one: only for the same connection or a program of the same name
+    /// (`notify-send -r` is a new connection each time), so no program writes over another's.
+    pub fn replaceable(&self, id: u32, sender: &str, app: &str) -> bool {
+        self.get(id)
+            .is_some_and(|old| {
+                old.sender == sender || (!old.app.is_empty() && old.app == clean::line(app, clean::APP))
+            })
+    }
+
+    /// A program left the bus: nobody would hear an answer, so its reply boxes go. True when one did.
+    pub fn sender_left(&mut self, sender: &str) -> bool {
+        let mut any = false;
+        for n in self.items.iter_mut().filter(|n| n.sender == sender && n.reply.is_some()) {
+            n.reply = None;
+            any = true;
+        }
+        any
     }
 
     /// Kept in the list without a popup: one of the shell's own.
@@ -295,9 +380,61 @@ impl Store {
         self.items.iter().filter(|n| n.snoozed.is_some()).count()
     }
 
-    /// Those to show on the screen, newest first.
+    /// Those to show on the screen, newest first: at most `MOST_POPUPS_PER_APP` of one program.
     pub fn popups(&self) -> impl Iterator<Item = &Notification> {
-        self.list().filter(|n| n.popup).take(MOST_POPUPS)
+        self.popups_where(|_| true)
+    }
+
+    /// The same of those `wanted` lets through (do not disturb, a program with pop-ups off).
+    pub fn popups_where<'a>(
+        &'a self,
+        wanted: impl Fn(&Notification) -> bool + 'a,
+    ) -> impl Iterator<Item = &'a Notification> {
+        let mut per_app: HashMap<&str, usize> = HashMap::new();
+        self.list()
+            .filter(move |n| {
+                if !n.popup || !wanted(n) {
+                    return false;
+                }
+                let shown = per_app.entry(n.app.as_str()).or_insert(0);
+                *shown += 1;
+                *shown <= MOST_POPUPS_PER_APP
+            })
+            .take(MOST_POPUPS)
+    }
+
+    /// The pop-ups that are not shown: over the most per program, or over the most on the screen.
+    pub fn popups_left_out(&self) -> usize {
+        self.left_out_where(|_| true)
+    }
+
+    pub fn left_out_where(&self, wanted: impl Fn(&Notification) -> bool) -> usize {
+        let all = self.list().filter(|n| n.popup && wanted(n)).count();
+        all.saturating_sub(self.popups_where(&wanted).count())
+    }
+
+    /// The kept notifications by program, newest group first; each group newest first.
+    pub fn groups(&self) -> Vec<Group<'_>> {
+        let mut groups: Vec<Group<'_>> = Vec::new();
+        for n in self.list() {
+            match groups.iter_mut().find(|g| g.app == n.app) {
+                Some(group) => group.items.push(n),
+                None => groups.push(Group {
+                    app: &n.app,
+                    items: vec![n],
+                }),
+            }
+        }
+        groups
+    }
+
+    /// Takes out all of one program's that are in the list, as `clear` does for all. Those put away stay.
+    pub fn clear_app(&mut self, app: &str) -> Vec<Notification> {
+        let (gone, kept) = std::mem::take(&mut self.items)
+            .into_iter()
+            .partition(|n| n.snoozed.is_none() && n.app == app);
+        self.items = kept;
+        gone
     }
 
     /// How many are in the list.
@@ -343,21 +480,152 @@ mod tests {
         let (_, evicted) = store.add(&request("x"), ":1.1", now);
         assert_eq!(evicted.map(|n| n.id), Some(1));
         assert_eq!(store.len(), MOST_KEPT);
-        assert_eq!(store.popups().count(), MOST_POPUPS);
+        // all from one program: no more than its own most on the screen
+        assert_eq!(store.popups().count(), MOST_POPUPS_PER_APP);
         assert_eq!(store.popups().next().map(|n| n.id), Some(51));
+        assert_eq!(store.popups_left_out(), MOST_KEPT - MOST_POPUPS_PER_APP);
+    }
+
+    #[test]
+    fn popups_of_many_programs_fill_the_screen_up_to_its_most() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        for app in ["a", "b", "c", "d", "e"] {
+            let each = Request { app, ..request("x") };
+            store.add(&each, "", now);
+            store.add(&each, "", now);
+        }
+        assert_eq!(store.popups().count(), MOST_POPUPS);
+        assert_eq!(store.popups_left_out(), 10 - MOST_POPUPS);
+    }
+
+    #[test]
+    fn a_program_is_one_group_newest_first_and_clears_as_a_whole() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let mail = |summary| Request { app: "Mail", ..request(summary) };
+        store.add(&mail("1"), "", now);
+        store.add(&Request { app: "Chat", ..request("2") }, "", now);
+        store.add(&mail("3"), "", now);
+        let groups = store.groups();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].app, "Mail");
+        let mails: Vec<&str> = groups[0].items.iter().map(|n| n.summary.as_str()).collect();
+        assert_eq!(mails, ["3", "1"]);
+        assert_eq!(groups[1].app, "Chat");
+        let gone = store.clear_app("Mail");
+        assert_eq!(gone.len(), 2);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.groups()[0].app, "Chat");
+    }
+
+    #[test]
+    fn a_progress_bar_updates_in_place_without_moving_or_sounding_again() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        store.set_usual(Duration::from_secs(10));
+        let (bar, _) = store.add(&Request { value: Some(10), ..request("copy") }, "", now);
+        store.add(&request("other"), "", now + Duration::from_secs(1));
+        let deadline_before = store.get(bar).and_then(|n| n.deadline);
+        let later = now + Duration::from_secs(6);
+        let update = Request { replaces: bar, value: Some(250), ..request("copy") };
+        assert_eq!(store.add(&update, "", later).0, bar);
+        let n = store.get(bar).unwrap();
+        assert_eq!(n.value, Some(100), "the value is cut to the range");
+        assert_eq!(n.deadline, deadline_before, "its pop-up time is not restarted");
+        let order: Vec<u32> = store.list().map(|n| n.id).collect();
+        assert_eq!(order, [bar + 1, bar], "it stays where it was in the list");
+    }
+
+    #[test]
+    fn a_progress_update_with_another_time_takes_it() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let bar = Request { value: Some(1), timeout: 0, ..request("copy") };
+        let (id, _) = store.add(&bar, "", now);
+        store.add(&Request { replaces: id, value: Some(100), timeout: 2000, ..request("done") }, "", now);
+        assert!(!store.expire(now + Duration::from_secs(1)).0);
+        assert!(store.expire(now + Duration::from_secs(2)).0, "a finished copy does not stay for ever");
+    }
+
+    #[test]
+    fn a_card_changes_in_place_only_for_a_progress_bar() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let bar = Request { app: "copy", value: Some(1), ..request("1 of 9") };
+        let (id, _) = store.add(&bar, ":1.1", now);
+        let first = store.get(id).unwrap().clone();
+        // notify-send is a new connection each time
+        store.add(&Request { replaces: id, value: Some(50), summary: "5 of 9", ..bar.clone() }, ":1.2", now);
+        let next = store.get(id).unwrap().clone();
+        assert!(first.changes_in_place(&next));
+        store.add(&Request { replaces: id, actions: vec!["x", "Stop"], ..bar.clone() }, ":1.2", now);
+        assert!(!next.changes_in_place(store.get(id).unwrap()), "a new button is drawn anew");
+        let (plain, _) = store.add(&request("a"), ":1.1", now);
+        let old = store.get(plain).unwrap().clone();
+        assert!(old.changes_in_place(&old));
+        store.add(&Request { replaces: plain, ..request("b") }, ":1.1", now);
+        assert!(!old.changes_in_place(store.get(plain).unwrap()));
+    }
+
+    #[test]
+    fn a_held_one_is_not_the_one_a_flood_pushes_out() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let (read, _) = store.add(&request("being answered"), "", now);
+        store.hold(read);
+        for _ in 0..MOST_KEPT * 2 {
+            store.add(&request("flood"), "", now);
+        }
+        assert!(store.get(read).is_some());
+        assert_eq!(store.len(), MOST_KEPT);
+    }
+
+    #[test]
+    fn a_program_that_left_takes_its_reply_boxes_with_it() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let asking = || Request { actions: vec!["inline-reply", "Answer"], ..request("?") };
+        let (gone, _) = store.add(&asking(), ":1.1", now);
+        let (stays, _) = store.add(&asking(), ":1.2", now);
+        assert!(!store.sender_left(":1.9"));
+        assert!(store.sender_left(":1.1"));
+        assert!(store.get(gone).is_some_and(|n| n.reply.is_none()));
+        assert!(store.get(stays).is_some_and(|n| n.reply.is_some()));
+    }
+
+    #[test]
+    fn the_reply_action_is_a_box_not_a_button_and_a_raised_bar_pops_up_again() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let actions = vec!["a", "A", "b", "B", "c", "C", "d", "D", "inline-reply", "Answer"];
+        let (id, _) = store.add(&Request { actions, value: Some(1), ..request("x") }, "", now);
+        let n = store.get(id).unwrap();
+        assert_eq!((n.actions.len(), n.reply.as_deref()), (MOST_ACTIONS, Some("Answer")));
+        assert!(!n.has_action("inline-reply"));
+        store.without_popup(id);
+        store.add(&Request { replaces: id, value: Some(2), urgency: 2, ..request("failed") }, "", now);
+        assert!(store.get(id).is_some_and(|n| n.popup));
     }
 
     #[test]
     fn a_replacement_keeps_the_id_and_an_unknown_one_gets_a_new_one() {
         let mut store = Store::default();
         let now = Instant::now();
-        let (first, _) = store.add(&request("one"), ":1.1", now);
+        let (first, _) = store.add(&Request { app: "volume", ..request("one") }, ":1.1", now);
         let again = Request {
             replaces: first,
             ..request("two")
         };
+        assert!(!store.replaceable(first, ":1.2", ""), "no name is not the same name");
+        let again = Request { app: "volume", ..again };
         assert_eq!(store.add(&again, ":1.2", now).0, first);
         assert_eq!(store.len(), 1);
+        // another program under another name writes over nothing
+        let stranger = Request { replaces: first, app: "Other", ..request("evil") };
+        assert_ne!(store.add(&stranger, ":1.9", now).0, first);
+        assert_eq!(store.get(first).map(|n| n.summary.as_str()), Some("two"));
+        store.close(first + 1);
         assert_eq!(store.get(first).map(|n| n.summary.as_str()), Some("two"));
         let unknown = Request {
             replaces: 99,
