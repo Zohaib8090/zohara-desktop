@@ -1,4 +1,5 @@
 # session: start-zshell.sh
+# env: ZOHARA_LOGIND_BUS=unix:path=/tmp/no-logind-here
 # The power menu (Super+X): opens and closes with the key, Escape, a second Super+X and a click outside, and the shell
 # logs it. The shell here is not in its test mode, so a chosen entry really acts: Restart is only asked for and
 # given up, Terminal is opened. Sign out, Shut down and a confirmed Restart are not tried.
