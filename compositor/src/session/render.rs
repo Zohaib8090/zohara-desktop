@@ -16,6 +16,7 @@ pub mod filter;
 mod locate;
 mod lock;
 mod pick;
+pub mod touch_marks;
 mod pointer;
 pub mod rounded;
 use rounded::Shade;
@@ -229,6 +230,7 @@ where
     }
     // the ring that finds the pointer: under the pointer, over the windows
     locate::draw(state, &screen, &mut out);
+    touch_marks::draw(state, &screen, &mut out);
     // the shade and outline of a part of the screen being chosen
     if !state.lock.locked {
         pick::draw(renderer, state, &screen, &mut out);
@@ -252,7 +254,8 @@ where
     }
     // a full-screen window covers the desktop and the wallpaper; the open overview is drawn over it, with the desktop
     // desktops under the fingers slide with their full-screen window too
-    if let Some(window) = state.fullscreen_on(output).filter(|_| state.overview.is_none() && !state.desktops_held()) {
+    // one that is still growing to the full screen is drawn with the desktop, where it has got to
+    if let Some(window) = state.fullscreen_on(output).filter(|w| state.overview.is_none() && !state.desktops_held() && state.stretching(w).is_none()) {
         fullscreen::draw(renderer, state, &screen, &window, &mut out);
         return (out, pointer);
     }

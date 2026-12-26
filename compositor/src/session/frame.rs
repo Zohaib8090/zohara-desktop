@@ -45,7 +45,7 @@ pub use displays::{DisplayPanel, draw as draw_displays};
 pub use layouts::{Picker, Strip, draw as draw_layouts};
 pub use menu::{MenuKey, WindowMenu, draw as draw_menu};
 pub use overview::{Overview, OverviewKey, draw as draw_overview};
-pub use switcher::{Held, Switcher, SwitcherKey, draw as draw_switcher, of_program};
+pub use switcher::{Held, Switcher, SwitcherKey, draw as draw_switcher, of_program, own_of_staying};
 pub use buttons::Button;
 use buttons::Row;
 pub use picture::{Pictures, elements, elements_of};
@@ -58,9 +58,9 @@ const CORNER: i32 = 16;
 const GRIP: i32 = 6;
 /// A title bar held and moved less than this was only clicked or tapped.
 const DRAG_POINTER: f64 = 6.0;
-const DRAG_FINGER: f64 = 12.0;
+pub(crate) const DRAG_FINGER: f64 = 12.0;
 const DOUBLE: Duration = Duration::from_millis(500);
-const LONG_PRESS: Duration = Duration::from_millis(600);
+pub(crate) const LONG_PRESS: Duration = Duration::from_millis(600);
 /// The width of title bar kept free of buttons, to take hold of the window by.
 const HOLD: i32 = 40;
 
@@ -446,7 +446,7 @@ impl State {
         match part {
             Part::Edge(edge) => self.resize_by_frame(window, edge, at, finger),
             Part::Title => {
-                let again = self.frames.last_click.take().is_some_and(|(w, when)| w == window && when.elapsed() < DOUBLE);
+                let again = self.frames.last_click.take().is_some_and(|(w, when)| w == window && when.elapsed() < self.config.double_click().unwrap_or(DOUBLE));
                 if again {
                     match windows::mode(&window) {
                         Mode::Maximized => self.unmaximize(&window),
