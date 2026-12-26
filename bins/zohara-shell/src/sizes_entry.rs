@@ -93,14 +93,6 @@ impl AppsService for WithSizes {
         self.apps.set_gpu_preferences(preferences);
     }
 
-    fn actions(&self, id: &AppId) -> Vec<AppAction> {
-        self.apps.actions(id)
-    }
-
-    fn launch_action(&self, id: &AppId, action: &str) -> AdapterResult<()> {
-        self.apps.launch_action(id, action)
-    }
-
     fn suggested(&self) -> Vec<AppId> {
         self.apps.suggested()
     }
@@ -158,6 +150,7 @@ mod tests {
         assert_eq!(apps.actions(&zed).len(), 1);
         apps.launch_action(&zed, "new").unwrap();
         assert_eq!(*launched.lock().unwrap(), [AppId::from("zed:new")]);
+        assert_eq!(apps.suggested(), [zed]);
     }
 
     #[test]
@@ -177,17 +170,6 @@ mod tests {
         apps.launch(&AppId::from("zed")).unwrap();
         assert_eq!(opened.load(Ordering::Relaxed), 1);
         assert_eq!(*launched.lock().unwrap(), [AppId::from("zed")]);
-    }
-
-    #[test]
-    fn a_programs_actions_and_the_suggestions_are_passed_on() {
-        let launched = Arc::new(Mutex::new(Vec::new()));
-        let apps = WithSizes::new(Box::new(Inner(Arc::clone(&launched))), Arc::new(|| {}));
-        let zed = AppId::from("zed");
-        assert_eq!(apps.actions(&zed).len(), 1);
-        apps.launch_action(&zed, "new").unwrap();
-        assert_eq!(*launched.lock().unwrap(), [AppId::from("zed:new")]);
-        assert_eq!(apps.suggested(), [zed]);
     }
 
     #[test]

@@ -67,6 +67,7 @@ fn enter_on_a_cell_of_a_folder_or_a_letter_presses_its_button() {
         },
         &Default::default(),
         Rc::new(FakeAppsService::new(apps)),
+        Rc::new(shell_services::start_pins::StartPins::in_memory()),
         Some(Rc::new(move |e: &str| seen.borrow_mut().push(e.to_owned()))),
         None,
     );

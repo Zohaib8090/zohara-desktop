@@ -306,8 +306,6 @@ pub struct QuickSettings {
     /// The camera button was pressed: its choices are shown.
     shot_choices: Cell<bool>,
     on_delay: RefCell<Option<Rc<dyn Fn(u8)>>>,
-    /// Whether a USB drive is plugged in, and what shows them: the button at the foot.
-    drives: RefCell<Option<Drives>>,
     /// What the sound page showed last (see `sound_key`): it is drawn again only when that changes.
     sound_key: RefCell<String>,
     /// The network page shows the hotspot's password: the person asked for it.
@@ -1089,7 +1087,6 @@ impl QuickSettings {
             }
         });
         foot.append(&settings);
-        let weak = Rc::downgrade(self);
         let update: sheet::Update = Box::new(move |now: &Now| {
             let text = now.battery.map(|b| {
                 format!("Battery {}%{}", b.percent, if b.charging { ", charging" } else { "" })
