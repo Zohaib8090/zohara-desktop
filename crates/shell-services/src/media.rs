@@ -165,14 +165,41 @@ fn read_track(player: &str) -> Option<Track> {
     track_from(player, &status, &can_seek, &position, &metadata)
 }
 
-/// The player a media key is for: the one with the track shown (`now_playing`), else the first there is (a stopped one
-/// still takes Play).
+/// The file that keeps the player the last media key controlled.
+const LAST: &str = "zohara-media-last";
+
+/// The player a media key is for: one that plays, else the one the last key controlled if it is still there, else the
+/// one with the track shown (`now_playing`), else the first there is (a stopped one still takes Play).
 pub fn key_player() -> Option<String> {
-    if let Some(track) = now_playing() {
-        return Some(track.player);
-    }
+    let track = now_playing();
     let list = output("busctl", &["--user", "--no-legend", "--no-pager", "list"])?;
-    parse_players(&list).into_iter().next()
+    let playing = track.as_ref().filter(|t| t.playing).map(|t| t.player.as_str());
+    let shown = track.as_ref().map(|t| t.player.as_str());
+    choose(playing, remembered().as_deref(), shown, &parse_players(&list))
+}
+
+fn choose(playing: Option<&str>, remembered: Option<&str>, shown: Option<&str>, names: &[String]) -> Option<String> {
+    let there = |name: &&str| names.iter().any(|n| n == name);
+    playing
+        .or(remembered.filter(there))
+        .or(shown)
+        .map(str::to_owned)
+        .or_else(|| names.first().cloned())
+}
+
+/// Kept in the runtime directory and read only at the next key press.
+pub fn remember(player: &str) {
+    if let Some(path) = crate::control::runtime_file(LAST) {
+        let _ = std::fs::write(path, player);
+    }
+}
+
+fn remembered() -> Option<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    // a bus name is at most 255 characters
+    std::fs::File::open(crate::control::runtime_file(LAST)?).ok()?.take(256).read_to_string(&mut text).ok()?;
+    Some(text.trim().to_owned())
 }
 
 /// This player's track now; None when it is stopped or gone.
@@ -309,6 +336,17 @@ pub fn control(player: &str, what: Control) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_media_key_is_for_what_plays_then_what_was_last_controlled() {
+        let names: Vec<String> = ["a", "b", "c"].map(|n| format!("{PREFIX}{n}")).to_vec();
+        let name = |i: usize| Some(names[i].as_str());
+        assert_eq!(choose(name(0), name(1), name(0), &names), Some(names[0].clone()), "playing beats remembered");
+        assert_eq!(choose(None, name(1), name(0), &names), Some(names[1].clone()), "remembered beats the first paused");
+        assert_eq!(choose(None, Some("org.mpris.MediaPlayer2.gone"), name(2), &names), Some(names[2].clone()), "a gone one is ignored");
+        assert_eq!(choose(None, None, None, &names), Some(names[0].clone()));
+        assert_eq!(choose(None, name(1), None, &[]), None);
+    }
 
     const META: &str = r#"a{sv} 4 "mpris:trackid" o "/org/mpris/MediaPlayer2/track/7" "mpris:length" x 215000000 "xesam:title" s "Night Drive" "xesam:artist" as 1 "Someone""#;
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Test only: a media player on the session bus. `mpris.py LOG` writes each control it is told into LOG and changes
-between Playing and Paused on PlayPause. `mpris.py LOG hang` answers no question about itself, to show that the lock
+between Playing and Paused on PlayPause. `name=X` takes the bus name org.mpris.MediaPlayer2.X, for two at once. `mpris.py LOG hang` answers no question about itself, to show that the lock
 screen does not wait for it."""
 import sys, time
 from gi.repository import Gio, GLib
@@ -10,6 +10,7 @@ XML = '''<node><interface name="org.mpris.MediaPlayer2.Player">
 <property name="PlaybackStatus" type="s" access="read"/><property name="Metadata" type="a{sv}" access="read"/>
 </interface></node>'''
 log, hang = sys.argv[1], 'hang' in sys.argv[2:]
+name = next((a[5:] for a in sys.argv[2:] if a.startswith('name=')), 'zoharatest')
 playing = True
 
 def told(conn, sender, path, iface, method, params, invocation):
@@ -30,5 +31,5 @@ def asked(conn, sender, path, iface, name):
 
 bus = Gio.bus_get_sync(Gio.BusType.SESSION)
 bus.register_object('/org/mpris/MediaPlayer2', Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0], told, asked, None)
-Gio.bus_own_name_on_connection(bus, 'org.mpris.MediaPlayer2.zoharatest', Gio.BusNameOwnerFlags.NONE, None, None)
+Gio.bus_own_name_on_connection(bus, 'org.mpris.MediaPlayer2.' + name, Gio.BusNameOwnerFlags.NONE, None, None)
 GLib.MainLoop().run()
