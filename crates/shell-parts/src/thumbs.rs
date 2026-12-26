@@ -195,8 +195,17 @@ impl Inner {
         self.replace_timer(|t| &mut t.open, id);
     }
 
+    /// Whether the button has its menu or its list of windows open. The menu takes the pointer away and gives it back, so
+    /// the button is "entered" again under it, and a card that opened then would cover it.
+    fn other_popover_open(&self) -> bool {
+        let Some(button) = self.popover.parent() else { return false };
+        std::iter::successors(button.first_child(), WidgetExt::next_sibling)
+            .filter_map(|child| child.downcast::<gtk4::Popover>().ok())
+            .any(|other| other != self.popover && other.is_visible())
+    }
+
     fn open(self: &Rc<Self>) {
-        if shell_services::control::locked() || self.suppressed.get() {
+        if shell_services::control::locked() || self.suppressed.get() || self.other_popover_open() {
             return;
         }
         let windows = self.windows();
