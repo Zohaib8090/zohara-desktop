@@ -8,7 +8,7 @@
 
 use smithay::{
     backend::input::{Event, InputEvent, KeyState, KeyboardKeyEvent},
-    desktop::{PopupKind, PopupManager},
+    desktop::{PopupKind, PopupManager, Window},
     input::keyboard::{FilterResult, KeymapFile, KeymapFileId, Layout, XkbConfig, xkb},
     reexports::wayland_server::{Client, DisplayHandle, protocol::wl_surface::WlSurface},
     utils::{Logical, Rectangle, SERIAL_COUNTER},
@@ -23,7 +23,7 @@ use smithay::{
     },
 };
 
-use std::sync::atomic::Ordering;
+use std::{cell::Cell, sync::atomic::Ordering};
 
 use crate::{config::Keyboard, state::{ClientState, State}};
 
@@ -40,6 +40,8 @@ pub struct Typing {
     set_modifiers: bool,
     /// `ZOHARA_INPUT_METHOD` has not been started yet.
     pub to_start: bool,
+    /// With `[keyboard] per_window`, the window that has the keyboard: the layout in use is saved for it when it goes.
+    layout_window: Option<Window>,
 }
 
 fn allowed(by_environment: bool, started_for_it: bool) -> bool {
@@ -104,6 +106,7 @@ impl Typing {
             foreign: None,
             set_modifiers: false,
             to_start: true,
+            layout_window: None,
         }
     }
 }
@@ -164,6 +167,54 @@ impl State {
                 context.set_layout(Layout(next));
             }
         });
+    }
+
+    /// The window that has the keyboard, itself (not through a menu or a panel).
+    fn keyboard_window(&self) -> Option<Window> {
+        let surface = self.seat.get_keyboard()?.current_focus()?;
+        self.window_of(&surface)
+    }
+
+    /// The settings were read: with `per_window` on, the layout in use is that of the window with the keyboard, so that
+    /// turning it on does not lose the choice made there; with it off, no window is followed.
+    pub fn adopt_window_layout(&mut self) {
+        if !self.config.keyboard.per_window {
+            self.typing.layout_window = None;
+        } else if let Some(window) = self.keyboard_window().filter(|_| !self.lock.locked) {
+            self.typing.layout_window = Some(window);
+        }
+    }
+
+    /// `[keyboard] per_window`: the window that lost the keyboard keeps the layout it was typed in, and the one that got it
+    /// has its own again. A panel, a bar or the bare desktop is not a window: nothing changes while one has the keyboard,
+    /// so a layout chosen there (a click on the bar's) stays with the window. The lock screen puts the window's layout by.
+    /// Run after the focus change, as the keyboard is locked during it.
+    pub fn follow_window_layout(&mut self) {
+        if !self.config.keyboard.per_window {
+            return;
+        }
+        let Some(keyboard) = self.seat.get_keyboard() else { return };
+        let Some(now) = layout_change(self.lock.locked, self.keyboard_window(), self.typing.layout_window.as_ref()) else { return };
+        self.restore_keymap();
+        let Some((count, active, _)) = self.layout_in_use() else { return };
+        if let Some(old) = self.typing.layout_window.take() {
+            old.user_data().insert_if_missing(|| Cell::new(0u32));
+            if let Some(kept) = old.user_data().get::<Cell<u32>>() {
+                kept.set(active as u32);
+            }
+        }
+        let Some(window) = now else { return };
+        let wanted = saved_layout(window.user_data().get::<Cell<u32>>().map(Cell::get), count);
+        self.typing.layout_window = Some(window);
+        if wanted as usize != active {
+            keyboard.with_xkb_state(self, |mut context| context.set_layout(Layout(wanted)));
+            // a layout that follows the window is not news: no card for it
+            if let Some((_, _, name)) = self.layout_in_use() {
+                if let Some(seen) = self.key_seen.as_mut() {
+                    seen.layout = name;
+                }
+            }
+        }
     }
 
     /// Num Lock as the settings ask for it when the session starts. Left out: as it is. Later changes wait for the next
@@ -293,9 +344,42 @@ impl InputMethodHandler for State {
     }
 }
 
+/// What a focus change does: the window the layouts are followed to now (None under the lock screen), or nothing to do.
+fn layout_change<W: PartialEq>(locked: bool, focused: Option<W>, followed: Option<&W>) -> Option<Option<W>> {
+    let now = match (locked, focused) {
+        (true, _) => None,
+        (false, Some(window)) => Some(window),
+        (false, None) => return None,
+    };
+    (now.as_ref() != followed).then_some(now)
+}
+
+/// The layout a window had, or the first: for a new window, or when there are fewer layouts now.
+fn saved_layout(saved: Option<u32>, count: usize) -> u32 {
+    saved.filter(|i| (*i as usize) < count).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panel_changes_no_windows_layout_and_the_lock_screen_puts_it_by() {
+        assert_eq!(layout_change(false, Some(1), None), Some(Some(1)));
+        assert_eq!(layout_change(false, Some(1), Some(&1)), None, "back from a panel");
+        assert_eq!(layout_change(false, None, Some(&1)), None, "a panel, a bar, the desktop");
+        assert_eq!(layout_change(false, Some(2), Some(&1)), Some(Some(2)));
+        assert_eq!(layout_change(true, Some(1), Some(&1)), Some(None), "locked");
+        assert_eq!(layout_change(true, None::<i32>, None), None);
+    }
+
+    #[test]
+    fn a_new_window_has_the_first_layout_and_so_has_one_whose_layout_is_gone() {
+        assert_eq!(saved_layout(None, 2), 0);
+        assert_eq!(saved_layout(Some(1), 2), 1);
+        assert_eq!(saved_layout(Some(2), 2), 0);
+        assert_eq!(saved_layout(Some(1), 1), 0);
+    }
 
     #[test]
     fn num_lock_bit_is_switched_alone() {

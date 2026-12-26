@@ -24,6 +24,8 @@ use smithay::{
     utils::{Logical, Point, SERIAL_COUNTER},
 };
 
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+
 use crate::{desktops, keymove};
 use crate::{
     config::Action,
@@ -62,6 +64,8 @@ enum Shortcut {
     Layout(SwitcherKey),
     /// A key for the open overview (Super+W).
     Overview(OverviewKey),
+    /// A key with a release or hold shortcut went down: the press's number, and whether it can be held.
+    Timed(u64, bool),
 }
 
 impl State {
@@ -314,6 +318,8 @@ impl State {
             }
             InputEvent::TouchDown { event } => {
                 self.keys_used();
+                // a second finger ends the wait for a hold, and a slot used again is a new finger
+                self.touch_hold.new_finger(event.slot());
                 let location = self.touch_location(&event);
                 let time = Event::time(&event);
                 if !self.edge_touch_down(event.slot(), location, time) {
@@ -322,6 +328,9 @@ impl State {
             }
             InputEvent::TouchMotion { event } => {
                 let location = self.touch_location(&event);
+                if self.touch_hold.moved(event.slot(), location) {
+                    return;
+                }
                 if self.edge_touch_motion(event.slot(), location, Event::time(&event)) {
                     return;
                 }
@@ -347,6 +356,10 @@ impl State {
             }
             InputEvent::TouchUp { event } => {
                 if self.edge_touch_up(event.slot()) {
+                    return;
+                }
+                // after the edge's: a tap held back there has only now been given to its program
+                if self.touch_hold.lifted(event.slot()) {
                     return;
                 }
                 if self.choosing() {
@@ -381,6 +394,7 @@ impl State {
                     self.end_colour_pick();
                 }
                 self.pick_cancel_touch();
+                self.touch_hold.all_gone();
                 self.cancel_touches();
             }
             InputEvent::TouchFrame { .. } => {
@@ -493,9 +507,17 @@ impl State {
                     switched = true;
                     return FilterResult::Forward;
                 }
-                return if state.suppressed_keys.remove(&code) { FilterResult::Intercept(Shortcut::Nothing) } else { FilterResult::Forward };
+                if !state.suppressed_keys.remove(&code) {
+                    return FilterResult::Forward;
+                }
+                let due = state.timed_keys.released(code).filter(|a| state.timed_may_act(*a));
+                return FilterResult::Intercept(due.map_or(Shortcut::Nothing, Shortcut::Do));
             }
             let sym = handle.modified_sym();
+            // any other key ends the wait for a release or a hold
+            if !sym.is_modifier_key() {
+                state.timed_keys.cancel();
+            }
             // the letter on the key without Shift or Caps Lock
             let plain = handle.raw_latin_sym_or_raw_current_sym().unwrap_or(sym);
             // the machine's power button, before every panel, chooser and program that takes keys, and whatever modifiers
@@ -514,7 +536,7 @@ impl State {
             // shortcut stays one
             if state.access.mouse_keys && !(mods.ctrl && mods.alt) {
                 if let Some(pad) = crate::access::mouse_key(sym.raw()) {
-                    if state.config.action_for(mods, plain).or_else(|| state.config.action_for(mods, sym)).is_none() {
+                    if state.config.action_for(mods, plain).or_else(|| state.config.action_for(mods, sym)).is_none() && state.config.timed_for(mods, plain) == (None, None) && state.config.timed_for(mods, sym) == (None, None) {
                         state.suppressed_keys.insert(code);
                         return FilterResult::Intercept(Shortcut::Pad(code.raw(), pad));
                     }
@@ -623,7 +645,17 @@ impl State {
             }
             // an open switcher takes the keys: Tab and the arrows choose, Escape gives up, and no program gets
             // them. Ctrl+Alt combinations and the console keys still work as they do.
-            let console = (xkb::KEY_XF86Switch_VT_1..=xkb::KEY_XF86Switch_VT_12).contains(&sym.raw()) || (mods.ctrl && mods.alt);
+            // a switcher that stays open lets another shortcut act, and goes: it is not left swallowing Super+L
+            let stays = state.switcher.as_ref().is_some_and(|s| s.stays());
+            if stays && !sym.is_modifier_key() && !crate::frame::own_of_staying(sym.raw(), mods.shift, mods.logo) {
+                let acts = state.config.action_for(mods, plain).or_else(|| state.config.action_for(mods, sym));
+                if acts.is_some_and(|a| !matches!(a, Action::NextWindow | Action::NextProgramWindow | Action::StickySwitcher)) {
+                    state.close_switcher();
+                }
+            }
+            // its own keys may still be held, or be held again: Tab with Ctrl+Alt steps it
+            let tab = matches!(sym, Keysym::Tab | Keysym::ISO_Left_Tab);
+            let console = (xkb::KEY_XF86Switch_VT_1..=xkb::KEY_XF86Switch_VT_12).contains(&sym.raw()) || (mods.ctrl && mods.alt && !(stays && tab));
             // snap assist takes only its own keys; any other key or shortcut closes it, and goes on as usual
             // (Ctrl+Alt shortcuts and the console keys are "any other": they close it too)
             if state.switcher.as_ref().is_some_and(|s| s.snap_offer().is_some()) && !sym.is_modifier_key() {
@@ -658,6 +690,20 @@ impl State {
                     _ => Shortcut::Do(a),
                 })
             };
+            // a shortcut that waits for the key to be let go or held; a plain one of the same keys then waits with it
+            let (hold, release) = match state.config.timed_for(mods, plain) {
+                (None, None) => state.config.timed_for(mods, sym),
+                found => found,
+            };
+            let may = |a: &Action| !locked || a.works_locked();
+            let (hold, release) = (hold.filter(may), release.filter(may));
+            let console_or_quit = matches!(action, Some(Shortcut::Quit | Shortcut::SwitchVt(_)));
+            if (hold.is_some() || release.is_some()) && !console_or_quit && !state.shortcuts_inhibited() {
+                let bound = state.config.action_for(mods, plain).or_else(|| state.config.action_for(mods, sym)).filter(may);
+                state.suppressed_keys.insert(code);
+                let press = state.timed_keys.pressed(code, hold, release, bound);
+                return FilterResult::Intercept(Shortcut::Timed(press, hold.is_some()));
+            }
             match action {
                 Some(action) => {
                     state.suppressed_keys.insert(code);
@@ -690,6 +736,9 @@ impl State {
         }
         if super_alone {
             self.close_snap_assist();
+            if self.switcher.as_ref().is_some_and(|s| s.stays()) {
+                self.close_switcher();
+            }
             self.close_desktop_menu();
             self.act(Action::StartMenu);
         }
@@ -709,19 +758,10 @@ impl State {
                     change(n);
                 }
             }
-            Some(Shortcut::Do(action)) => {
-                // a shortcut that acts leaves the overview; the volume, screen, picture and magnifier keys do not
-                if action != Action::Overview && action != Action::Screenshot && action.media().is_none() && !action.view_only() && !action.touchpad() {
-                    self.close_overview();
-                }
-                // any other shortcut closes the menu first; its own shortcut closes it and stops there. The
-                // magnifier and the filter only change how things look: they are for reading what is open
-                if !action.view_only() {
-                    self.end_key_move(true);
-                }
-                let had_menu = !action.view_only() && (self.close_window_menu() | self.close_desktop_menu());
-                if !(had_menu && action == Action::WindowMenu) {
-                    self.act(action);
+            Some(Shortcut::Do(action)) => self.do_shortcut(action),
+            Some(Shortcut::Timed(press, can_hold)) => {
+                if can_hold {
+                    self.wait_for_hold(press);
                 }
             }
             Some(Shortcut::Menu(key)) => {
@@ -746,6 +786,47 @@ impl State {
             Some(Shortcut::Overview(key)) => self.overview_key(key),
             Some(Shortcut::Pad(code, key)) => self.pad_key(code, key),
             Some(Shortcut::Nothing) | None => {}
+        }
+    }
+
+    /// A shortcut's action, with what is open closed first.
+    fn do_shortcut(&mut self, action: Action) {
+        // a shortcut that acts leaves the overview; the volume, screen, picture and magnifier keys do not
+        if action != Action::Overview && action != Action::Screenshot && action.media().is_none() && !action.view_only() && !action.touchpad() {
+            self.close_overview();
+        }
+        // any other shortcut closes the menu first; its own shortcut closes it and stops there. The
+        // magnifier and the filter only change how things look: they are for reading what is open
+        if !action.view_only() {
+            self.end_key_move(true);
+        }
+        let had_menu = !action.view_only() && (self.close_window_menu() | self.close_desktop_menu());
+        if !(had_menu && action == Action::WindowMenu) {
+            self.act(action);
+        }
+    }
+
+    /// A release or hold shortcut acts later than its keys went down: not if the screen has locked since, a program has
+    /// taken the shortcuts, or a panel or chooser that takes the keys has opened.
+    fn timed_may_act(&self, action: Action) -> bool {
+        (!self.lock.locked || action.works_locked())
+            && !self.shortcuts_inhibited()
+            && !self.choosing()
+            && self.overview.is_none()
+            && self.switcher.is_none()
+            && self.displays.is_none()
+    }
+
+    fn wait_for_hold(&mut self, press: u64) {
+        let timer = Timer::from_duration(crate::timed_keys::HELD);
+        let added = self.handle.insert_source(timer, move |_, _, state| {
+            if let Some(action) = state.timed_keys.held(press).filter(|a| state.timed_may_act(*a)) {
+                state.do_shortcut(action);
+            }
+            TimeoutAction::Drop
+        });
+        if let Err(e) = added {
+            eprintln!("zohara-session: a held shortcut cannot be timed: {e}");
         }
     }
 
@@ -1008,6 +1089,7 @@ impl State {
         touch.down(self, under, &DownEvent { slot, location, serial: SERIAL_COUNTER.next_serial(), time });
         touch.frame(self);
         if first && !in_menu {
+            self.touch_hold_start(slot, location);
             if let Some((window, part)) = self.frame_at(location) {
                 self.frame_press(window, part, location, Some(slot));
             }
@@ -1070,6 +1152,10 @@ impl State {
             | Action::MicMute
             | Action::BrightnessUp
             | Action::BrightnessDown
+            | Action::VolumeUpFine
+            | Action::VolumeDownFine
+            | Action::BrightnessUpFine
+            | Action::BrightnessDownFine
             | Action::KeyboardLightUp
             | Action::KeyboardLightDown
             | Action::KeyboardLightToggle
@@ -1097,6 +1183,8 @@ impl State {
             Action::Accessibility => self.spawn("exec zohara-shell --toggle accessibility"),
             Action::Taskbar(n) => self.spawn(&format!("exec zohara-shell --taskbar {}", n + 1)),
             Action::PowerMenu => self.spawn("exec zohara-shell --toggle power-menu"),
+            Action::TaskbarKeys => self.spawn("exec zohara-shell --toggle taskbar-keys"),
+            Action::TrayKeys => self.spawn("exec zohara-shell --toggle tray-keys"),
             Action::PowerButton => self.power_button(),
             Action::Notifications => self.spawn("exec zohara-shell --toggle notifications"),
             Action::Clipboard => self.spawn("exec zohara-shell --toggle clipboard"),
@@ -1104,6 +1192,7 @@ impl State {
             Action::Displays => self.open_displays(),
             Action::SnapLayouts => self.snap_layouts_by_key(),
             Action::Overview => self.toggle_overview(),
+            Action::StickySwitcher => self.open_sticky_switcher(),
             Action::ForceClose => self.start_close_pick(),
             Action::MagnifyIn => {
                 // the first step aims the view at the pointer; later steps keep it where it is
@@ -1131,6 +1220,8 @@ impl State {
             }
             Action::DesktopLeft => self.switch_desktop_towards(desktops::beside(self.desktop, true, self.layout.count()), Some(false)),
             Action::DesktopRight => self.switch_desktop_towards(desktops::beside(self.desktop, false, self.layout.count()), Some(true)),
+            Action::NewDesktop => self.new_desktop(),
+            Action::CloseDesktop => self.close_desktop(),
             Action::Desktop(n) => self.switch_desktop(usize::from(n)),
             Action::LastDesktop => {
                 if let Some(to) = desktops::back_to(self.last_desktop, self.desktop, self.layout.count()) {
@@ -1170,6 +1261,7 @@ impl State {
     pub fn cancel_touches(&mut self) {
         self.frames.let_go_of_fingers();
         self.desktop_hold_cancel();
+        self.touch_hold.cancel();
         let fingers = std::mem::take(&mut self.fingers);
         let touch = self.seat.get_touch().unwrap();
         // Smithay cancels only fingers with something not yet sent, so each is given a movement to where it is
