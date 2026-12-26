@@ -7,6 +7,7 @@
 
 mod access;
 mod access_memory;
+mod kbd_light;
 mod keys_help;
 mod locate;
 mod magnify;
@@ -32,6 +33,7 @@ mod frame;
 mod grabs;
 mod hover;
 mod dim;
+mod power_events;
 mod power_keys;
 mod idle;
 mod input;
@@ -64,6 +66,8 @@ mod sizes;
 mod tablet;
 mod text_size;
 mod thumbs;
+mod timed_keys;
+mod touch_hold;
 mod toplevel_icon;
 mod rotate;
 mod touch_switch;

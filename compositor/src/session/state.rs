@@ -112,6 +112,8 @@ pub struct State {
     pub shaken: Vec<Window>,
     /// Where a dragged title bar has been; see `shake.rs`.
     pub shake: crate::shake::Shake,
+    /// A dragged window held at a side edge (`[windows] drag_to_desktop`).
+    pub edge_watch: crate::desktops::EdgeWatch,
     /// The virtual desktop on the screens, counted from 0.
     pub desktop: usize,
     /// How many desktops there are, their names, and whether they come and go by themselves.
@@ -145,8 +147,10 @@ pub struct State {
     /// The size of all text chosen by the slider, with the settings' size it was chosen with (`text_size`).
     pub text_hand: Option<(f64, Option<f64>)>,
     pub text_written: Option<String>,
+    pub double_click_written: Option<String>,
     /// The attention list last written for the taskbar, so that the file is written only when it changes.
     pub attention_written: Option<String>,
+    pub elsewhere_written: Option<String>,
     /// What the lock file last said.
     pub locked_written: Option<bool>,
     /// The lock screen's notification setting as last written (`count`, `programs` or `off`).
@@ -189,6 +193,8 @@ pub struct State {
     pub suppressed_keys: std::collections::HashSet<smithay::backend::input::Keycode>,
     /// Super held: whether it is still pressed alone, so that its release opens the start menu.
     pub super_alone: crate::key_hints::Alone,
+    /// A key with a release or hold shortcut that is down.
+    pub timed_keys: crate::timed_keys::TimedKeys,
     /// Tablet mode: the lid switch, what was asked for, and whether it is on.
     pub tablet: crate::tablet::Tablet,
     /// The screen turns with the laptop, when a sensor is there ().
@@ -201,6 +207,8 @@ pub struct State {
     pub key_seen: Option<crate::key_hints::Seen>,
     /// The fingers on the screen and where they are, so that they can all be taken back.
     pub fingers: Vec<(smithay::backend::input::TouchSlot, Point<f64, Logical>)>,
+    pub touch_hold: crate::touch_hold::TouchHold,
+    pub touch_marks: crate::render::touch_marks::TouchMarks,
     pub wallpaper: Wallpaper,
     pub lock: Lock,
     pub idle: Idle,
@@ -377,6 +385,7 @@ impl State {
             minimized: Vec::new(),
             shaken: Vec::new(),
             shake: Default::default(),
+            edge_watch: Default::default(),
             desktop: 0,
             layout: crate::desktops::Layout::unset(),
             last_desktop: None,
@@ -394,8 +403,10 @@ impl State {
             layout_written: None,
             text_hand: None,
             text_written: None,
+            double_click_written: None,
             text_input: Default::default(),
             attention_written: None,
+            elsewhere_written: None,
             locked_written: None,
             lock_mode_written: None,
             lock_settings_written: None,
@@ -418,12 +429,15 @@ impl State {
             popup_grab: None,
             suppressed_keys: Default::default(),
             super_alone: Default::default(),
+            timed_keys: Default::default(),
             tablet: Default::default(),
             rotation: Default::default(),
             touch: Default::default(),
             touchpad_off: false,
             key_seen: None,
             fingers: Vec::new(),
+            touch_hold: Default::default(),
+            touch_marks: Default::default(),
             wallpaper: Wallpaper::default(),
             lock: Lock::new(&dh),
             idle: Idle::new(&dh, handle),
@@ -581,10 +595,13 @@ impl State {
         self.sync_rotation();
         self.sync_touchscreen();
         self.sync_text_file();
+        self.sync_double_click_file();
         self.sync_text_input_file();
         self.sync_access_file();
         self.sync_dim_file();
+        self.sync_sleep_mode_file();
         self.sync_attention_file();
+        self.sync_elsewhere_file();
         // `focus_changed` is not told when the keyboard goes to nobody
         self.refresh_shortcut_inhibitors_now();
         self.check_switcher();
@@ -912,6 +929,9 @@ impl SeatHandler for State {
         self.note_told_text_inputs();
         // the keyboard is locked here: it must not be asked where it is
         self.refresh_shortcut_inhibitors(focused);
+        if self.config.keyboard.per_window {
+            self.handle.insert_idle(|state| state.follow_window_layout());
+        }
         // the magnifier looks at the middle of a window that got the keyboard, or back at the pointer when it is on that
         // window. Not when the person gave it the keyboard by hand (a click, a finger): the view would leave the place
         // they are working at

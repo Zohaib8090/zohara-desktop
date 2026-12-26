@@ -10,6 +10,7 @@
 //! wallpaper = "/home/me/Pictures/sea.jpg"
 //! text_scale = 1.25              # 0.8 to 2.0 for all text (titles, menus, overview, the shell); 1 when absent
 //! dim_inactive = false           # true: the windows not in use are dimmed
+//! animation_speed = 1.0          # 0.25 to 4: windows and desktops move this many times faster
 //!
 //! [night_light]                  # warmer colours; Super+N switches it by hand
 //! on = false
@@ -86,6 +87,9 @@
 //! rotation_lock = true           # "Rotation locked" and "Rotation unlocked"
 //! media = true                   # the title and state after a media key
 //!
+//! [shortcuts]                    # any action may wait: "Release:Super+X" acts when let go, "Hold:Super+X" after 600 ms
+//! volume-up-fine = "Shift+XF86AudioRaiseVolume"   # 1% steps; also volume-down-fine, brightness-up-fine, brightness-down-fine
+//!
 //! [touchpad]
 //! tap = true
 //! disable_while_typing = true
@@ -96,12 +100,32 @@
 //! scroll_speed = 1.0             # 0.1 to 10; the scroll amount programs get
 //! natural_scroll = false
 //! speed = 0.0                    # -1 (slow) to 1 (fast)
+//! # left out, each of these is the device's own choice
+//! tap_drag = true                # tap, then slide: drags
+//! drag_lock = "timeout"          # "off", "timeout" (a lifted finger may come back) or "sticky" (until a tap)
+//! tap_buttons = "left-right-middle"   # or "left-middle-right": what 1, 2 and 3 finger taps press
+//! scroll_method = "two-finger"   # or "edge" or "none"
+//! disable_while_trackpointing = true
+//! middle_emulation = false       # left and right together are the middle button (also under [mouse])
+//! three_finger_drag = false      # three fingers drag (the desktop swipes then need four)
+//!
+//! [trackpoint]                   # a pointing stick; a value left out is the one under [mouse]
+//! speed = 0.0
+//! acceleration = "flat"
+//! natural_scroll = false
+//! middle_emulation = false
 //!
 //! [mouse]
 //! natural_scroll = false
 //! speed = 0.0
 //! hide_after = 0                 # seconds still before the pointer is hidden; 0 never
 //! hide_while_typing = false      # hidden while keys are typed; back at the next movement, click or scroll
+//! # double_click_ms = 500        # 100 to 2000: title bars, the screenshot chooser and GTK programs; left out: as before
+//!
+//! [touchscreen]
+//! enabled = true
+//! show_touches = false           # a soft ring under each finger (not in captures, not while locked)
+//! hold_right_click = []          # app_id patterns ("*": all) where a finger held still is a right click
 //!
 //! [lock]
 //! notifications = "count"         # while locked: "count" (how many came in), "programs" (their names and counts) or "off"
@@ -119,7 +143,12 @@
 //! suspend_after_on_battery = 900
 //! suspend_on_lid_close = true    # old form of lid_close: false means "nothing"
 //! lid_close = "sleep"            # the lid: "sleep", "lock" (locks and switches the screens off) or "nothing"; wins over the line above
-//! power_button = "sleep"         # the power button: "sleep", "menu" (the power menu), "lock", "shutdown" or "nothing"
+//! power_button = "sleep"         # the power button: "sleep", "hibernate", "menu" (the power menu), "lock", "shutdown" or "nothing"
+//! sleep_mode = "sleep"           # what a sleep is: "sleep", or "sleep-then-hibernate" (after systemd's HibernateDelaySec)
+//! battery_saver_percent = 20     # on battery at this level: power saver and less light; 0 never, 1 to 50
+//! battery_saver_brightness = 70  # the saver's light, in percent of the level before, 30 to 100
+//! dim_on_battery = 0             # percent taken off the light when the charger goes, 0 (off) to 60
+//! keyboard_light_off_after = 0   # seconds without input, 5 to 3600; 0: only when the screens go off
 //! critical_battery = "sleep"     # the battery runs out (a card, then 30 s): "sleep", "hibernate", "shutdown" or "nothing"
 //! critical_battery_percent = 3   # the level, 1 to 20, at or below which that starts
 //!
@@ -137,8 +166,10 @@
 //! remember = false               # a program's window opens where it was last closed (per app id)
 //! snap_layouts = true            # resting on a maximise button, or Super+Z, offers the layouts; a drag to the top shows them
 //! edge_resistance = 0            # pixels of push at a shared screen edge before the pointer crosses; 0 off
+//! drag_to_desktop = false        # true: a dragged window held at the left or right edge for 0.7 s goes to the next desktop
 //! switcher = "thumbnails"        # Alt+Tab: a grid of live pictures; or "list" for the rows
 //! switcher_peek = true           # thumbnails: resting on a window for half a second shows it and dims the others
+//! taskbar_this_desktop = false   # true: the taskbar lists only the windows of the desktop shown (and those on all)
 //! desktop_menu = true            # right click, or a finger held, on the bare wallpaper opens a menu: terminal, files, run, displays, lock
 //!
 //! [screenshots]
@@ -218,6 +249,10 @@ pub enum Action {
     ScreenRight,
     DesktopLeft,
     DesktopRight,
+    /// A new desktop, and the screens go to it (Super+Ctrl+D by default).
+    NewDesktop,
+    /// The desktop shown is closed; its windows go to the one beside it (Super+Ctrl+F4 by default).
+    CloseDesktop,
     /// Counted from 0.
     Desktop(u8),
     /// The focused window goes there and the screens stay.
@@ -230,6 +265,11 @@ pub enum Action {
     MicMute,
     BrightnessUp,
     BrightnessDown,
+    /// The same keys with Shift: a step of 1% instead of 5%.
+    VolumeUpFine,
+    VolumeDownFine,
+    BrightnessUpFine,
+    BrightnessDownFine,
     KeyboardLightUp,
     KeyboardLightDown,
     KeyboardLightToggle,
@@ -251,6 +291,9 @@ pub enum Action {
     QuickSettings,
     /// The accessibility page of quick settings (Super+Ctrl+A).
     Accessibility,
+    /// The keyboard goes to the taskbar's programs, or to the bar's status end.
+    TaskbarKeys,
+    TrayKeys,
     PowerMenu,
     /// The power button: what `[power] power_button` says, acted on only while the compositor holds logind's block.
     PowerButton,
@@ -272,6 +315,8 @@ pub enum Action {
     MaximiseHorizontal,
     /// The snap layouts panel for the window in use (Super+Z by default).
     SnapLayouts,
+    /// The window switcher that stays open when the keys are let go (Ctrl+Alt+Tab by default).
+    StickySwitcher,
     /// The overview: every window of this desktop as a grid of live pictures (Super+W by default).
     Overview,
     /// Pick a window with the cross pointer and force it to close (Super+Shift+Escape by default).
@@ -317,6 +362,10 @@ impl Action {
             Self::MicMute => "mic-mute",
             Self::BrightnessUp => "brightness-up",
             Self::BrightnessDown => "brightness-down",
+            Self::VolumeUpFine => "volume-up-fine",
+            Self::VolumeDownFine => "volume-down-fine",
+            Self::BrightnessUpFine => "brightness-up-fine",
+            Self::BrightnessDownFine => "brightness-down-fine",
             Self::KeyboardLightUp => "kbd-light-up",
             Self::KeyboardLightDown => "kbd-light-down",
             Self::KeyboardLightToggle => "kbd-light-toggle",
@@ -360,6 +409,8 @@ impl Action {
             "screen-right" => Self::ScreenRight,
             "desktop-left" => Self::DesktopLeft,
             "desktop-right" => Self::DesktopRight,
+            "new-desktop" => Self::NewDesktop,
+            "close-desktop" => Self::CloseDesktop,
             "desktop-1" => Self::Desktop(0),
             "desktop-2" => Self::Desktop(1),
             "desktop-3" => Self::Desktop(2),
@@ -376,6 +427,10 @@ impl Action {
             "mic-mute" => Self::MicMute,
             "brightness-up" => Self::BrightnessUp,
             "brightness-down" => Self::BrightnessDown,
+            "volume-up-fine" => Self::VolumeUpFine,
+            "volume-down-fine" => Self::VolumeDownFine,
+            "brightness-up-fine" => Self::BrightnessUpFine,
+            "brightness-down-fine" => Self::BrightnessDownFine,
             "keyboard-light-up" => Self::KeyboardLightUp,
             "keyboard-light-down" => Self::KeyboardLightDown,
             "keyboard-light-toggle" => Self::KeyboardLightToggle,
@@ -390,7 +445,10 @@ impl Action {
             "touchscreen-toggle" => Self::TouchscreenToggle,
             "quick-settings" => Self::QuickSettings,
             "accessibility" => Self::Accessibility,
+            "start-menu" => Self::StartMenu,
             "power-menu" => Self::PowerMenu,
+            "taskbar-keys" => Self::TaskbarKeys,
+            "tray-keys" => Self::TrayKeys,
             "power-button" => Self::PowerButton,
             "notifications" => Self::Notifications,
             "clipboard" => Self::Clipboard,
@@ -401,6 +459,7 @@ impl Action {
             "maximise-horizontal" => Self::MaximiseHorizontal,
             "snap-layouts" => Self::SnapLayouts,
             "overview" => Self::Overview,
+            "sticky-switcher" => Self::StickySwitcher,
             "force-close" => Self::ForceClose,
             "magnify-in" => Self::MagnifyIn,
             "magnify-out" => Self::MagnifyOut,
@@ -450,6 +509,8 @@ const USUAL: &[(Action, &str)] = &[
     (Action::ScreenRight, "Super+Shift+Right"),
     (Action::DesktopLeft, "Super+Ctrl+Left"),
     (Action::DesktopRight, "Super+Ctrl+Right"),
+    (Action::NewDesktop, "Super+Ctrl+D"),
+    (Action::CloseDesktop, "Super+Ctrl+F4"),
     (Action::Desktop(0), "Super+1"),
     (Action::Desktop(1), "Super+2"),
     (Action::Desktop(2), "Super+3"),
@@ -466,6 +527,10 @@ const USUAL: &[(Action, &str)] = &[
     (Action::MicMute, "XF86AudioMicMute"),
     (Action::BrightnessUp, "XF86MonBrightnessUp"),
     (Action::BrightnessDown, "XF86MonBrightnessDown"),
+    (Action::VolumeUpFine, "Shift+XF86AudioRaiseVolume"),
+    (Action::VolumeDownFine, "Shift+XF86AudioLowerVolume"),
+    (Action::BrightnessUpFine, "Shift+XF86MonBrightnessUp"),
+    (Action::BrightnessDownFine, "Shift+XF86MonBrightnessDown"),
     (Action::KeyboardLightUp, "XF86KbdBrightnessUp"),
     (Action::KeyboardLightDown, "XF86KbdBrightnessDown"),
     (Action::KeyboardLightToggle, "XF86KbdLightOnOff"),
@@ -480,6 +545,9 @@ const USUAL: &[(Action, &str)] = &[
     (Action::QuickSettings, "Super+A"),
     (Action::Accessibility, "Super+Ctrl+A"),
     (Action::PowerMenu, "Super+X"),
+    (Action::StartMenu, "Super+S"),
+    (Action::TaskbarKeys, "Super+T"),
+    (Action::TrayKeys, "Super+B"),
     (Action::PowerButton, "XF86PowerOff"),
     (Action::Notifications, "Super+Shift+N"),
     (Action::Clipboard, "Super+V"),
@@ -499,6 +567,7 @@ const USUAL: &[(Action, &str)] = &[
     (Action::MaximiseHorizontal, "Super+Alt+Right"),
     (Action::SnapLayouts, "Super+Z"),
     (Action::Overview, "Super+W"),
+    (Action::StickySwitcher, "Ctrl+Alt+Tab"),
     (Action::ForceClose, "Super+Shift+Escape"),
     (Action::MagnifyIn, "Super+equal"),
     // "plus" is Shift and "equal" on some layouts and a key of its own on others
@@ -512,6 +581,23 @@ const USUAL: &[(Action, &str)] = &[
     (Action::OnScreenKeyboard, "Super+Ctrl+O"),
     (Action::RotationLock, "Super+O"),
 ];
+
+/// When a shortcut written with a word before it acts: "Release:Super+X" or "Hold:Super+X".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    Release,
+    Hold,
+}
+
+/// The word before the colon, if there is one, and the keys.
+fn timed_keys(text: &str) -> Result<(Option<When>, &str), String> {
+    let Some((word, keys)) = text.split_once(':') else { return Ok((None, text)) };
+    match word.trim().to_ascii_lowercase().as_str() {
+        "release" => Ok((Some(When::Release), keys)),
+        "hold" => Ok((Some(When::Hold), keys)),
+        _ => Err(format!("\"{text}\" starts with something other than Release: or Hold:")),
+    }
+}
 
 /// A key with the modifiers that go with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -650,6 +736,8 @@ pub struct Appearance {
     pub dim_inactive: bool,
     /// The size of all text, as a factor of the usual one (`text_size`). Not set: 1.
     pub text_scale: Option<f64>,
+    /// How many times faster than usual windows and desktops move (0.25 to 4). Not set: 1.
+    pub animation_speed: Option<Number>,
 }
 
 impl Appearance {
@@ -668,13 +756,15 @@ pub struct Keyboard {
     pub repeat_delay: i32,
     /// Num Lock at the start of the session. None: as it is.
     pub num_lock: Option<bool>,
+    /// Each window keeps the layout it was left with; a new one starts with the first.
+    pub per_window: bool,
     /// When the on-screen keyboard comes by itself: `auto`, `always` or `never`.
     pub on_screen: String,
 }
 
 impl Default for Keyboard {
     fn default() -> Self {
-        Self { layout: String::new(), variant: String::new(), options: String::new(), repeat_rate: 25, repeat_delay: 200, num_lock: None, on_screen: "auto".into() }
+        Self { layout: String::new(), variant: String::new(), options: String::new(), repeat_rate: 25, repeat_delay: 200, num_lock: None, per_window: false, on_screen: "auto".into() }
     }
 }
 
@@ -692,11 +782,13 @@ pub struct Notices {
     pub touchscreen: bool,
     pub rotation_lock: bool,
     pub media: bool,
+    /// "Charger connected" and "On battery".
+    pub charger: bool,
 }
 
 impl Default for Notices {
     fn default() -> Self {
-        Self { desktop: true, caps_lock: true, num_lock: true, layout: true, microphone: true, keyboard_light: true, touchpad: true, touchscreen: true, rotation_lock: true, media: true }
+        Self { desktop: true, caps_lock: true, num_lock: true, layout: true, microphone: true, keyboard_light: true, touchpad: true, touchscreen: true, rotation_lock: true, media: true, charger: true }
     }
 }
 
@@ -733,11 +825,15 @@ impl Default for Tablet {
 #[serde(deny_unknown_fields, default)]
 pub struct Touchscreen {
     pub enabled: bool,
+    /// A soft ring under each finger. Off unless set.
+    pub show_touches: bool,
+    /// app_id patterns of the programs in which a held finger is a right click; "*" for all. Empty: none.
+    pub hold_right_click: Vec<String>,
 }
 
 impl Default for Touchscreen {
     fn default() -> Self {
-        Self { enabled: true }
+        Self { enabled: true, show_touches: false, hold_right_click: Vec::new() }
     }
 }
 
@@ -764,11 +860,23 @@ pub struct Pointing {
     pub hide_after: u64,
     /// The pointer is hidden while keys are typed. Mouse only.
     pub hide_while_typing: bool,
+    /// The time two clicks may be apart to count as one double click, in milliseconds: title bars, the screenshot
+    /// chooser and GTK programs. None: each as before. Mouse only.
+    pub double_click_ms: Option<u32>,
+    /// Left and right together make a middle button. None: the device's own choice (mouse and touchpad).
+    pub middle_emulation: Option<bool>,
+    /// Tap, then slide, drags. None here and below: the device's own choice. Touchpads only.
+    pub tap_drag: Option<bool>,
+    pub drag_lock: Option<DragLock>,
+    pub tap_buttons: Option<TapButtons>,
+    pub scroll_method: Option<ScrollBy>,
+    pub disable_while_trackpointing: Option<bool>,
+    pub three_finger_drag: bool,
 }
 
 impl Default for Pointing {
     fn default() -> Self {
-        Self { tap: true, disable_while_typing: true, off_with_mouse: false, secondary_click: SecondaryClick::Corner, acceleration: None, left_handed: false, scroll_speed: 1.0, natural_scroll: false, speed: 0.0, hide_after: 0, hide_while_typing: false }
+        Self { tap: true, disable_while_typing: true, off_with_mouse: false, secondary_click: SecondaryClick::Corner, acceleration: None, left_handed: false, scroll_speed: 1.0, natural_scroll: false, speed: 0.0, hide_after: 0, hide_while_typing: false, middle_emulation: None, tap_drag: None, drag_lock: None, tap_buttons: None, scroll_method: None, disable_while_trackpointing: None, three_finger_drag: false, double_click_ms: None }
     }
 }
 
@@ -804,8 +912,10 @@ pub struct Power {
     pub suspend_after_on_battery: u64,
     /// Suspend when the lid closes (not with a second screen). `logind`'s own lid setting acts as well.
     pub suspend_on_lid_close: bool,
-    /// `sleep`, `menu`, `lock`, `shutdown` or `nothing`: see `power_keys::PowerButton`.
+    /// `sleep`, `hibernate`, `menu`, `lock`, `shutdown` or `nothing`: see `power_keys::PowerButton`.
     pub power_button: String,
+    /// `sleep` or `sleep-then-hibernate`: see `sleep::sleep_method`.
+    pub sleep_mode: String,
     /// Set only when written: then it wins over `suspend_on_lid_close`.
     pub lid_close: Option<String>,
     /// `sleep`, `hibernate`, `shutdown` or `nothing` when the battery runs out: see `critical::CriticalBattery`.
@@ -817,6 +927,14 @@ pub struct Power {
     /// Lock once the screens went off by idle time and `lock_delay` more seconds passed with nobody back.
     pub lock_when_idle: bool,
     pub lock_delay: u64,
+    /// On battery, the level at or below which the saver starts (0: never): see `power_events.rs`.
+    pub battery_saver_percent: u64,
+    /// The saver's brightness, in percent of what it was.
+    pub battery_saver_brightness: u64,
+    /// Percent taken off the brightness when the charger goes (0: nothing).
+    pub dim_on_battery: u64,
+    /// Seconds without input before the keyboard light goes out (0: only with the screens).
+    pub keyboard_light_off_after: u64,
 }
 
 impl Default for Power {
@@ -827,12 +945,17 @@ impl Default for Power {
             suspend_after_on_battery: 900,
             suspend_on_lid_close: true,
             power_button: "sleep".into(),
+            sleep_mode: "sleep".into(),
             lid_close: None,
             critical_battery: "sleep".into(),
             critical_battery_percent: 3,
             dim_before_off: 15,
             lock_when_idle: true,
             lock_delay: 30,
+            battery_saver_percent: 20,
+            battery_saver_brightness: 70,
+            dim_on_battery: 0,
+            keyboard_light_off_after: 0,
         }
     }
 }
@@ -841,6 +964,16 @@ impl Power {
     /// What the power button does. Checked when read, so an unknown word cannot get here.
     pub fn button(&self) -> PowerButton {
         PowerButton::parse(&self.power_button).unwrap_or(PowerButton::Sleep)
+    }
+
+    /// Whether a sleep is to turn into hibernation later.
+    pub fn then_hibernates(&self) -> bool {
+        self.sleep_mode == "sleep-then-hibernate"
+    }
+
+    /// The saver level, 0 (never) to 50 per cent.
+    pub fn saver_percent(&self) -> u8 {
+        self.battery_saver_percent.min(50) as u8
     }
 
     /// What the lid does: `lid_close` when it is written, else the old switch (false means nothing).
@@ -898,6 +1031,42 @@ pub enum SecondaryClick {
     Corner,
 }
 
+/// Whether a tap-and-drag holds on while the finger is lifted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DragLock {
+    Off,
+    Timeout,
+    Sticky,
+}
+
+/// What a tap with one, two and three fingers presses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TapButtons {
+    LeftRightMiddle,
+    LeftMiddleRight,
+}
+
+/// How a touchpad scrolls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScrollBy {
+    TwoFinger,
+    Edge,
+    None,
+}
+
+/// A pointing stick: a value left out is the mouse's.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Trackpoint {
+    pub speed: Option<f64>,
+    pub acceleration: Option<Acceleration>,
+    pub natural_scroll: Option<bool>,
+    pub middle_emulation: Option<bool>,
+}
+
 /// How the window under the pointer gets the keyboard. `hover` is read as `follows-mouse`, as it was written before.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -942,11 +1111,15 @@ pub struct Windows {
     pub snap_layouts: Option<bool>,
     /// Pixels of push at an edge shared with another screen before the pointer goes over. 0 (the default) is off.
     pub edge_resistance: u32,
+    /// A dragged window held at the left or right edge of the screens goes to that desktop. Off unless set.
+    pub drag_to_desktop: bool,
     /// What Alt+Tab shows: live pictures in a grid, or rows. Not set: thumbnails.
     pub switcher: SwitcherLook,
     /// The choice rests on a window for half a second and that window is shown, the others dimmed (thumbnails only).
     /// Not set: yes.
     pub switcher_peek: Option<bool>,
+    /// The taskbar lists only the windows of the desktop shown, and those on all desktops. Off unless set.
+    pub taskbar_this_desktop: bool,
     /// A right click, or a finger held, on the bare wallpaper opens the desktop menu. Not set: yes.
     pub desktop_menu: Option<bool>,
 }
@@ -1183,6 +1356,7 @@ struct File {
     notices: Notices,
     touchpad: Pointing,
     mouse: Pointing,
+    trackpoint: Trackpoint,
     programs: Programs,
     power: Power,
     lock: Lock,
@@ -1210,6 +1384,7 @@ pub struct Config {
     pub notices: Notices,
     pub touchpad: Pointing,
     pub mouse: Pointing,
+    pub trackpoint: Trackpoint,
     pub programs: Programs,
     pub power: Power,
     pub lock: Lock,
@@ -1225,6 +1400,8 @@ pub struct Config {
     /// Exact app ids before patterns, then in the order of the file's keys; the first rule that matches a window is used.
     pub window_rules: Vec<window_rule::Rule>,
     pub shortcuts: Vec<(Chord, Action)>,
+    /// The shortcuts written "Release:" or "Hold:". The person's own only: there are none by default.
+    pub timed: Vec<(Chord, When, Action)>,
 }
 
 impl Default for Config {
@@ -1273,12 +1450,40 @@ impl Config {
         if file.touchpad.hide_after != 0 || file.touchpad.hide_while_typing {
             return Err("touchpad.hide_after and touchpad.hide_while_typing are set under [mouse]".into());
         }
+        let m = &file.mouse;
+        let only_touchpad = [
+            ("tap_drag", m.tap_drag.is_some()),
+            ("drag_lock", m.drag_lock.is_some()),
+            ("tap_buttons", m.tap_buttons.is_some()),
+            ("scroll_method", m.scroll_method.is_some()),
+            ("disable_while_trackpointing", m.disable_while_trackpointing.is_some()),
+            ("three_finger_drag", m.three_finger_drag),
+        ];
+        if let Some((key, _)) = only_touchpad.iter().find(|(_, set)| *set) {
+            return Err(format!("mouse.{key} is a touchpad setting: it is set under [touchpad]"));
+        }
+        if file.trackpoint.speed.is_some_and(|s| !(-1.0..=1.0).contains(&s)) {
+            return Err("trackpoint.speed must be between -1 and 1".into());
+        }
+        if file.touchpad.double_click_ms.is_some() {
+            return Err("touchpad.double_click_ms is set under [mouse]".into());
+        }
+        if file.mouse.double_click_ms.is_some_and(|ms| !(100..=2000).contains(&ms)) {
+            return Err("mouse.double_click_ms must be 100 to 2000".into());
+        }
+        let held = &file.touchscreen.hold_right_click;
+        if held.len() > 64 || held.iter().any(|p| p.len() > 255) {
+            return Err("touchscreen.hold_right_click takes at most 64 patterns of at most 255 bytes".into());
+        }
         let hide = file.mouse.hide_after;
         if hide != 0 && !(1..=86_400).contains(&hide) {
             return Err("mouse.hide_after must be 0 (never) or 1 to 86400 seconds".into());
         }
         if file.appearance.text_scale.is_some_and(|t| !crate::text_size::usable(t)) {
             return Err(format!("appearance.text_scale must be {} to {}", crate::text_size::LEAST, crate::text_size::MOST));
+        }
+        if file.appearance.animation_speed.is_some_and(|s| !(0.25..=4.0).contains(&s.value())) {
+            return Err("appearance.animation_speed must be 0.25 to 4".into());
         }
         if file.windows.edge_resistance > MOST_RESISTANCE {
             return Err(format!("windows.edge_resistance must be 0 (off) to {MOST_RESISTANCE} pixels"));
@@ -1292,10 +1497,26 @@ impl Config {
             return Err("power.dim_before_off must be 0 (never) or 3 to 600 seconds".into());
         }
         if PowerButton::parse(&file.power.power_button).is_none() {
-            return Err("power.power_button is \"sleep\", \"menu\", \"lock\", \"shutdown\" or \"nothing\"".into());
+            return Err("power.power_button is \"sleep\", \"hibernate\", \"menu\", \"lock\", \"shutdown\" or \"nothing\"".into());
+        }
+        if !["sleep", "sleep-then-hibernate"].contains(&file.power.sleep_mode.as_str()) {
+            return Err("power.sleep_mode is \"sleep\" or \"sleep-then-hibernate\"".into());
         }
         if file.power.lid_close.as_deref().is_some_and(|word| LidClose::parse(word).is_none()) {
             return Err("power.lid_close is \"sleep\", \"lock\" or \"nothing\"".into());
+        }
+        if file.power.battery_saver_percent > 50 {
+            return Err("power.battery_saver_percent must be 0 (never) or 1 to 50".into());
+        }
+        if !(30..=100).contains(&file.power.battery_saver_brightness) {
+            return Err("power.battery_saver_brightness must be 30 to 100".into());
+        }
+        if file.power.dim_on_battery > 60 {
+            return Err("power.dim_on_battery must be 0 (off) to 60".into());
+        }
+        let dark = file.power.keyboard_light_off_after;
+        if dark != 0 && !(5..=3_600).contains(&dark) {
+            return Err("power.keyboard_light_off_after must be 0 or 5 to 3600 seconds".into());
         }
         if file.power.lock_delay > 3_600 {
             return Err("power.lock_delay must be 0 to 3600 seconds".into());
@@ -1339,6 +1560,7 @@ impl Config {
         // the more exact rule first; else in the order of the keys
         rules.sort_by_key(window_rule::Rule::rank);
         let mut chosen = Vec::new();
+        let mut timed = Vec::new();
         for (name, keys) in &file.shortcuts {
             let action = Action::named(name).ok_or_else(|| format!("there is no action called \"{name}\""))?;
             let keys = match keys {
@@ -1346,7 +1568,18 @@ impl Config {
                 Keys::Several(k) => k.as_slice(),
             };
             for k in keys {
-                chosen.push((Chord::parse(k)?, action));
+                let (when, k) = timed_keys(k)?;
+                let chord = Chord::parse(k)?;
+                let Some(when) = when else {
+                    chosen.push((chord, action));
+                    continue;
+                };
+                // the power button and the lock must act at once, also while a program or a chooser has the keys, and the
+                // switcher is held open by its own keys
+                if chord.key == Keysym::XF86_PowerOff || matches!(action, Action::Lock | Action::NextWindow | Action::NextProgramWindow) {
+                    return Err(format!("shortcuts.{name}: \"{k}\" cannot wait for a release or a hold"));
+                }
+                timed.push((chord, when, action));
             }
         }
         // the person's keys come first; the usual ones stay for the actions they did not mention
@@ -1378,6 +1611,7 @@ impl Config {
             notices: file.notices,
             touchpad: file.touchpad,
             mouse: file.mouse,
+            trackpoint: file.trackpoint,
             programs: file.programs,
             power: file.power,
             lock: file.lock,
@@ -1390,7 +1624,19 @@ impl Config {
             screens,
             window_rules: rules,
             shortcuts,
+            timed,
         })
+    }
+
+    /// The double-click time the person chose.
+    pub fn double_click(&self) -> Option<std::time::Duration> {
+        self.mouse.double_click_ms.map(|ms| std::time::Duration::from_millis(ms.into()))
+    }
+
+    /// The hold and the release bind of these keys.
+    pub fn timed_for(&self, mods: &ModifiersState, key: Keysym) -> (Option<Action>, Option<Action>) {
+        let of = |wanted| self.timed.iter().find(|(c, when, _)| *when == wanted && c.matches(mods, key)).map(|(_, _, a)| *a);
+        (of(When::Hold), of(When::Release))
     }
 
     pub fn action_for(&self, mods: &ModifiersState, key: Keysym) -> Option<Action> {
@@ -1443,6 +1689,20 @@ mod tests {
 
     fn mods(ctrl: bool, alt: bool, shift: bool, logo: bool) -> ModifiersState {
         ModifiersState { ctrl, alt, shift, logo, ..Default::default() }
+    }
+
+    #[test]
+    fn the_bar_keys_have_their_keys_and_a_persons_own_shortcut_wins() {
+        let logo = mods(false, false, false, true);
+        let usual = Config::from_text("").unwrap();
+        assert_eq!(usual.action_for(&logo, Keysym::t), Some(Action::TaskbarKeys));
+        assert_eq!(usual.action_for(&logo, Keysym::b), Some(Action::TrayKeys));
+        assert_eq!(usual.action_for(&logo, Keysym::s), Some(Action::StartMenu));
+        let own = Config::from_text("[shortcuts]\nterminal = \"Super+T\"\nstart-menu = \"Super+G\"\n").unwrap();
+        assert_eq!(own.action_for(&logo, Keysym::t), Some(Action::Terminal));
+        assert_eq!(own.action_for(&logo, Keysym::b), Some(Action::TrayKeys));
+        assert_eq!(own.action_for(&logo, Keysym::g), Some(Action::StartMenu));
+        assert_eq!(own.action_for(&logo, Keysym::s), None, "naming an action replaces its usual keys");
     }
 
     #[test]
@@ -1543,6 +1803,17 @@ mod tests {
         let moved = Config::from_text("[shortcuts]\nlast-desktop = \"Super+Z\"\n").unwrap();
         assert_eq!(moved.action_for(&mods(false, false, false, true), Keysym::z), Some(Action::LastDesktop));
         assert_eq!(moved.action_for(&mods(false, false, false, true), Keysym::BackSpace), None);
+    }
+
+    #[test]
+    fn the_animation_speed_is_read_and_kept_within_its_range() {
+        assert_eq!(Config::default().appearance.animation_speed, None);
+        let speed = |text: &str| Config::from_text(&format!("[appearance]\nanimation_speed = {text}\n")).map(|c| c.appearance.animation_speed.unwrap().value());
+        assert_eq!(speed("2"), Ok(2.0));
+        assert_eq!(speed("0.25"), Ok(0.25));
+        for wrong in ["0", "0.1", "5", "nan", "\"fast\""] {
+            assert!(speed(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]
@@ -1743,12 +2014,36 @@ mod tests {
     }
 
     #[test]
+    fn the_battery_and_light_settings_have_their_defaults_and_bounds() {
+        let p = Config::default().power;
+        assert_eq!((p.battery_saver_percent, p.battery_saver_brightness, p.dim_on_battery, p.keyboard_light_off_after), (20, 70, 0, 0));
+        assert!(Config::default().notices.charger);
+        assert!(!Config::from_text("[notices]\ncharger = false\n").unwrap().notices.charger);
+        let ok = "[power]\nbattery_saver_percent = 0\nbattery_saver_brightness = 100\ndim_on_battery = 60\nkeyboard_light_off_after = 5\n";
+        assert_eq!(Config::from_text(ok).unwrap().power.saver_percent(), 0);
+        for (key, value) in [
+            ("battery_saver_percent", 51),
+            ("battery_saver_brightness", 29),
+            ("battery_saver_brightness", 101),
+            ("dim_on_battery", 61),
+            ("keyboard_light_off_after", 4),
+            ("keyboard_light_off_after", 3601),
+        ] {
+            let error = Config::from_text(&format!("[power]\n{key} = {value}\n")).unwrap_err();
+            assert!(error.to_string().contains(key), "{error}");
+        }
+    }
+
+    #[test]
     fn the_power_button_and_lid_settings_are_read_with_their_defaults() {
         let p = Config::default().power;
         assert_eq!((p.button(), p.lid()), (PowerButton::Sleep, LidClose::Sleep));
         let p = Config::from_text("[power]\npower_button = \"shutdown\"\nlid_close = \"lock\"\n").unwrap().power;
         assert_eq!((p.button(), p.lid()), (PowerButton::Shutdown, LidClose::Lock));
         assert_eq!(Config::from_text("[power]\npower_button = \"menu\"\n").unwrap().power.button(), PowerButton::Menu);
+        assert_eq!(Config::from_text("[power]\npower_button = \"hibernate\"\n").unwrap().power.button(), PowerButton::Hibernate);
+        assert!(!Config::default().power.then_hibernates());
+        assert!(Config::from_text("[power]\nsleep_mode = \"sleep-then-hibernate\"\n").unwrap().power.then_hibernates());
     }
 
     #[test]
@@ -1782,7 +2077,8 @@ mod tests {
     #[test]
     fn unknown_power_button_and_lid_words_are_refused_by_name() {
         for (bad, key) in [
-            ("[power]\npower_button = \"hibernate\"\n", "power_button"),
+            ("[power]\npower_button = \"reboot\"\n", "power_button"),
+            ("[power]\nsleep_mode = \"hibernate\"\n", "sleep_mode"),
             ("[power]\nlid_close = \"suspend\"\n", "lid_close"),
         ] {
             let err = Config::from_text(bad).unwrap_err();
@@ -1947,6 +2243,107 @@ mod tests {
         assert_eq!(Config::from_text("[keyboard]\nnum_lock = false\n").unwrap().keyboard.num_lock, Some(false));
         let why = Config::from_text("[keyboard]\nnum_lock = \"on\"\n").unwrap_err();
         assert!(why.contains("num_lock"), "{why}");
+    }
+
+    #[test]
+    fn the_device_choices_are_unset_until_written() {
+        let usual = Config::default();
+        for p in [&usual.touchpad, &usual.mouse] {
+            assert_eq!((p.middle_emulation, p.tap_drag, p.drag_lock, p.tap_buttons, p.scroll_method), (None, None, None, None, None));
+            assert_eq!((p.disable_while_trackpointing, p.three_finger_drag), (None, false));
+        }
+        assert_eq!(usual.trackpoint, Trackpoint::default());
+    }
+
+    #[test]
+    fn every_word_of_the_device_choices_is_read_and_a_wrong_one_named() {
+        let pad = |line: &str| Config::from_text(&format!("[touchpad]\n{line}\n")).map(|c| c.touchpad);
+        for (word, lock) in [("off", DragLock::Off), ("timeout", DragLock::Timeout), ("sticky", DragLock::Sticky)] {
+            assert_eq!(pad(&format!("drag_lock = \"{word}\"")).unwrap().drag_lock, Some(lock));
+        }
+        for (word, map) in [("left-right-middle", TapButtons::LeftRightMiddle), ("left-middle-right", TapButtons::LeftMiddleRight)] {
+            assert_eq!(pad(&format!("tap_buttons = \"{word}\"")).unwrap().tap_buttons, Some(map));
+        }
+        for (word, method) in [("two-finger", ScrollBy::TwoFinger), ("edge", ScrollBy::Edge), ("none", ScrollBy::None)] {
+            assert_eq!(pad(&format!("scroll_method = \"{word}\"")).unwrap().scroll_method, Some(method));
+        }
+        let p = pad("tap_drag = false\ndisable_while_trackpointing = false\nthree_finger_drag = true\nmiddle_emulation = true").unwrap();
+        assert_eq!((p.tap_drag, p.disable_while_trackpointing, p.three_finger_drag, p.middle_emulation), (Some(false), Some(false), true, Some(true)));
+        for (line, key) in [("drag_lock = \"on\"", "drag_lock"), ("tap_buttons = \"left\"", "tap_buttons"), ("scroll_method = \"wheel\"", "scroll_method"), ("tap_drag = 1", "tap_drag"), ("three_finger_drag = \"yes\"", "three_finger_drag")] {
+            let why = pad(line).unwrap_err();
+            assert!(why.contains(key), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_touchpad_choice_under_mouse_is_refused_and_the_trackpoint_is_checked() {
+        for line in ["tap_drag = true", "drag_lock = \"off\"", "tap_buttons = \"left-right-middle\"", "scroll_method = \"edge\"", "disable_while_trackpointing = true", "three_finger_drag = true"] {
+            let why = Config::from_text(&format!("[mouse]\n{line}\n")).unwrap_err();
+            assert!(why.contains(line.split(' ').next().unwrap()), "{why}");
+        }
+        assert_eq!(Config::from_text("[mouse]\nmiddle_emulation = true\n").unwrap().mouse.middle_emulation, Some(true));
+        let stick = Config::from_text("[trackpoint]\nspeed = -0.5\nacceleration = \"flat\"\nnatural_scroll = true\nmiddle_emulation = false\n").unwrap().trackpoint;
+        assert_eq!((stick.speed, stick.acceleration, stick.natural_scroll, stick.middle_emulation), (Some(-0.5), Some(Acceleration::Flat), Some(true), Some(false)));
+        assert!(Config::from_text("[trackpoint]\nspeed = 1.5\n").unwrap_err().contains("trackpoint.speed"));
+        assert!(Config::from_text("[trackpoint]\nhide_after = 3\n").is_err());
+    }
+
+    #[test]
+    fn shift_with_a_volume_or_brightness_key_is_the_fine_step() {
+        let config = Config::default();
+        let shift = ModifiersState { shift: true, ..Default::default() };
+        for (key, action, word) in [
+            (Keysym::XF86_AudioRaiseVolume, Action::VolumeUpFine, "volume-up-fine"),
+            (Keysym::XF86_AudioLowerVolume, Action::VolumeDownFine, "volume-down-fine"),
+            (Keysym::XF86_MonBrightnessUp, Action::BrightnessUpFine, "brightness-up-fine"),
+            (Keysym::XF86_MonBrightnessDown, Action::BrightnessDownFine, "brightness-down-fine"),
+        ] {
+            assert_eq!(config.action_for(&shift, key), Some(action));
+            assert_eq!(action.media(), Some(word));
+            assert!(action.works_locked());
+            assert_eq!(Action::named(word), Some(action));
+        }
+        // a person's own use of those keys wins over the new default
+        let own = Config::from_text("[shortcuts]\nterminal = \"Shift+XF86AudioRaiseVolume\"\n").unwrap();
+        assert_eq!(own.action_for(&shift, Keysym::XF86_AudioRaiseVolume), Some(Action::Terminal));
+    }
+
+    #[test]
+    fn a_release_or_hold_shortcut_is_kept_apart_and_a_wrong_one_refused() {
+        assert!(Config::default().timed.is_empty());
+        let config = Config::from_text("[shortcuts]\nterminal = [\"Release:Super+X\", \"hold:Super+F5\"]\n").unwrap();
+        let logo = ModifiersState { logo: true, ..Default::default() };
+        assert_eq!(config.timed_for(&logo, Keysym::x), (None, Some(Action::Terminal)));
+        assert_eq!(config.timed_for(&logo, Keysym::F5), (Some(Action::Terminal), None));
+        // the plain bind of the same keys stays, for a short press
+        assert_eq!(config.action_for(&logo, Keysym::x), Some(Action::PowerMenu));
+        for bad in ["\"Tap:Super+X\"", "\"Release:XF86PowerOff\"", "\"Hold:Super+XF86PowerOff\"", "\"Release:x\""] {
+            assert!(Config::from_text(&format!("[shortcuts]\nterminal = {bad}\n")).is_err(), "{bad}");
+        }
+        assert!(Config::from_text("[shortcuts]\nnext-window = \"Release:Super+X\"\n").is_err());
+        for bad in ["\"Release:Super+L\"", "\"Hold:Super+L\""] {
+            assert!(Config::from_text(&format!("[shortcuts]\nlock = {bad}\n")).is_err(), "{bad}");
+        }
+        assert!(Config::from_text("[keyboard]\nper_window = true\n").unwrap().keyboard.per_window);
+        assert!(!Config::default().keyboard.per_window);
+    }
+
+    #[test]
+    fn the_touch_choices_and_the_double_click_time_have_bounds() {
+        let usual = Config::default();
+        assert!(!usual.touchscreen.show_touches && usual.touchscreen.hold_right_click.is_empty() && usual.touchscreen.enabled);
+        assert_eq!(usual.double_click(), None);
+        let set = Config::from_text("[touchscreen]\nshow_touches = true\nhold_right_click = [\"*\"]\n[mouse]\ndouble_click_ms = 1200\n").unwrap();
+        assert!(set.touchscreen.show_touches && set.touchscreen.hold_right_click == ["*"]);
+        assert_eq!(set.double_click(), Some(std::time::Duration::from_millis(1200)));
+        for ms in [100, 2000] {
+            assert!(Config::from_text(&format!("[mouse]\ndouble_click_ms = {ms}\n")).is_ok());
+        }
+        for bad in ["[mouse]\ndouble_click_ms = 99\n", "[mouse]\ndouble_click_ms = 2001\n", "[touchpad]\ndouble_click_ms = 500\n", "[touchscreen]\nhold_right_click = \"*\"\n"] {
+            assert!(Config::from_text(bad).is_err(), "{bad}");
+        }
+        let many = format!("[touchscreen]\nhold_right_click = [{}]\n", "\"a\",".repeat(65));
+        assert!(Config::from_text(&many).is_err());
     }
 
     #[test]

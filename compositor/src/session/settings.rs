@@ -100,11 +100,13 @@ impl State {
         // a changed setting shows the pointer again, so that a new hiding time starts from here
         self.pointer_used();
         self.apply_text_size();
+        crate::animation::set_speed(self.config.appearance.animation_speed.map(config::Number::value));
         // the keyboard
         let k = self.config.keyboard.clone();
         let keyboard = self.seat.get_keyboard().unwrap();
         keyboard.change_repeat_info(k.repeat_rate, k.repeat_delay);
         self.apply_keyboard_layout();
+        self.adopt_window_layout();
         // the screens; a window's place follows through the change of layout
         if !self.on_real_screen() {
             return;
