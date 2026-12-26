@@ -71,12 +71,18 @@ fn note(file: &Path, held: Option<f64>) {
     }
 }
 
-/// Watches the compositor's state file, once a second, and sets the key when the size changes.
+/// Watches the compositor's state file, once a second, and sets the key when the size changes. The same timer looks for
+/// reduced motion ([`crate::motion`]).
 pub fn watch() {
     // the size a shell last set, if one did and has not put it back
     let file = note_path();
     let last: Cell<Option<f64>> = Cell::new(file.as_deref().and_then(noted));
+    let mut motion = crate::motion::ticker();
+    // the double-click time goes the same way, on the same beat
+    let double_click = crate::double_click::Follow::new();
     glib::timeout_add_local(EVERY, move || {
+        motion();
+        double_click.round();
         if let Some((value, now_held)) = action(control::text_size(), last.get()) {
             if write(value) {
                 last.set(now_held);

@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use shell_model::marks::{MOST_ATTENTION, MOST_NAME, shown_title};
+use shell_model::marks::{MOST_ATTENTION, MOST_ELSEWHERE, MOST_NAME, shown_title};
 
 /// `NAME-DISPLAY` in the runtime directory `dir`, for the compositor this shell runs in.
 fn named(dir: &Path, name: &str, display: &str) -> Option<PathBuf> {
@@ -224,6 +224,13 @@ pub fn parse_on_off(text: &str) -> Option<bool> {
     }
 }
 
+/// What a chosen Sleep should be: true when the compositor says "suspend-then-hibernate" (set, and the machine can).
+pub fn sleep_then_hibernates() -> bool {
+    runtime_file("zohara-sleep-mode")
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .is_some_and(|text| text.trim() == "suspend-then-hibernate")
+}
+
 /// The light set in software where there is no backlight, as the compositor last wrote it (20 to 100 percent). None when
 /// there is no compositor to say so.
 pub fn screen_dim_percent() -> Option<u8> {
@@ -243,6 +250,20 @@ pub fn screen_dim(word: &str) -> bool {
 /// The light after one brightness key, as the compositor makes it (`dim::next`): a step of 10, from 20 to 100.
 pub fn screen_dim_step(now: u8, up: bool) -> u8 {
     if up { now.saturating_add(10).min(100) } else { now.saturating_sub(10).max(20) }
+}
+
+/// The light after a Shift and brightness key: a step of 1, from 20 to 100.
+pub fn screen_dim_fine(now: u8, up: bool) -> u8 {
+    if up { now.saturating_add(1) } else { now.saturating_sub(1) }.clamp(20, 100)
+}
+
+/// The double-click time the person chose, in milliseconds. None when none is chosen or there is no compositor.
+pub fn double_click() -> Option<u32> {
+    parse_double_click(&std::fs::read_to_string(runtime_file("zohara-double-click")?).ok()?)
+}
+
+fn parse_double_click(text: &str) -> Option<u32> {
+    text.trim().parse().ok().filter(|ms| (100..=2000).contains(ms))
 }
 
 /// Asks the compositor to set the night light (`Some`), or to toggle it (`None`). False when it cannot be told.
@@ -271,12 +292,34 @@ pub fn attention() -> Vec<(String, String)> {
 /// The compositor's list: a line each, the program id, a tab, the title. Lines without a tab, or without a program id,
 /// are left out; the list is cut at `MOST_ATTENTION`.
 pub fn parse_attention(text: &str) -> Vec<(String, String)> {
+    parse_windows(text, MOST_ATTENTION, false)
+}
+
+/// Where the compositor lists the windows of other desktops, to be watched for changes.
+pub fn elsewhere_file() -> Option<std::path::PathBuf> {
+    runtime_file("zohara-elsewhere")
+}
+
+/// The windows of other desktops, which the task list leaves out: none unless `[windows] taskbar_this_desktop`.
+pub fn elsewhere() -> Vec<(String, String)> {
+    elsewhere_file()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .map(|text| parse_elsewhere(&text))
+        .unwrap_or_default()
+}
+
+/// As [`parse_attention`], with a cap of its own, and a window with no program id is kept: it has a button too.
+pub fn parse_elsewhere(text: &str) -> Vec<(String, String)> {
+    parse_windows(text, MOST_ELSEWHERE, true)
+}
+
+fn parse_windows(text: &str, most: usize, unnamed: bool) -> Vec<(String, String)> {
     text.lines()
-        .take(MOST_ATTENTION)
+        .take(most)
         .filter_map(|line| {
             let (app, title) = line.split_once('\t')?;
             let app = bounded(app, MOST_NAME);
-            (!app.is_empty()).then(|| (app, shown_title(title)))
+            (unnamed || !app.is_empty()).then(|| (app, shown_title(title)))
         })
         .collect()
 }
@@ -310,6 +353,39 @@ pub fn show_desktop() -> bool {
 /// Opens or closes the window overview, as Super+W does (the taskbar's Task View button). False when it cannot be told.
 pub fn overview_toggle() -> bool {
     send("overview toggle")
+}
+
+/// The longest program id and title an end-task request carries: the compositor reads 256 bytes and refuses more.
+const MOST_TASK_APP: usize = 90;
+const MOST_TASK_TITLE: usize = 150;
+
+/// `end-task APP [TITLE]`. None for an id that cannot be said, and for a title with nothing left of it: without one the
+/// request would mean every window of the program.
+fn end_task_line(app_id: &str, title: Option<&str>) -> Option<String> {
+    if app_id.is_empty() || app_id.len() > MOST_TASK_APP || app_id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let Some(title) = title else {
+        return Some(format!("end-task {app_id}"));
+    };
+    let mut title: String = title.chars().map(|c| if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c }).collect();
+    title = title.trim().to_owned();
+    while title.len() > MOST_TASK_TITLE {
+        title.pop();
+    }
+    let title = title.trim_end();
+    (!title.is_empty()).then(|| format!("end-task {app_id} {title}"))
+}
+
+/// Whether there is a compositor of ours to ask for a program to be ended.
+pub fn can_end_task() -> bool {
+    runtime_file("zohara-control").is_some_and(|path| path.exists())
+}
+
+/// Asks the compositor to end the program of the windows with this id, or of the one with this title too. False when
+/// that cannot be asked.
+pub fn end_task(app_id: &str, title: Option<&str>) -> bool {
+    end_task_line(app_id, title).is_some_and(|line| send(&line))
 }
 
 /// Peeks at the window with this capture identifier (the others are seen through), or stops with `None`: the taskbar's
@@ -467,6 +543,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_end_task_request_fits_and_never_widens() {
+        assert_eq!(end_task_line("foot", None).as_deref(), Some("end-task foot"));
+        assert_eq!(end_task_line("foot", Some(" a\nb title ")).as_deref(), Some("end-task foot a b title"));
+        let long = end_task_line(&"a".repeat(90), Some(&"é".repeat(400))).unwrap();
+        assert!(long.len() <= 255, "{}", long.len());
+        for (app, title) in [("", None), ("two words", None), ("foot", Some("")), ("foot", Some(" \t "))] {
+            assert_eq!(end_task_line(app, title), None, "{app:?} {title:?}");
+        }
+        assert_eq!(end_task_line(&"a".repeat(91), None), None);
+    }
+
+    #[test]
     fn the_files_are_those_of_this_compositor() {
         let dir = Path::new("/run/user/1000");
         let want = Some(PathBuf::from("/run/user/1000/zohara-control-wayland-1"));
@@ -582,7 +670,15 @@ mod tests {
 
 #[cfg(test)]
 mod screen_dim_tests {
-    use super::{parse_screen_dim, screen_dim_step};
+    use super::{parse_double_click, parse_screen_dim, screen_dim_fine, screen_dim_step};
+
+    #[test]
+    fn the_double_click_file_is_a_time_or_nothing() {
+        assert_eq!(parse_double_click("1200\n"), Some(1200));
+        for bad in ["unset\n", "99", "2001", "", "-5"] {
+            assert_eq!(parse_double_click(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn the_software_light_file_says_a_percent_from_20_to_100() {
@@ -600,6 +696,10 @@ mod screen_dim_tests {
         assert_eq!(screen_dim_step(100, false), 90);
         assert_eq!(screen_dim_step(25, false), 20);
         assert_eq!(screen_dim_step(95, true), 100);
+        assert_eq!(screen_dim_fine(50, false), 49);
+        assert_eq!(screen_dim_fine(50, true), 51);
+        assert_eq!(screen_dim_fine(20, false), 20);
+        assert_eq!(screen_dim_fine(100, true), 100);
     }
 }
 
@@ -613,5 +713,18 @@ mod touchscreen_tests {
         assert_eq!(parse_touchscreen("on no\npresent yes\n"), TouchScreen { on: false, present: true });
         assert_eq!(parse_touchscreen("on yes please\n"), TouchScreen::default());
         assert_eq!(parse_touchscreen(""), TouchScreen::default());
+    }
+}
+
+#[cfg(test)]
+mod elsewhere_tests {
+    use super::*;
+
+    #[test]
+    fn the_windows_of_other_desktops_are_read_with_their_own_cap() {
+        assert_eq!(parse_elsewhere("a\tOne\n\tNameless\nbroken line\n"), vec![("a".into(), "One".into()), (String::new(), "Nameless".into())]);
+        let many: String = (0..MOST_ELSEWHERE + 9).map(|n| format!("a{n}\tt\n")).collect();
+        assert_eq!(parse_elsewhere(&many).len(), MOST_ELSEWHERE);
+        assert!(parse_elsewhere("").is_empty());
     }
 }
