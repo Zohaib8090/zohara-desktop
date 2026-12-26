@@ -112,6 +112,10 @@ fn each_kind_of_press_does_one_thing() {
     over();
     xdo(&["click", "3"]);
     assert_eq!(count(), (1, 1, 0), "a right click opens the menu only");
+    // the menu has the keyboard's place, so the arrows, Tab and Enter work in it (and do not wander along the bar)
+    let menu = with_class(button.upcast_ref(), "zohara-task-menu").unwrap();
+    let focus = gtk4::prelude::GtkWindowExt::focus(&win);
+    assert!(focus.as_ref().is_some_and(|f| f.is_ancestor(&menu)), "the focus is in the menu: {focus:?}");
     away();
 
     over();

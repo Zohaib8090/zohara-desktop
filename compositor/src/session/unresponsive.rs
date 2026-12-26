@@ -9,6 +9,7 @@ use std::{
 };
 
 use rustix::process::{Pid, Signal, getppid, getuid, kill_process};
+use smithay::utils::IsAlive;
 use smithay::{desktop::Window, reexports::wayland_server::Resource};
 
 use crate::{
@@ -138,7 +139,59 @@ impl Ending {
     }
 }
 
+/// Whether a window is one an end-task request means: the program's id as it is, and the title when one is given (by its
+/// start where the request's was cut short to fit).
+pub fn is_task(app: &str, title: &str, want_app: &str, want_title: Option<&str>) -> bool {
+    /// A title this long was cut by the sender (at 150 bytes, on a whole character).
+    const CUT: usize = 147;
+    if want_app.is_empty() || app != want_app {
+        return false;
+    }
+    let Some(want) = want_title else {
+        return true;
+    };
+    let title: String = title.chars().map(|c| if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c }).collect();
+    let title = title.trim();
+    !want.is_empty() && (title == want || (want.len() >= CUT && title.starts_with(want)))
+}
+
+/// Which programs a request ends, each once, of what was found for every window that matched it (None: one that may not
+/// be ended). Where one window was meant (a title was given) and the windows matching it belong to more than one program,
+/// which of them cannot be told, so none is ended: the wrong one would lose its unsaved work.
+pub fn ends<T: Ord + Clone>(found: Vec<Option<T>>, one_window: bool) -> Vec<T> {
+    if one_window && found.windows(2).any(|two| two[0] != two[1]) {
+        return Vec::new();
+    }
+    let mut ends: Vec<T> = found.into_iter().flatten().collect();
+    ends.sort();
+    ends.dedup();
+    ends
+}
+
 impl State {
+    /// Ends the programs of the windows meant (`is_task`), minimised ones and those on other desktops too. Each program
+    /// is asked once, and only where Force quit could end it.
+    pub fn end_task(&mut self, app_id: &str, title: Option<&str>) {
+        let found: Vec<Option<(i32, u32)>> = self
+            .space
+            .elements()
+            .chain(self.minimized.iter())
+            .chain(self.parked.iter())
+            .filter(|w| w.alive())
+            .filter(|w| self.app_and_title(w).is_some_and(|(app, t)| is_task(&app, &t, app_id, title)))
+            .map(|w| self.force_quit_target(w))
+            .collect();
+        let targets = ends(found, title.is_some());
+        if targets.is_empty() {
+            eprintln!("end task: no one program that may be ended");
+        }
+        for (pid, uid) in targets {
+            if let Some(start) = target(pid, uid) {
+                self.ending.begin(pid, start, Instant::now());
+            }
+        }
+    }
+
     /// Called every round: a window whose ping has waited too long is not responding.
     pub fn check_pings(&mut self) {
         let now = Instant::now();
@@ -177,6 +230,28 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_is_the_program_and_the_title_when_given() {
+        assert!(is_task("foot", "a\nshell", "foot", Some("a shell")));
+        assert!(is_task("foot", "anything", "foot", None));
+        assert!(!is_task("foot", "a shell", "foot", Some("a")), "a short title is the whole title");
+        assert!(!is_task("footer", "x", "foot", None));
+        assert!(!is_task("", "x", "", None), "no id means nothing");
+        assert!(!is_task("foot", "", "foot", Some("")));
+        let long = "n".repeat(300);
+        assert!(is_task("foot", &long, "foot", Some(&long[..150])), "cut to fit");
+    }
+
+    #[test]
+    fn one_window_ends_one_program_or_none() {
+        assert_eq!(ends(vec![Some(7)], true), [7]);
+        assert_eq!(ends(vec![Some(7), Some(7)], true), [7], "one program with two windows of that title");
+        assert_eq!(ends(vec![Some(7), Some(9)], true), Vec::<i32>::new(), "two programs alike: which one is not known");
+        assert_eq!(ends(vec![Some(7), None], true), Vec::<i32>::new(), "the other may be the one meant");
+        assert_eq!(ends(vec![Some(9), None, Some(7), Some(9)], false), [7, 9], "the whole of a program id");
+        assert_eq!(ends(Vec::<Option<i32>>::new(), true), Vec::<i32>::new());
+    }
 
     #[test]
     fn a_ping_is_overdue_after_patience_only() {

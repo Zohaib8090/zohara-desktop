@@ -1,9 +1,10 @@
 //! The menu of a taskbar button. A right click or a long press opens it: the program's own actions from its `.desktop`
 //! file, New window, and Close (of the one window, or of all of the program's windows). A middle click, or a Shift+click,
-//! starts a new instance. Force quit is not here: only the compositor knows that a window has stopped answering.
+//! starts a new instance. With our compositor, End task stands below Close and ends the program after a second click.
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gtk4::gdk::ModifierType;
 use gtk4::glib::WeakRef;
@@ -13,7 +14,8 @@ use gtk4::{
     PropagationPhase, Separator,
 };
 use shell_adapter::{AdapterResult, AppsService};
-use shell_model::{AppId, WindowId};
+use shell_model::{AppId, WindowId, WindowInfo};
+use shell_services::control;
 
 use crate::{PartContext, launch};
 
@@ -32,6 +34,30 @@ pub fn starts_new_instance(button: u32, shift: bool) -> bool {
     button == 2 || (button == 1 && shift)
 }
 
+/// How long after the first click of End task the second counts: longer than a double click.
+const CONFIRM_AFTER: Duration = Duration::from_millis(600);
+
+/// Whether a click on End task ends the program: only after an earlier one armed it.
+fn confirmed(armed: Option<Instant>, now: Instant) -> bool {
+    armed.is_some_and(|at| now.saturating_duration_since(at) >= CONFIRM_AFTER)
+}
+
+/// What End task would end for a button of these windows: the program's id, with the window's title where the button is
+/// one window, without it where the button stands for several. None where that cannot be said safely.
+fn end_of(app: &str, windows: &[WindowId], all: &[WindowInfo]) -> Option<(String, Option<String>)> {
+    if app.is_empty() {
+        return None;
+    }
+    match windows {
+        [] => None,
+        [one] => {
+            let title = all.iter().find(|w| &w.id == one)?.title.clone();
+            (!title.trim().is_empty()).then(|| (app.to_owned(), Some(title)))
+        }
+        _ => Some((app.to_owned(), None)),
+    }
+}
+
 /// The menu's popover, which is a child of its button. It must be let go of before the button is, or GTK warns that the
 /// button is finalized with a child. The owner keeps this next to the button and drops it first.
 pub struct Menu(Popover);
@@ -47,6 +73,8 @@ impl Drop for Menu {
 pub fn attach(button: &Button, app: Rc<RefCell<String>>, windows: Rc<RefCell<Vec<WindowId>>>, ctx: &PartContext) -> Menu {
     let popover = Popover::new();
     popover.add_css_class("zohara-task-popover");
+    // what the Menu key on a focused button opens (the bar's keys)
+    popover.add_css_class("zohara-task-menu");
     popover.set_parent(button);
     let list = GtkBox::new(Orientation::Vertical, 2);
     list.add_css_class("zohara-task-list");
@@ -58,13 +86,24 @@ pub fn attach(button: &Button, app: Rc<RefCell<String>>, windows: Rc<RefCell<Vec
         let (app, windows, list) = (Rc::clone(&app), Rc::clone(&windows), list.clone());
         let (apps, close, pop) = (apps.clone(), close.clone(), popover.downgrade());
         let emit = ctx.on_event.clone();
+        let all = ctx.windows.clone();
         popover.connect_show(move |_| {
             if let Some(emit) = &emit {
                 emit("taskmenu:opened");
             }
             let windows = windows.borrow().clone();
             fill(&list, &pop, &app.borrow(), &windows, apps.as_ref(), close.as_ref());
+            let end = all.as_ref().filter(|_| control::can_end_task()).and_then(|all| end_of(&app.borrow(), &windows, &all.borrow()));
+            if let Some((app, title)) = end {
+                add_end_task(&list, &pop, app, title);
+            }
+            // GTK gave the focus before there was anything to give it to: without this the keys go along the bar
+            list.child_focus(gtk4::DirectionType::TabForward);
         });
+    }
+
+    if let Some(emit) = ctx.on_event.clone() {
+        popover.connect_closed(move |_| emit("taskmenu:closed"));
     }
 
     let right = GestureClick::new();
@@ -200,6 +239,33 @@ fn add(list: &GtkBox, pop: &WeakRef<Popover>, label: &str, run: impl Fn() + 'sta
     list.append(&item);
 }
 
+/// End task: the first click says what it does and arms it, the second ends the program. The menu is filled anew each
+/// time it opens, so closing it disarms.
+fn add_end_task(list: &GtkBox, pop: &WeakRef<Popover>, app: String, title: Option<String>) {
+    let text = Label::new(Some("End task"));
+    text.set_xalign(0.0);
+    let item = Button::new();
+    item.set_child(Some(&text));
+    item.set_has_frame(false);
+    item.add_css_class("zohara-task-end");
+    let pop = pop.clone();
+    let armed: std::cell::Cell<Option<Instant>> = std::cell::Cell::new(None);
+    item.connect_clicked(move |_| {
+        if armed.get().is_none() {
+            armed.set(Some(Instant::now()));
+            text.set_text("End now - unsaved work is lost");
+        } else if confirmed(armed.get(), Instant::now()) {
+            if let Some(p) = pop.upgrade() {
+                p.popdown();
+            }
+            if !control::end_task(&app, title.as_deref()) {
+                eprintln!("zohara-shell: taskbar: the program could not be asked to end");
+            }
+        }
+    });
+    list.append(&item);
+}
+
 /// A failed launch or close is said on the shell's stderr, and the menu does not stay open for it.
 fn report(result: AdapterResult<()>) {
     if let Err(err) = result {
@@ -210,6 +276,37 @@ fn report(result: AdapterResult<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn end_task_needs_a_second_click_after_a_moment() {
+        let t = Instant::now();
+        assert!(!confirmed(None, t), "the first click only arms");
+        assert!(!confirmed(Some(t), t + Duration::from_millis(100)), "a double click");
+        assert!(confirmed(Some(t), t + CONFIRM_AFTER));
+    }
+
+    #[test]
+    fn end_task_names_one_window_or_the_whole_program() {
+        let window = |id: &str, title: &str| WindowInfo {
+            id: WindowId(id.to_owned()),
+            title: title.to_owned(),
+            app_id: Some(AppId::from("foot")),
+            workspace_id: None,
+            output_id: None,
+            active: false,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+        };
+        let all = [window("1", "one"), window("2", " ")];
+        let ids = |ids: &[&str]| ids.iter().map(|i| WindowId((*i).to_owned())).collect::<Vec<_>>();
+        assert_eq!(end_of("foot", &ids(&["1"]), &all), Some(("foot".into(), Some("one".into()))));
+        assert_eq!(end_of("foot", &ids(&["1", "2"]), &all), Some(("foot".into(), None)));
+        assert_eq!(end_of("foot", &ids(&["2"]), &all), None, "no title to tell it from the others");
+        assert_eq!(end_of("foot", &ids(&["9"]), &all), None, "gone");
+        assert_eq!(end_of("foot", &[], &all), None, "a pin");
+        assert_eq!(end_of("", &ids(&["1"]), &all), None);
+    }
 
     #[test]
     fn close_says_window_for_one_and_all_for_more() {
