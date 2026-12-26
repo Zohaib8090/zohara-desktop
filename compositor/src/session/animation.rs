@@ -3,6 +3,7 @@
 
 use std::{
     cell::Cell,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -22,9 +23,23 @@ const USUAL_MS: u64 = 150;
 const RISE: f64 = 14.0;
 const SINK: f64 = 40.0;
 
+/// `[appearance] animation_speed`, as the bits of the number.
+static SPEED: AtomicU64 = AtomicU64::new(1.0_f64.to_bits());
+
+/// How many times faster than usual things move from now on; None is 1.
+pub fn set_speed(speed: Option<f64>) {
+    SPEED.store(speed.unwrap_or(1.0).to_bits(), Ordering::Relaxed);
+}
+
 pub fn duration() -> Duration {
     let set = std::env::var("ZOHARA_ANIMATION_MS").ok().and_then(|v| v.parse().ok());
-    Duration::from_millis(set.unwrap_or(USUAL_MS).min(10_000))
+    duration_of(set.unwrap_or(USUAL_MS), f64::from_bits(SPEED.load(Ordering::Relaxed)))
+}
+
+/// `base` milliseconds at `speed`, at most ten seconds. A speed that is no number above nothing counts as 1.
+fn duration_of(base: u64, speed: f64) -> Duration {
+    let speed = if speed.is_finite() && speed > 0.0 { speed } else { 1.0 };
+    Duration::from_millis((base as f64 / speed).round().min(10_000.0) as u64)
 }
 
 /// Fast at first and settling at the end. `t` is the part of the time gone, 0 to 1.
@@ -406,6 +421,18 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_higher_speed_takes_less_time_within_limits() {
+        let ms = |base, speed| super::duration_of(base, speed).as_millis();
+        assert_eq!(ms(150, 1.0), 150);
+        assert_eq!(ms(150, 2.0), 75);
+        assert_eq!(ms(150, 0.25), 600);
+        assert_eq!(ms(9000, 0.25), 10_000, "capped");
+        for odd in [f64::NAN, 0.0, -2.0, f64::INFINITY] {
+            assert_eq!(ms(150, odd), 150, "{odd}");
+        }
+    }
+
     use super::*;
 
     #[test]
