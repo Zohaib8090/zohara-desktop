@@ -4,7 +4,7 @@
 //! at bottom (power actions are reported to the callback).
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::{Rc, Weak};
 
 use gtk4::prelude::*;
@@ -14,6 +14,9 @@ use gtk4::{
 use shell_adapter::{AppEntry, AppsService};
 use shell_model::AppId;
 use shell_model::preset::LauncherConfig;
+use shell_model::{search, settings_pages};
+use shell_services::app_use;
+use shell_services::apps::command_exists_in_path;
 use ui_sizes::MenuSizes;
 
 use crate::icons;
@@ -151,17 +154,7 @@ impl StartMenuHandle {
 
     /// Launch an app by id via `AppsService`.
     pub fn launch_app(&self, app_id: &str) {
-        let id = AppId::from(app_id);
-        if let Err(err) = crate::launch::start(&*self.apps_service, &id, false) {
-            eprintln!("shell-parts: launch {app_id} failed: {err}");
-            return;
-        }
-        if let Some(cb) = &self.on_event {
-            cb(&format!("launched:{app_id}"));
-        }
-        if let Some(close) = &self.on_close {
-            close();
-        }
+        launch(&*self.apps_service, &AppId::from(app_id), &self.on_event, &self.on_close);
     }
 
     /// Trigger a power action (`sleep`, `restart`, `shutdown`, `logout`, `lock`).
@@ -220,6 +213,14 @@ pub fn build_start_menu(
     let refresh_slot: RefreshSlot = Rc::downgrade(&slot);
 
     let show_recommended = cfg.recommended;
+    // where the programs' start counts are kept; none when the preset says not to
+    let record = cfg.rank_by_use.then(app_use::default_path).flatten();
+    let on_event = match record.clone() {
+        Some(record) => Some(counting(record, on_event)),
+        None => on_event,
+    };
+    // asked once when the menu is built, not at every letter
+    let has_settings = command_exists_in_path("zohara-settings", std::env::var_os("PATH").as_deref());
 
     let refresh_fn: Rc<dyn Fn()> = {
         let body = body.clone();
@@ -232,6 +233,7 @@ pub fn build_start_menu(
         let on_event = on_event.clone();
         let on_close = on_close.clone();
         let refresh_slot = refresh_slot.clone();
+        let record = record.clone();
 
         Rc::new(move || {
             clear_box(&body);
@@ -253,13 +255,15 @@ pub fn build_start_menu(
                 title.add_css_class("zohara-menu-section");
                 body.append(&title);
 
-                let filtered: Vec<AppEntry> = apps
-                    .into_iter()
-                    .filter(|a| {
-                        a.name.to_ascii_lowercase().contains(&q)
-                            || a.id.0.to_ascii_lowercase().contains(&q)
-                    })
-                    .collect();
+                let uses = record.as_deref().map(app_use::load).unwrap_or_default();
+                let filtered = found(apps, &q, &uses);
+                let pages = if has_settings { settings_pages::find(&q) } else { Vec::new() };
+                let pages_first = only_a_slip(&filtered, &q);
+                if pages_first {
+                    for page in &pages {
+                        body.append(&settings_row(page, &on_event, &on_close));
+                    }
+                }
                 body.append(&build_app_grid(
                     sizes,
                     &filtered,
@@ -269,6 +273,29 @@ pub fn build_start_menu(
                     &on_close,
                     &refresh_slot,
                 ));
+                if !pages_first {
+                    for page in &pages {
+                        body.append(&settings_row(page, &on_event, &on_close));
+                    }
+                }
+                if !uses.is_empty()
+                    && let Some(record) = record.clone()
+                {
+                    let forget = Button::with_label("Forget what I use");
+                    forget.set_halign(gtk4::Align::End);
+                    forget.set_has_frame(false);
+                    forget.add_css_class("zohara-menu-forget");
+                    let rs = refresh_slot.clone();
+                    forget.connect_clicked(move |_| {
+                        if let Err(err) = app_use::clear(&record) {
+                            eprintln!("shell-parts: the record of use was not cleared: {err}");
+                        }
+                        // the button goes with the list, so only after its click is done
+                        let rs = rs.clone();
+                        gtk4::glib::idle_add_local_once(move || redraw(&rs));
+                    });
+                    body.append(&forget);
+                }
                 return;
             }
 
@@ -338,14 +365,58 @@ pub fn build_start_menu(
     *slot.borrow_mut() = Some(Rc::clone(&refresh_fn));
     (refresh_fn)();
 
-    // Enter copies the answer to a sum, when there is one. It is worked out from what the box says now: the search
-    // itself is told of a change only a moment later, and would give the answer to what was typed before
-    search_entry.connect_activate(|entry| {
-        let answer = shell_model::calc::answer(entry.text().trim());
-        if let (Some(text), Some(display)) = (answer, gtk4::gdk::Display::default()) {
-            display.clipboard().set_text(&text);
-        }
-    });
+    // Enter copies the answer to a sum, when there is one, and starts the first program found otherwise. Both are worked
+    // out from what the box says now: the search itself is told of a change only a moment later, and would give the
+    // answer to what was typed before
+    {
+        let apps_service = Rc::clone(&apps_service);
+        let (on_event, on_close) = (on_event.clone(), on_close.clone());
+        let record = record.clone();
+        search_entry.connect_activate(move |entry| {
+            let text = entry.text().trim().to_owned();
+            if let Some(answer) = shell_model::calc::answer(&text) {
+                if let Some(display) = gtk4::gdk::Display::default() {
+                    display.clipboard().set_text(&answer);
+                }
+                return;
+            }
+            if text.is_empty() {
+                return;
+            }
+            let typed = text.to_ascii_lowercase();
+            let uses = record.as_deref().map(app_use::load).unwrap_or_default();
+            let apps = found(apps_service.list_apps(), &typed, &uses);
+            // the first of the list as it is shown
+            if has_settings && only_a_slip(&apps, &typed) && let Some(page) = settings_pages::find(&typed).first() {
+                open_page(page, &on_event, &on_close);
+            } else if let Some(first) = apps.first() {
+                launch(&*apps_service, &first.id, &on_event, &on_close);
+            }
+        });
+    }
+
+    // Down goes from the search box into what was found, where the arrows move and Enter starts
+    {
+        let down = gtk4::EventControllerKey::new();
+        down.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let body = body.downgrade();
+        down.connect_key_pressed(move |_, key, _, _| {
+            let first = body.upgrade().and_then(|body| first_button(body.upcast_ref()));
+            match first {
+                Some(button) if key == gtk4::gdk::Key::Down => {
+                    // in a grid the grid itself gives its first cell the focus: a cell that only grabs it leaves the
+                    // grid without a place to move from, and the arrows then do nothing
+                    match button.parent().and_then(|cell| cell.parent()).filter(|grid| grid.is::<FlowBox>()) {
+                        Some(grid) => grid.child_focus(gtk4::DirectionType::TabForward),
+                        None => button.grab_focus(),
+                    };
+                    gtk4::glib::Propagation::Stop
+                }
+                _ => gtk4::glib::Propagation::Proceed,
+            }
+        });
+        search_entry.add_controller(down);
+    }
 
     // Live search typing
     {
@@ -387,8 +458,15 @@ pub fn build_start_menu(
     let power_pop = Popover::new();
     power_pop.set_parent(&power_btn);
     let power_box = GtkBox::new(Orientation::Vertical, 4);
+    // shown by the button below where `logind` has them: its answer may not be in yet while the menu is built
+    let mut hibernate = None;
+    let mut firmware = None;
+    // the first press on the firmware entry only asks; opening the list again forgets it
+    let asked = Rc::new(std::cell::Cell::new(false));
     for (label, action) in [
         ("Sleep", "sleep"),
+        ("Hibernate", "hibernate"),
+        (FIRMWARE, "restart-firmware"),
         ("Restart", "restart"),
         ("Shut down", "shutdown"),
         ("Log out", "logout"),
@@ -398,7 +476,21 @@ pub fn build_start_menu(
         let ev = on_event.clone();
         let pop = power_pop.clone();
         let close = on_close.clone();
-        act_btn.connect_clicked(move |_| {
+        let asked = Rc::clone(&asked);
+        act_btn.connect_clicked(move |button| {
+            // a restart into the firmware asks first, as in the power menu: the same button, pressed once more
+            if action == "restart-firmware" && !asked.replace(true) {
+                button.set_label("Really restart to firmware?");
+                button.set_sensitive(false);
+                let button = button.clone();
+                gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
+                    button.set_sensitive(true);
+                    // the keyboard left a button that could not be pressed
+                    button.grab_focus();
+                });
+                return;
+            }
+            asked.set(false);
             pop.popdown();
             // the menu goes first: a lock or a sleep must not find it still open afterwards
             if let Some(close) = &close {
@@ -409,9 +501,23 @@ pub fn build_start_menu(
             }
         });
         power_box.append(&act_btn);
+        match action {
+            "hibernate" => hibernate = Some(act_btn),
+            "restart-firmware" => firmware = Some(act_btn),
+            _ => {}
+        }
     }
     power_pop.set_child(Some(&power_box));
     power_btn.connect_clicked(move |_| {
+        asked.set(false);
+        let can = shell_services::logind::can();
+        if let Some(button) = &hibernate {
+            button.set_visible(can.hibernate);
+        }
+        if let Some(button) = &firmware {
+            button.set_visible(can.firmware);
+            button.set_label(FIRMWARE);
+        }
         power_pop.popup();
     });
     footer.append(&power_btn);
@@ -433,6 +539,89 @@ pub fn build_start_menu(
         refresh_fn,
         _slot: slot,
     }
+}
+
+const FIRMWARE: &str = "Restart to firmware settings";
+
+/// Starts a program and closes the menu; a start that fails leaves the menu open.
+fn launch(apps: &dyn AppsService, id: &AppId, on_event: &Option<PartEventCallback>, on_close: &Option<Rc<dyn Fn()>>) {
+    if let Err(err) = crate::launch::start(apps, id, false) {
+        eprintln!("shell-parts: launch {} failed: {err}", id.0);
+        return;
+    }
+    if let Some(cb) = on_event {
+        cb(&format!("launched:{}", id.0));
+    }
+    if let Some(close) = on_close {
+        close();
+    }
+}
+
+/// Passes events on, counting each program the menu started.
+fn counting(record: std::path::PathBuf, then: Option<PartEventCallback>) -> PartEventCallback {
+    Rc::new(move |event: &str| {
+        if let Some(id) = event.strip_prefix("launched:")
+            && let Err(err) = app_use::bump(&record, id)
+        {
+            eprintln!("shell-parts: the start was not recorded: {err}");
+        }
+        if let Some(then) = &then {
+            then(event);
+        }
+    })
+}
+
+/// Closes the menu and asks for a page of Settings.
+fn open_page(page: &str, on_event: &Option<PartEventCallback>, on_close: &Option<Rc<dyn Fn()>>) {
+    if let Some(close) = on_close {
+        close();
+    }
+    if let Some(cb) = on_event {
+        cb(&format!("settings:page:{page}"));
+    }
+}
+
+/// A search result that opens a page of Settings.
+fn settings_row(page: &'static str, on_event: &Option<PartEventCallback>, on_close: &Option<Rc<dyn Fn()>>) -> Button {
+    let text = Label::new(Some(&format!("Settings: {page}")));
+    text.set_xalign(0.0);
+    let row = Button::new();
+    row.set_child(Some(&text));
+    row.add_css_class("zohara-app-btn");
+    let (on_event, on_close) = (on_event.clone(), on_close.clone());
+    row.connect_clicked(move |_| open_page(page, &on_event, &on_close));
+    row
+}
+
+/// The first button under `widget`, in the order shown. "Forget what I use" is not one of the results: with nothing
+/// found, Down and Enter must not press it.
+fn first_button(widget: &Widget) -> Option<Button> {
+    if let Some(button) = widget.downcast_ref::<Button>() {
+        return Some(button.clone()).filter(|b| !b.has_css_class("zohara-menu-forget"));
+    }
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        if let Some(found) = first_button(&c) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+/// The programs matching `query` (in small letters), the likeliest first (`search::match_rank`); among those alike the
+/// ones started more often from here, and then as they came.
+pub fn found(apps: Vec<AppEntry>, query: &str, uses: &HashMap<String, u32>) -> Vec<AppEntry> {
+    let mut ranked: Vec<(u8, AppEntry)> =
+        apps.into_iter().filter_map(|app| Some((search::match_rank(&app.name, &app.id.0, query)?, app))).collect();
+    ranked.sort_by_key(|(rank, app)| search::order(*rank, uses.get(&app.id.0).copied().unwrap_or(0)));
+    ranked.into_iter().map(|(_, app)| app).collect()
+}
+
+/// Whether no program matches `query` as it was typed: none at all, or only with a typing slip forgiven. A Settings page
+/// that does match goes before those.
+fn only_a_slip(found: &[AppEntry], query: &str) -> bool {
+    found.first().and_then(|app| search::match_rank(&app.name, &app.id.0, query)).is_none_or(|rank| rank >= search::SLIPS)
 }
 
 fn clear_box(bx: &GtkBox) {
@@ -876,6 +1065,46 @@ fn make_app_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_settings_page_goes_before_a_program_that_only_matches_with_a_slip() {
+        let app = |name: &str| {
+            vec![AppEntry { id: AppId::from("x"), name: name.to_owned(), icon: None, categories: Vec::new() }]
+        };
+        let first = |name: &str, query: &str| only_a_slip(&found(app(name), query, &HashMap::new()), query);
+        assert!(first("Wiki", "wifi"));
+        assert!(first("Files", "wifi"), "no program at all");
+        assert!(!first("Wifi Analyser", "wifi"));
+    }
+
+    #[test]
+    fn the_likeliest_program_is_found_first() {
+        let app = |id: &str, name: &str| AppEntry {
+            id: AppId::from(id),
+            name: name.to_owned(),
+            icon: None,
+            categories: Vec::new(),
+        };
+        let apps = vec![
+            app("org.calc.thing", "Numbers"),
+            app("b", "Localcast"),
+            app("c", "My Calculator"),
+            app("d", "Calculator"),
+            app("e", "Calendar"),
+            app("f", "Calc"),
+            app("g", "Files"),
+        ];
+        let ids = |q: &str| found(apps.clone(), q, &HashMap::new()).iter().map(|a| a.id.0.to_string()).collect::<Vec<_>>();
+        assert_eq!(ids("calc"), ["f", "d", "c", "b", "org.calc.thing"]);
+        assert_eq!(ids("zzz"), Vec::<String>::new());
+        assert_eq!(ids("calcluator"), ["c", "d"], "letters swapped");
+
+        // use moves a program up among its equals only
+        let uses = HashMap::from([("c".to_owned(), 9), ("d".to_owned(), 1), ("e".to_owned(), 3)]);
+        let used = |q: &str| found(apps.clone(), q, &uses).iter().map(|a| a.id.0.to_string()).collect::<Vec<_>>();
+        assert_eq!(used("calc"), ["f", "d", "c", "b", "org.calc.thing"]);
+        assert_eq!(used("cal"), ["e", "d", "f", "c", "b", "org.calc.thing"]);
+    }
 
     #[test]
     fn programs_go_under_their_first_letter_in_name_order() {
