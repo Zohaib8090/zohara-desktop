@@ -3,10 +3,10 @@
 use std::process::{Command, Stdio};
 
 use gtk4::{
-    Application, ApplicationWindow, Box as GtkBox, CssProvider, Entry, EventControllerKey, Label,
+    Align, Application, Box as GtkBox, CssProvider, Entry, EventControllerKey, GestureClick, Label,
     Orientation, gdk, glib, prelude::*,
 };
-use gtk4_layer_shell::{KeyboardMode, Layer, LayerShell};
+use gtk4_layer_shell::{KeyboardMode, LayerShell};
 
 /// Shows the box and returns once it is closed: Enter runs what was typed, Escape gives up.
 pub fn run_dialog() {
@@ -25,16 +25,14 @@ pub fn run_dialog() {
 }
 
 fn build(app: &Application) {
-    let win = ApplicationWindow::builder().application(app).build();
-    win.init_layer_shell();
-    win.set_namespace(Some("zohara-run"));
-    win.set_layer(Layer::Overlay);
+    // over the screen the bars leave free, so that a click beside the box closes it. Not over the reserved strips: a
+    // docked on-screen keyboard that was there first would lie under this window and could not be typed on
+    let win = crate::panel::window(app, "run");
     win.set_keyboard_mode(KeyboardMode::Exclusive);
-    win.add_css_class("zohara-run");
 
     let css = CssProvider::new();
     css.load_from_string(
-        "window.zohara-run { background: transparent; } \
+        "window.zohara-run { background-color: rgba(0, 0, 0, 0.01); } \
          box.zohara-run-card { background: rgba(32, 32, 40, 0.97); color: #ffffff; \
          border-radius: 12px; padding: 14px; border: 1px solid rgba(255, 255, 255, 0.10); }",
     );
@@ -54,7 +52,27 @@ fn build(app: &Application) {
     entry.set_width_request(360);
     card.append(&title);
     card.append(&entry);
-    win.set_child(Some(&card));
+    card.set_halign(Align::Center);
+    card.set_valign(Align::Center);
+    card.set_hexpand(true);
+    card.set_vexpand(true);
+    let backdrop = GtkBox::new(Orientation::Vertical, 0);
+    backdrop.append(&card);
+    win.set_child(Some(&backdrop));
+    let outside = GestureClick::new();
+    let (win_weak, card_weak, ground) = (win.downgrade(), card.downgrade(), backdrop.downgrade());
+    outside.connect_pressed(move |_, _, x, y| {
+        let (Some(win), Some(card), Some(ground)) = (win_weak.upgrade(), card_weak.upgrade(), ground.upgrade()) else {
+            return;
+        };
+        let inside = card
+            .compute_bounds(&ground)
+            .is_some_and(|b| b.contains_point(&gtk4::graphene::Point::new(x as f32, y as f32)));
+        if !inside {
+            win.close();
+        }
+    });
+    backdrop.add_controller(outside);
 
     let close = win.clone();
     entry.connect_activate(move |entry| {
