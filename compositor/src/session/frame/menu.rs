@@ -1,5 +1,4 @@
-//! The menu of one window: right button or a held finger on its title bar, or Alt+Space; and the menu of the empty
-//! desktop (`ground_menu.rs`), which has no window. It is drawn by the compositor
+//! The menu of one window: right button or a held finger on its title bar, or Alt+Space. It is drawn by the compositor
 //! and takes no grab: while it is open no program gets the pointer (`surface_under`) and `input` brings it the keys, and
 //! it goes as soon as its window is no longer the one in use.
 
@@ -33,10 +32,13 @@ use crate::{
 pub(super) const EDGE: i32 = 6;
 
 /// What the menu offers, top to bottom: entries of the button table.
-const ENTRIES: [&str; 11] = ["minimise", "maximise", "fullscreen", "snap-left", "snap-right", "move", "resize", "above", "below", "all-desktops", "close"];
+const ENTRIES: [&str; 12] = ["minimise", "maximise", "fullscreen", "snap-left", "snap-right", "move", "resize", "above", "below", "all-desktops", "small", "close"];
 
 /// Offered before "close" only while its window is not responding (see `unresponsive`).
 const FORCE_QUIT: &str = "force-quit";
+
+/// Offered only while its window is seen through (the wheel with Super and Ctrl, or a window rule).
+const FULL_OPACITY: &str = "full-opacity";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MenuMetrics {
@@ -69,25 +71,28 @@ impl From<&WindowMenuSizes> for MenuMetrics {
 }
 
 /// Where a menu asked for at `at` goes: just below and right of it, moved so that it stays on `screen`.
-fn placed(at: (i32, i32), metrics: &MenuMetrics, rows: i32, screen: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+pub(super) fn placed(at: (i32, i32), metrics: &MenuMetrics, rows: i32, screen: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
     let (w, h) = (metrics.width, metrics.row * rows + 2 * EDGE);
     let x = (at.0 + 1).min(screen.loc.x + screen.size.w - w).max(screen.loc.x);
     let y = (at.1 + 1).min(screen.loc.y + screen.size.h - h).max(screen.loc.y);
     Rectangle::new((x, y).into(), (w, h).into())
 }
 
-/// The rows of a menu, top to bottom: the usual ones, and Force quit before Close when it is offered.
-fn rows(force_quit: bool) -> Vec<&'static str> {
+/// The rows of a menu, top to bottom: the usual ones, and before Close "Full opacity" and Force quit when they are
+/// offered.
+fn rows(force_quit: bool, see_through: bool) -> Vec<&'static str> {
     let mut entries = ENTRIES.to_vec();
-    if force_quit {
-        let at = entries.iter().position(|n| *n == "close").unwrap_or(entries.len());
-        entries.insert(at, FORCE_QUIT);
+    for (name, offered) in [(FULL_OPACITY, see_through), (FORCE_QUIT, force_quit)] {
+        if offered {
+            let at = entries.iter().position(|n| *n == "close").unwrap_or(entries.len());
+            entries.insert(at, name);
+        }
     }
     entries
 }
 
 /// Which entry is at a point.
-fn row_at(area: Rectangle<i32, Logical>, row: i32, rows: usize, pos: Point<f64, Logical>) -> Option<usize> {
+pub(super) fn row_at(area: Rectangle<i32, Logical>, row: i32, rows: usize, pos: Point<f64, Logical>) -> Option<usize> {
     if row <= 0 || !area.to_f64().contains(pos) {
         return None;
     }
@@ -96,7 +101,7 @@ fn row_at(area: Rectangle<i32, Logical>, row: i32, rows: usize, pos: Point<f64, 
 }
 
 /// The next entry up or down, going round; from none, the first or last.
-fn step(selected: Option<usize>, down: bool, rows: usize) -> usize {
+pub(super) fn step(selected: Option<usize>, down: bool, rows: usize) -> usize {
     match selected {
         None => if down { 0 } else { rows - 1 },
         Some(i) => (i + if down { 1 } else { rows - 1 }) % rows,
@@ -133,8 +138,7 @@ struct PictureKey {
 }
 
 pub struct WindowMenu {
-    /// None: the menu of the empty desktop.
-    window: Option<Window>,
+    window: Window,
     area: Rectangle<i32, Logical>,
     /// What the rows are, top to bottom.
     entries: Vec<&'static str>,
@@ -147,17 +151,8 @@ pub struct WindowMenu {
 }
 
 impl WindowMenu {
-    /// The empty desktop's menu at `at`, kept on `screen`.
-    pub(super) fn on_ground(entries: Vec<&'static str>, at: (i32, i32), metrics: &MenuMetrics, screen: Rectangle<i32, Logical>) -> Self {
-        let area = placed(at, metrics, entries.len() as i32, screen);
-        Self { window: None, area, entries, stuck: false, selected: None, pressed: None, picture: RefCell::default() }
-    }
-
     fn labels(&self) -> Vec<&'static str> {
-        let Some(window) = &self.window else {
-            return self.entries.iter().map(|name| super::ground_menu::label(name)).collect();
-        };
-        let mode = windows::mode(window);
+        let mode = windows::mode(&self.window);
         self.entries.iter().copied().map(|name| match (name, mode) {
             ("minimise", _) => "Minimise",
             ("maximise", Mode::Maximized) => "Restore",
@@ -170,12 +165,15 @@ impl WindowMenu {
             ("snap-right", _) => "Snap right",
             ("move", _) => "Move",
             ("resize", _) => "Resize",
-            ("above", _) if windows::is_above(window) => "Stop keeping above",
+            ("above", _) if windows::is_above(&self.window) => "Stop keeping above",
             ("above", _) => "Keep above others",
-            ("below", _) if windows::is_below(window) => "Stop keeping below",
+            ("below", _) if windows::is_below(&self.window) => "Stop keeping below",
             ("below", _) => "Keep below others",
-            ("all-desktops", _) if windows::is_sticky(window) => "Only this desktop",
+            ("all-desktops", _) if windows::is_sticky(&self.window) => "Only this desktop",
             ("all-desktops", _) => "On all desktops",
+            ("small", _) if windows::is_pip(&self.window) => "Normal size",
+            ("small", _) => "Small, in the corner",
+            (FULL_OPACITY, _) => "Full opacity",
             (FORCE_QUIT, _) => "Force quit",
             _ => "Close",
         }).collect()
@@ -197,9 +195,9 @@ impl State {
             .or_else(|| self.output_for(&window).and_then(|o| self.space.output_geometry(&o)));
         let Some(screen) = screen else { return };
         let stuck = windows::is_not_responding(&window);
-        let entries = rows(stuck && self.force_quit_target(&window).is_some());
+        let entries = rows(stuck && self.force_quit_target(&window).is_some(), windows::opacity_of(&window) < 1.0);
         let area = placed((at.x.floor() as i32, at.y.floor() as i32), &self.frames.metrics.menu, entries.len() as i32, screen);
-        self.window_menu = Some(WindowMenu { window: Some(window), area, entries, stuck, selected: None, pressed: None, picture: RefCell::default() });
+        self.window_menu = Some(WindowMenu { window, area, entries, stuck, selected: None, pressed: None, picture: RefCell::default() });
         self.cursor_status = CursorImageStatus::default_named();
         // the program under the pointer loses it
         self.pointer_to(self.pointer_location, smithay::backend::input::InputTime::now());
@@ -219,11 +217,10 @@ impl State {
     /// Called every round: the menu goes with its window.
     pub fn check_window_menu(&mut self) {
         let Some(menu) = &self.window_menu else { return };
-        let window_gone = menu.window.as_ref().is_some_and(|w| {
-            !w.alive() || self.focused_window().as_ref() != Some(w) || windows::is_not_responding(w) != menu.stuck
-        });
         let gone = self.lock.locked
-            || window_gone
+            || !menu.window.alive()
+            || self.focused_window().as_ref() != Some(&menu.window)
+            || windows::is_not_responding(&menu.window) != menu.stuck
             || !self.space.outputs().any(|o| self.space.output_geometry(o).is_some_and(|g| g.overlaps(menu.area)));
         if gone {
             self.close_window_menu();
@@ -296,10 +293,6 @@ impl State {
         let (window, name) = (menu.window.clone(), menu.entries.get(entry).copied());
         self.close_window_menu();
         let Some(name) = name else { return };
-        let Some(window) = window else {
-            self.choose_on_ground(name);
-            return;
-        };
         // these have no button on a title bar
         match name {
             FORCE_QUIT => self.force_quit(&window),
@@ -308,6 +301,8 @@ impl State {
             "above" => self.set_above(&window, !windows::is_above(&window)),
             "below" => self.set_below(&window, !windows::is_below(&window)),
             "all-desktops" => self.set_on_all_desktops(&window, !windows::is_sticky(&window)),
+            "small" => self.toggle_pip(&window),
+            FULL_OPACITY => windows::set_opacity(&window, 1.0),
             _ => {}
         }
         let Some(button): Option<&Button> = buttons::named(name) else {
@@ -487,15 +482,22 @@ mod tests {
         assert_eq!(MenuKey::of(Keysym::Escape), Some(MenuKey::Close));
         assert_eq!(MenuKey::of(Keysym::a), None);
         // every entry is a button there is, or one only the menu has
-        assert!(ENTRIES.iter().all(|n| buttons::named(n).is_some() || ["move", "resize", "above", "below", "all-desktops"].contains(n)));
+        assert!(ENTRIES.iter().all(|n| buttons::named(n).is_some() || ["move", "resize", "above", "below", "all-desktops", "small"].contains(n)));
         assert!(buttons::named(FORCE_QUIT).is_none(), "Force quit is the menu's own entry");
     }
 
     #[test]
+    fn full_opacity_is_a_row_only_for_a_window_seen_through() {
+        assert!(!rows(false, false).contains(&FULL_OPACITY));
+        let with = rows(true, true);
+        assert_eq!(&with[with.len() - 3..], [FULL_OPACITY, FORCE_QUIT, "close"]);
+    }
+
+    #[test]
     fn force_quit_is_a_row_only_when_offered_and_comes_before_close() {
-        assert_eq!(rows(false).len(), ENTRIES.len());
-        assert!(!rows(false).contains(&FORCE_QUIT));
-        let with = rows(true);
+        assert_eq!(rows(false, false).len(), ENTRIES.len());
+        assert!(!rows(false, false).contains(&FORCE_QUIT));
+        let with = rows(true, false);
         assert_eq!(with.len(), ENTRIES.len() + 1);
         assert_eq!(with[with.len() - 2..], [FORCE_QUIT, "close"]);
     }

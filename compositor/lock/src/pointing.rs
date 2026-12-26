@@ -26,8 +26,11 @@ pub struct Pointers;
 
 impl Dispatch2<WlTouch, App> for Touches {
     fn event(&self, app: &mut App, _: &WlTouch, event: wl_touch::Event, _: &Connection, _: &QueueHandle<App>) {
-        if let wl_touch::Event::Down { surface, x, y, .. } = event {
-            app.tap(&surface, x, y, true);
+        match event {
+            wl_touch::Event::Down { surface, x, y, id, .. } => app.touch_down(&surface, x, y, id),
+            wl_touch::Event::Up { id, .. } => app.touch_up(id),
+            wl_touch::Event::Cancel => app.reveal_off(),
+            _ => {}
         }
     }
 }
@@ -40,6 +43,9 @@ impl Dispatch2<WlPointer, App> for Pointers {
             wl_pointer::Event::Leave { .. } => app.pointer_left(),
             wl_pointer::Event::Button { button, state: WEnum::Value(ButtonState::Pressed), .. } if button == BTN_LEFT => {
                 app.pointer_pressed();
+            }
+            wl_pointer::Event::Button { button, state: WEnum::Value(ButtonState::Released), .. } if button == BTN_LEFT => {
+                app.pointer_released();
             }
             _ => {}
         }

@@ -3,6 +3,7 @@
 # A quick tap switches without the panel. ONE and TWO start (TWO in use); THREE is started here and is then in use.
 # The panel is centred on the 1280 by 800 screen: three rows of 32 under an edge of 6.
 PANEL = (446, 366)   # inside the panel's top left corner
+# The rows are the list: `switcher = "list"` (the thumbnails are the default, see 135-switcher-pictures.py).
 def kdown(code, down):
     vm.qmp('input-send-event', {'events': [{'type': 'key', 'data': {'down': down, 'key': {'type': 'qcode', 'data': code}}}]}); nap(0.4)
 def shade(name):
@@ -10,6 +11,7 @@ def shade(name):
 def row_at(i):
     return (640, 346 + 6 + 32 * i + 16)
 in_use = lambda n: state(n).get('active') is True
+sh('mkdir -p ~/.config/zohara && cat > ~/.config/zohara/compositor.toml', b'[windows]\nswitcher = "list"\n'); nap(3)
 sh(ENV + " setsid python3 -u win.py THREE > three.log 2>&1 < /dev/null &"); nap(3)
 try:
     # the order of use is THREE, TWO, ONE; a quick tap goes to the one used before
@@ -48,4 +50,4 @@ try:
     check("no panic", errs.strip() == '', errs)
 finally:
     kdown('alt', False); kdown('shift', False); kdown('meta_l', False)
-    sh('pkill -f "win.py THREE"')
+    sh('pkill -f "win[.]py THREE"; rm -f ~/.config/zohara/compositor.toml')

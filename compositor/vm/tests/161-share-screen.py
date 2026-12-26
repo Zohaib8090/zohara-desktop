@@ -39,7 +39,7 @@ stop = lambda: sh("pkill -f \"[s]harer.py\"; true")
 try:
     check("the sharing program runs, started by the compositor", sh("ps -o ppid= -C xdg-desktop-portal-wlr").split() == sh("pgrep -nx zohara-session").split(), journal()[-600:])
     check("the shell has a bar", wait_for(lambda: any(e.startswith("bar:mapped") for e in events()), 20), events()[-5:])
-    check("a program's ask brings the picker", share(), said()); shot("1400-picker")
+    check("a program's ask brings the picker", share(), said()); shot("1610-picker")
     check("the portal offers screens and windows", "sources 3" in said(), said())
     done, what = pick(["esc"])
     check("Escape is a no", done and what[-1] == "share:none" and wait_for(lambda: "answer 0" not in said() and any(l.startswith("answer") for l in said()), 10), (what, said()))

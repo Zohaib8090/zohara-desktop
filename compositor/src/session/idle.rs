@@ -1,10 +1,14 @@
 //! Nobody is there: programs that asked are told (`ext-idle-notify`), and after a while the screens are switched off,
 //! unless a visible program asks for them to stay on (a film, `idle-inhibit`). Any key, movement or touch wakes them.
-//! After a time of its own the screen is locked too, unless it is kept on.
 
-use std::{collections::HashSet, time::{Duration, Instant}};
+use std::{
+    collections::HashSet,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    time::{Duration, Instant},
+};
 
 use smithay::{
+    backend::renderer::element::Id,
     desktop::{WindowSurfaceType, layer_map_for_output},
     reexports::{
         calloop::timer::{TimeoutAction, Timer},
@@ -17,7 +21,7 @@ use smithay::{
     },
 };
 
-use crate::{sleep, state::State, windows};
+use crate::{state::State, windows};
 
 const LOOK: Duration = Duration::from_secs(1);
 
@@ -29,12 +33,22 @@ pub struct Idle {
     held_by: Option<u32>,
     last_input: Instant,
     pub screens_off: bool,
-    /// When the lock program was last started because nobody was there.
-    lock_asked: Option<Instant>,
     /// When the pointer last moved, was clicked or scrolled.
     pointer_seen: Instant,
     /// Not drawn for now (the settings hide it). Where it is and what is under it are not changed.
     pub pointer_hidden: bool,
+    /// The black cover of the dim: one id for the whole session, so an unchanged cover is not drawn again.
+    pub dim_id: Id,
+    /// The light chosen in software (`screen-dim`), 100 at start and never saved.
+    pub software_percent: u8,
+    /// The light last written to the state file, so it is written only when it changes.
+    pub dim_written: Option<u8>,
+    /// Locked already for this idle period: set by the idle lock, cleared by any input.
+    pub locked_this_period: bool,
+    /// The latest input lit screens that were off, by idle time or a program: the press only woke them (`power_keys`).
+    pub woke: bool,
+    /// No password can unlock this account (`passwd -S` says `L`, as for some live sessions).
+    shut_out: Arc<AtomicBool>,
 }
 
 /// Whether the pointer has been still long enough to hide: `after` seconds, 0 never.
@@ -51,14 +65,49 @@ impl Idle {
             held_by: None,
             last_input: Instant::now(),
             screens_off: false,
-            lock_asked: None,
             pointer_seen: Instant::now(),
             pointer_hidden: false,
+            dim_id: Id::new(),
+            software_percent: 100,
+            dim_written: None,
+            locked_this_period: false,
+            woke: false,
+            shut_out: ask_whether_shut_out(),
         }
     }
 }
 
+/// Whether `passwd -S` says that the account's password is disabled. No answer, or any other, is no.
+fn says_disabled(status: &str) -> bool {
+    status.split_whitespace().nth(1) == Some("L")
+}
+
+/// Asked once, in a thread: the session does not wait for it. An account whose password is disabled later is not seen
+/// before the next sign-in.
+fn ask_whether_shut_out() -> Arc<AtomicBool> {
+    let answer = Arc::new(AtomicBool::new(false));
+    let told = answer.clone();
+    let _ = std::thread::Builder::new().name("account".into()).spawn(move || {
+        let out = std::process::Command::new("/usr/bin/passwd")
+            .arg("-S")
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        if out.is_ok_and(|o| o.status.success() && says_disabled(&String::from_utf8_lossy(&o.stdout))) {
+            eprintln!("idle: this account's password is disabled, so the screen is not locked by itself");
+            told.store(true, Ordering::Relaxed);
+        }
+    });
+    answer
+}
+
 impl Idle {
+    /// Whether nobody could unlock this account: then it is not locked by idle time alone.
+    pub fn shut_out(&self) -> bool {
+        self.shut_out.load(Ordering::Relaxed)
+    }
+
     /// Whether the screens are held on from quick settings.
     pub fn held(&self) -> bool {
         self.held_by.is_some()
@@ -95,10 +144,11 @@ impl State {
     /// A key, movement or touch.
     pub fn someone_is_here(&mut self) {
         self.idle.last_input = Instant::now();
-        self.idle.lock_asked = None;
+        self.idle.locked_this_period = false;
         self.forget_idle_suspend();
         let seat = self.seat.clone();
         self.idle.notifier.notify_activity(&seat);
+        self.idle.woke = self.idle.screens_off || !self.power.off.is_empty();
         if self.idle.screens_off {
             self.idle.screens_off = false;
             #[cfg(feature = "drm")]
@@ -153,7 +203,8 @@ impl State {
         if self.lock.locked {
             return false;
         }
-        if self.idle.held() {
+        // a screen or window that is being shared is watched, though nobody may touch this computer for long
+        if self.idle.held() || self.share.running() {
             return true;
         }
         // a window rule's `idle_inhibit = "fullscreen"`
@@ -184,39 +235,21 @@ impl State {
         }
     }
 
-    /// Called every second: locks the screen once nobody has been there for `[lock] after` seconds. If the lock program
-    /// does not manage it is started again a minute later, and the screen stays as it is: without a lock program there
-    /// would be no way back in.
-    fn lock_when_idle(&mut self) {
-        // in a window on another desktop that desktop does the locking
-        if self.lock.locked || !self.on_real_screen() {
-            return;
-        }
-        // with another console in front no input arrives here: somebody may well be working there
-        if !self.console_in_front() {
-            self.not_idle();
-            return;
-        }
-        if sleep::due(self.config.lock.after, self.idle_for(), self.kept_awake(), self.idle.lock_asked.map(|t| t.elapsed())) {
-            eprintln!("zohara-session: nobody is there, locking the screen");
-            self.idle.lock_asked = Some(Instant::now());
-            self.start_locker();
-        }
-    }
-
     pub fn watch_idle(&mut self) {
         let added = self.handle.insert_source(Timer::from_duration(LOOK), |_, _, state| {
             state.reap_children();
-            // before the screens go off, so that they come back locked
-            state.lock_when_idle();
             let after = state.config.power.screen_off_after;
             if after > 0 && !state.idle.screens_off && state.idle.last_input.elapsed() >= Duration::from_secs(after) && !state.kept_awake() {
                 state.idle.screens_off = true;
+                state.hide_shown_password();
                 #[cfg(feature = "drm")]
                 state.screens_off();
                 state.announce_power();
             }
+            state.lock_left_dark();
             state.idle_suspend();
+            state.critical_battery();
+            state.sync_blocks();
             state.hide_still_pointer();
             TimeoutAction::ToDuration(LOOK)
         });
@@ -231,6 +264,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_disabled_password_stops_the_idle_lock() {
+        assert!(super::says_disabled("live L 2026-12-25 -1 -1 -1 -1\n"));
+        for other in ["zed P 2026-12-25 0 99999 7 -1", "kid NP 2026-12-25", "L", ""] {
+            assert!(!super::says_disabled(other), "{other}");
+        }
+    }
+
+    #[test]
     fn the_screens_are_held_for_our_shell_or_a_known_sender() {
         assert!(may_hold(Some(7), Some(7)));
         assert!(!may_hold(Some(8), Some(7)), "another program than our shell");
@@ -239,18 +280,6 @@ mod tests {
         assert!(!may_hold(None, Some(7)));
         assert!(running(std::process::id()));
         assert!(!running(u32::MAX));
-    }
-
-    #[test]
-    fn the_screen_locks_once_the_time_is_up_and_not_while_it_is_kept_on() {
-        let secs = Duration::from_secs;
-        let after = crate::config::Config::default().lock.after;
-        assert!(!sleep::due(after, secs(after - 1), false, None));
-        assert!(sleep::due(after, secs(after), false, None));
-        assert!(!sleep::due(after, secs(after), true, None), "a film keeps the screen open");
-        assert!(!sleep::due(after, secs(after + 1), false, Some(secs(1))), "the lock program gets its time");
-        assert!(sleep::due(after, secs(after + 60), false, Some(secs(60))), "and is started again if it did not lock");
-        assert!(!sleep::due(0, secs(1_000_000), false, None), "0 is never");
     }
 
     #[test]

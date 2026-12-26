@@ -266,7 +266,7 @@ mod tests {
     use crate::screens::ModeInfo;
 
     fn head(name: &str, alias: Option<&str>) -> Head {
-        Head { name: name.into(), modes: vec![ModeInfo { width: 1920, height: 1080, refresh: 60_000 }], preferred: 0, alias: alias.map(Into::into) }
+        Head { name: name.into(), modes: vec![ModeInfo { width: 1920, height: 1080, refresh: 60_000 }], preferred: 0, alias: alias.map(Into::into), dpi: None, dpi_scale: 1.0 }
     }
 
     fn wish(enabled: bool) -> Wish {

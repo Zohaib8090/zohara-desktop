@@ -421,6 +421,8 @@ fn validate_part(bar_id: &str, idx: usize, part: &PartSpec) -> Result<(), Valida
         | PartSpec::Battery { .. }
         | PartSpec::Media { .. }
         | PartSpec::Notifications { .. }
+        | PartSpec::Drives
+        | PartSpec::TaskView
         | PartSpec::Workspaces { .. }
         | PartSpec::WindowTitle { .. }
         | PartSpec::AppMenu

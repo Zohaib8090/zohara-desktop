@@ -29,6 +29,9 @@ pub struct Osd {
     held: Cell<bool>,
     /// The card of a locked modifier (icon and words), put back when another card has had its moment.
     locked: RefCell<Option<(String, String)>>,
+    /// The battery warning (icon and words): up until the compositor takes it away, apart from the modifiers' card, so
+    /// that neither takes the other away.
+    battery: RefCell<Option<(String, String)>>,
 }
 
 impl Osd {
@@ -90,6 +93,7 @@ impl Osd {
             hide: RefCell::new(None),
             held: Cell::new(false),
             locked: RefCell::default(),
+            battery: RefCell::default(),
         })
     }
 
@@ -138,7 +142,8 @@ impl Osd {
         *self.locked.borrow_mut() = locked.then(|| (icon.to_owned(), text.to_owned()));
         self.show_text(icon, text);
         self.held.set(true);
-        if locked && let Some(timer) = self.hide.borrow_mut().take() {
+        // under the battery warning the card has its moment only: the warning comes back after it
+        if locked && self.battery.borrow().is_none() && let Some(timer) = self.hide.borrow_mut().take() {
             timer.remove();
         }
     }
@@ -150,7 +155,38 @@ impl Osd {
             if let Some(timer) = self.hide.borrow_mut().take() {
                 timer.remove();
             }
-            self.win.set_visible(false);
+            self.rest();
+        }
+    }
+
+    /// The battery warning: it stays up, and comes back after any other card has had its moment.
+    pub fn show_battery(self: &Rc<Self>, icon: &str, text: &str) {
+        *self.battery.borrow_mut() = Some((icon.to_owned(), text.to_owned()));
+        self.show_text(icon, text);
+        if let Some(timer) = self.hide.borrow_mut().take() {
+            timer.remove();
+        }
+    }
+
+    /// Takes the battery warning away. Another card that is having its moment stays for the rest of it.
+    pub fn hide_battery(&self) {
+        // no timer: the warning is what is on the screen now
+        if self.battery.borrow_mut().take().is_some() && self.hide.borrow().is_none() {
+            self.rest();
+        }
+    }
+
+    /// What stays on the screen with no passing card: the battery warning, else a locked modifier's card, else nothing.
+    fn rest(&self) {
+        let battery = self.battery.borrow().clone();
+        let modifiers = battery.is_none();
+        match battery.or_else(|| self.locked.borrow().clone()) {
+            Some((icon, text)) => {
+                self.words(&icon, &text);
+                self.held.set(modifiers);
+                self.win.present();
+            }
+            None => self.win.set_visible(false),
         }
     }
 
@@ -163,16 +199,61 @@ impl Osd {
         let timer = glib::timeout_add_local_once(SHOWN_FOR, move || {
             if let Some(osd) = this.upgrade() {
                 osd.hide.borrow_mut().take();
-                let locked = osd.locked.borrow().clone();
-                match locked {
-                    Some((icon, text)) => {
-                        osd.words(&icon, &text);
-                        osd.held.set(true);
-                    }
-                    None => osd.win.set_visible(false),
-                }
+                osd.rest();
             }
         });
         *self.hide.borrow_mut() = Some(timer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // one test function: GTK is used from one thread only
+    #[test]
+    #[ignore = "needs a display; run under xvfb-run"]
+    fn the_battery_warning_and_the_modifiers_card_do_not_take_each_other_away() {
+        gtk4::init().unwrap();
+        let app = Application::builder().application_id("org.zohara.OsdTest").build();
+        app.register(gtk4::gio::Cancellable::NONE).unwrap();
+        let osd = Osd::new(&app);
+        let pass = || {
+            let end = std::time::Instant::now() + SHOWN_FOR + Duration::from_millis(200);
+            while std::time::Instant::now() < end {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let up = || osd.win.is_visible().then(|| osd.number.text().to_string());
+        let battery = Some("battery".to_owned());
+        let shift = Some("shift".to_owned());
+
+        // a modifier pressed and let go under the warning: the warning stays
+        osd.show_battery("battery-caution-symbolic", "battery");
+        osd.show_held("input-keyboard-symbolic", "shift", false);
+        assert_eq!(up(), shift);
+        osd.hide_held();
+        assert_eq!(up(), battery);
+        // a locked modifier has its moment, then the warning is back
+        osd.show_held("input-keyboard-symbolic", "shift", true);
+        pass();
+        assert_eq!(up(), battery);
+        // the warning taken away: the locked modifier's card is still wanted
+        osd.hide_battery();
+        assert_eq!(up(), shift);
+        // a warning over a locked modifier, taken away while the modifier is let go: nothing is left
+        osd.show_battery("battery-caution-symbolic", "battery");
+        osd.hide_held();
+        assert_eq!(up(), battery);
+        osd.hide_battery();
+        assert_eq!(up(), None);
+        // taken away while another card passes: that card has its moment, and nothing follows
+        osd.show_battery("battery-caution-symbolic", "battery");
+        osd.show_text("x", "other");
+        osd.hide_battery();
+        assert_eq!(up(), Some("other".to_owned()));
+        pass();
+        assert_eq!(up(), None);
     }
 }

@@ -20,7 +20,7 @@ use crate::{
     windows,
 };
 
-fn on_path(program: &str) -> bool {
+pub(crate) fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }
 
@@ -124,6 +124,14 @@ impl State {
         self.lock.locked && !self.lock.owner.as_ref().is_some_and(|o| o.is_alive())
     }
 
+    /// Screens go dark while locked: the lock program loses the keyboard for a moment, at which it puts a password its eye
+    /// shows back to dots. The round gives the keyboard back (`sync_lock`).
+    pub fn hide_shown_password(&mut self) {
+        if self.lock.locked {
+            self.give_keyboard(None);
+        }
+    }
+
     /// Starts the lock program on a connection of its own, which marks it as ours.
     pub fn start_locker(&mut self) {
         let command = std::env::var("ZOHARA_LOCK").ok().filter(|c| !c.trim().is_empty()).unwrap_or_else(|| {
@@ -196,6 +204,7 @@ impl State {
     fn let_go_of_everything(&mut self) {
         self.drop_gesture();
         self.close_window_menu();
+        self.desktop_menu.open = None;
         self.close_switcher();
         self.close_overview();
         self.close_layouts();

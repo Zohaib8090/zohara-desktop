@@ -22,7 +22,7 @@ use shell_services::system::{self, Battery, Device, Network, Program, SINK, SOUR
 use shell_model::quick_tiles::{self, Entry, Tile};
 use shell_services::network as nm;
 
-use crate::SurfaceEventCallback;
+use crate::{SurfaceEventCallback, panel};
 use sheet::{HELD, Part, Sheet};
 
 mod access_page;
@@ -70,6 +70,8 @@ struct Now {
     mode: Option<String>,
     volume: Option<(u8, bool)>,
     brightness: Option<u8>,
+    /// The light set in software where there is no backlight to change: None when there is one or no compositor.
+    dim: Option<u8>,
     battery: Option<Battery>,
     quiet: bool,
     outputs: Vec<system::Output>,
@@ -103,6 +105,12 @@ struct Now {
     access: Option<shell_services::control::Access>,
     /// Tablet mode and the touchscreen, as the compositor says them.
     tablet: Option<shell_services::control::Tablet>,
+    /// The rotation lock and whether a sensor turns the screen, as the compositor says them.
+    rotation: Option<shell_services::control::Rotation>,
+    /// The touch screen: on or off for the session, and whether there is one, as the compositor says them.
+    touchscreen: Option<shell_services::control::TouchScreen>,
+    /// The programs using the microphone, the camera or the screen now: named when one does.
+    privacy: shell_model::privacy::Users,
 }
 
 fn read(page: Page, reveal: bool) -> Now {
@@ -128,6 +136,7 @@ fn read(page: Page, reveal: bool) -> Now {
         mode: system::power_mode(),
         volume: system::volume(SINK),
         brightness: system::brightness(),
+        dim: if system::has_backlight() { None } else { shell_services::control::screen_dim_percent() },
         battery: system::battery(),
         quiet: system::quiet(),
         outputs: system::outputs(),
@@ -158,6 +167,9 @@ fn read(page: Page, reveal: bool) -> Now {
         },
         access: shell_services::control::access(),
         tablet: shell_services::control::tablet(),
+        rotation: shell_services::control::rotation(),
+        touchscreen: shell_services::control::touchscreen(),
+        privacy: shell_services::privacy::users(),
     }
 }
 
@@ -265,9 +277,6 @@ impl MediaView {
 fn airplane_on(began: bool, wifi: Option<bool>, bluetooth: Option<bool>) -> Option<bool> {
     (wifi.is_some() || bluetooth.is_some()).then(|| began && wifi != Some(true) && bluetooth != Some(true))
 }
-
-/// Whether there is a drive, and what the button does.
-type Drives = (Rc<dyn Fn() -> bool>, Rc<dyn Fn()>);
 
 pub struct QuickSettings {
     win: ApplicationWindow,
@@ -404,7 +413,6 @@ impl QuickSettings {
             drawn: RefCell::default(),
             shot_choices: Cell::new(false),
             on_delay: RefCell::default(),
-            drives: RefCell::default(),
             sound_key: RefCell::default(),
             access_key: RefCell::default(),
             reveal: Cell::new(false),
@@ -683,7 +691,7 @@ impl QuickSettings {
                 return;
             }
             let mut found = Vec::new();
-            places(this.body.upcast_ref(), this.win.upcast_ref(), &mut found);
+            panel::places(this.body.upcast_ref(), this.win.upcast_ref(), "qs-", &mut found);
             this.event(&format!("quick:at {}", found.join(" ")));
         });
     }
@@ -886,6 +894,16 @@ impl QuickSettings {
             sheet.still("looking", "", || Label::new(Some("Looking for networks…")));
         }
         self.note_part(sheet);
+        // who uses the microphone, the camera or the screen now, by name, while one does
+        let lines = now.privacy.lines().join("\n");
+        if !lines.is_empty() {
+            sheet.still("privacy", &lines, || {
+                let label = Label::new(Some(&lines));
+                label.set_wrap(true);
+                label.set_xalign(0.0);
+                label
+            });
+        }
 
         if now.volume.is_some() {
             sheet.live("volume", "", || self.volume_row());
@@ -918,17 +936,24 @@ impl QuickSettings {
                 (row.upcast(), update)
             });
         }
-        if let Some(percent) = now.brightness {
+        // a backlight is set by the screen itself; without one the compositor dims in software
+        if let Some(percent) = now.brightness.or(now.dim) {
+            let software = now.brightness.is_none();
             sheet.live("brightness", "", || {
                 let icon = Image::from_icon_name("display-brightness-symbolic");
                 icon.set_margin_start(9);
                 icon.set_margin_end(9);
-                let level = slider(&icon, percent, |percent| {
-                    system::set_brightness(percent);
+                let level = slider(&icon, percent, move |percent| {
+                    if software {
+                        // the compositor takes 20 to 100 only
+                        shell_services::control::screen_dim(&percent.max(20).to_string());
+                    } else {
+                        system::set_brightness(percent);
+                    }
                 });
                 let row = level.row.clone();
                 let update: sheet::Update = Box::new(move |now: &Now| {
-                    if let Some(percent) = now.brightness {
+                    if let Some(percent) = now.brightness.or(now.dim) {
                         level.show(f64::from(percent), now.read);
                     }
                 });
@@ -1032,21 +1057,6 @@ impl QuickSettings {
         });
         foot.append(&edit);
         foot.append(&battery);
-        // there only while a drive is plugged in
-        let drives = Button::from_icon_name("drive-removable-media-symbolic");
-        drives.set_tooltip_text(Some("USB drives"));
-        drives.set_widget_name("qs-drives");
-        drives.set_visible(false);
-        let weak = Rc::downgrade(self);
-        drives.connect_clicked(move |_| {
-            let Some(this) = weak.upgrade() else { return };
-            this.close();
-            let show = this.drives.borrow().as_ref().map(|(_, show)| Rc::clone(show));
-            if let Some(show) = show {
-                show();
-            }
-        });
-        foot.append(&drives);
         let shot = Button::from_icon_name("camera-photo-symbolic");
         shot.set_tooltip_text(Some("Screenshot"));
         let weak = Rc::downgrade(self);
@@ -1085,8 +1095,6 @@ impl QuickSettings {
                 format!("Battery {}%{}", b.percent, if b.charging { ", charging" } else { "" })
             });
             battery.set_text(text.as_deref().unwrap_or_default());
-            let any = weak.upgrade().is_some_and(|this| this.drives.borrow().as_ref().is_some_and(|(any, _)| any()));
-            drives.set_visible(any);
         });
         (foot.upcast(), update)
     }
@@ -1141,11 +1149,6 @@ impl QuickSettings {
     /// Called with the seconds when a delayed screenshot is asked for: the count on the screen.
     pub fn set_on_delay(&self, count: Rc<dyn Fn(u8)>) {
         *self.on_delay.borrow_mut() = Some(count);
-    }
-
-    /// The button for the USB drives: whether there is one, and what it opens.
-    pub fn set_drives(&self, any: Rc<dyn Fn() -> bool>, show: Rc<dyn Fn()>) {
-        *self.drives.borrow_mut() = Some((any, show));
     }
 
     fn tile(
@@ -1945,21 +1948,6 @@ impl QuickSettings {
 const PICK_CHARS: usize = 32;
 
 /// The widgets under `from` named `qs-...` that are shown, as `name=x,y,width,height` in the window.
-fn places(from: &gtk4::Widget, window: &gtk4::Widget, found: &mut Vec<String>) {
-    let mut child = from.first_child();
-    while let Some(widget) = child {
-        let name = widget.widget_name();
-        if name.starts_with("qs-")
-            && widget.is_mapped()
-            && let Some(b) = widget.compute_bounds(window)
-        {
-            found.push(format!("{name}={:.0},{:.0},{:.0},{:.0}", b.x(), b.y(), b.width(), b.height()));
-        }
-        places(&widget, window, found);
-        child = widget.next_sibling();
-    }
-}
-
 /// A small heading over a part of a page.
 fn heading(text: &str) -> Label {
     let label = Label::new(Some(text));

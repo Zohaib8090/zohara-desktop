@@ -6,7 +6,7 @@ def dark(name):
     out = subprocess.run(['magick', f'{SHOTS}/{name}.png', '-format', '%[fx:mean]', 'info:'], capture_output=True, text=True).stdout
     return float(out or 1)
 lit = lambda name: pixel(name, 392, 400) == 'F6F5F4'
-sh(f'mkdir -p ~/.config/zohara && printf "[power]\\nscreen_off_after = 7\\n" > {cfg}'); nap(2.5)
+sh(f'mkdir -p ~/.config/zohara && printf "[power]\\nscreen_off_after = 7\\nlock_when_idle = false\\n" > {cfg}'); nap(2.5)
 try:
     vm.move(900, 600); nap()
     sh(ENV + " setsid python3 -u idle.py watch > idle.log 2>&1 < /dev/null &"); nap(5)

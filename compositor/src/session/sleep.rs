@@ -18,7 +18,12 @@ use zbus::{
     proxy::CacheProperties,
 };
 
-use crate::{config::Power, screens, state::State};
+use crate::{config::Power, critical::Machine, power_keys::LidClose, screens, state::State};
+
+/// logind's block on the power button, held always (the compositor acts on the key, or does nothing).
+const POWER_KEY: &str = "handle-power-key";
+/// logind's block on the lid, held when the lid does something other than "sleep" (logind would suspend on it).
+const LID_SWITCH: &str = "handle-lid-switch";
 
 /// `logind` waits 5 seconds (`InhibitDelayMaxSec`) unless set otherwise: the lock program gets 3 of them.
 const LOCKER_HAS: Duration = Duration::from_secs(3);
@@ -29,6 +34,8 @@ const ASK_AGAIN: Duration = Duration::from_secs(60);
 /// How long the last other screen may be gone under a shut lid before the machine suspends.
 #[cfg(feature = "drm")]
 const UNPLUGGED_FOR: Duration = Duration::from_secs(5);
+/// A power button press this soon after a wake is the one that woke the machine, and does not send it back to sleep.
+const JUST_WOKE: Duration = Duration::from_secs(3);
 
 enum Event {
     Connected(Connection),
@@ -37,6 +44,10 @@ enum Event {
     Sleeping(bool),
     /// `LidClosed`, asked after time in which the lid may have moved unheard.
     LidClosed(bool),
+    /// An answer to a block asked for: the block held, or refused (logind then acts as it did before).
+    Block(&'static str, Option<OwnedFd>),
+    /// `CanHibernate` answered "yes".
+    CanHibernate,
 }
 
 #[derive(Default)]
@@ -53,6 +64,18 @@ pub struct Sleep {
     asked: Option<Instant>,
     /// The lid is shut, as last heard.
     pub lid_shut: bool,
+    /// The blocks held: each one while the console is in front and its setting wants it.
+    blocks: Vec<(&'static str, OwnedFd)>,
+    /// A block was asked for and not answered yet: one at a time.
+    asking: bool,
+    /// Blocks logind refused: not asked again until this console is in front once more.
+    refused: Vec<&'static str>,
+    /// The battery that runs out: the card and the action (`critical.rs`).
+    pub critical: Machine,
+    /// When the computer last woke from a sleep.
+    woke_at: Option<Instant>,
+    /// `logind` says it can hibernate: the battery card names what will really happen.
+    pub can_hibernate: bool,
     events: Option<Sender<Event>>,
 }
 
@@ -61,9 +84,7 @@ fn idle_after(power: &Power, on_battery: bool) -> u64 {
     if on_battery { power.suspend_after_on_battery } else { power.suspend_after }
 }
 
-/// Whether something that waits for nobody to be there is to be asked for now: `after` seconds (0 never), and again
-/// only after a while when it did not happen.
-pub fn due(after: u64, idle: Duration, kept_awake: bool, since_asked: Option<Duration>) -> bool {
+fn due(after: u64, idle: Duration, kept_awake: bool, since_asked: Option<Duration>) -> bool {
     after > 0 && !kept_awake && idle >= Duration::from_secs(after) && since_asked.is_none_or(|t| t >= ASK_AGAIN)
 }
 
@@ -120,6 +141,22 @@ fn inhibit(manager: &Proxy<'_>) -> zbus::Result<OwnedFd> {
     Ok(fd.into())
 }
 
+/// A block on one of logind's own actions, held for as long as the descriptor is open.
+fn block(manager: &Proxy<'_>, what: &str) -> zbus::Result<OwnedFd> {
+    let fd: zbus::zvariant::OwnedFd = manager.call("Inhibit", &(what, "Zohara", "the power button and the lid are the session's", "block"))?;
+    Ok(fd.into())
+}
+
+/// Which blocks are wanted: the power button always while this console is in front, the lid when it does more than
+/// "sleep" (`logind` would suspend on it otherwise). Nothing while another console is in front.
+pub fn wanted_blocks(lid: LidClose, in_front: bool) -> Vec<&'static str> {
+    match (in_front, lid) {
+        (false, _) => vec![],
+        (true, LidClose::Sleep) => vec![POWER_KEY],
+        (true, _) => vec![POWER_KEY, LID_SWITCH],
+    }
+}
+
 /// Runs on a thread of its own: D-Bus calls wait, the compositor must not.
 fn listen(connection: Connection, events: Sender<Event>) -> zbus::Result<()> {
     let manager = manager(&connection)?;
@@ -132,6 +169,9 @@ fn listen(connection: Connection, events: Sender<Event>) -> zbus::Result<()> {
     };
     let _ = events.send(Event::Connected(connection.clone()));
     take();
+    if manager.call::<_, _, String>("CanHibernate", &()).is_ok_and(|can| can == "yes") {
+        let _ = events.send(Event::CanHibernate);
+    }
     for signal in signals {
         let Ok(before) = signal.body().deserialize::<bool>() else { continue };
         if events.send(Event::Sleeping(before)).is_err() {
@@ -173,13 +213,65 @@ impl State {
                 self.sleep.sleeping = false;
                 self.sleep.forced = false;
                 self.sleep.asked = None;
+                self.sleep.critical.woke();
+                self.sleep.woke_at = Some(Instant::now());
                 // the screens come back, and the idle time starts again
                 self.someone_is_here();
                 // the lid may have been opened while the machine slept
                 self.ask_lid();
             }
             Event::LidClosed(closed) => self.lid_is(closed),
+            Event::Block(what, Some(fd)) => {
+                self.sleep.asking = false;
+                self.sleep.blocks.push((what, fd));
+            }
+            Event::Block(what, None) => {
+                self.sleep.asking = false;
+                self.sleep.refused.push(what);
+            }
+            Event::CanHibernate => self.sleep.can_hibernate = true,
         }
+    }
+
+    /// Going to sleep, or woken a moment ago: the key that woke the machine may be read only now.
+    pub fn sleeping_or_just_woke(&self) -> bool {
+        self.sleep.sleeping || self.sleep.woke_at.is_some_and(|at| at.elapsed() < JUST_WOKE)
+    }
+
+    /// Whether the compositor holds logind's block on the power button: only then does it act on the key.
+    pub fn holds_power_key(&self) -> bool {
+        self.sleep.blocks.iter().any(|(what, _)| *what == POWER_KEY)
+    }
+
+    /// Called every second: holds the blocks the settings want while this console is in front, and lets go of the rest,
+    /// so that logind acts on the power button and the lid while another console is in front.
+    pub fn sync_blocks(&mut self) {
+        // a nested compositor is a window on another desktop: the machine's button and lid are not its own
+        let in_front = self.on_real_screen() && self.console_in_front();
+        if !in_front {
+            self.sleep.refused.clear();
+        }
+        let wanted = wanted_blocks(self.config.power.lid(), in_front);
+        self.sleep.blocks.retain(|(what, _)| wanted.contains(what));
+        if self.sleep.asking || self.sleep.connection.is_none() {
+            return;
+        }
+        let Some(what) = wanted.into_iter().find(|w| !self.sleep.refused.contains(w) && !self.sleep.blocks.iter().any(|(held, _)| held == w)) else {
+            return;
+        };
+        let (Some(connection), Some(events)) = (self.sleep.connection.clone(), self.sleep.events.clone()) else { return };
+        self.sleep.asking = true;
+        std::thread::spawn(move || {
+            let answer = manager(&connection).and_then(|m| block(&m, what));
+            let fd = match answer {
+                Ok(fd) => Some(fd),
+                Err(e) => {
+                    eprintln!("zohara-session: {what} is not held, logind acts on it as before: {e}");
+                    None
+                }
+            };
+            let _ = events.send(Event::Block(what, fd));
+        });
     }
 
     /// Asks `logind`, without waiting for it, whether the lid is really shut. Only when something here still says it is:
@@ -257,17 +349,50 @@ impl State {
     }
 
     /// Asks `logind` to suspend. `when_idle`: nobody asked for it, so whatever holds back idle actions counts.
-    fn suspend(&mut self, when_idle: bool) {
-        let Some(connection) = self.sleep.connection.clone() else { return };
+    pub(crate) fn suspend(&mut self, when_idle: bool) {
+        self.logind_call("Suspend", when_idle);
+    }
+
+    /// Asks `logind` to power the machine off (the power button's "shutdown").
+    pub(crate) fn power_off(&mut self) {
+        self.logind_call("PowerOff", false);
+    }
+
+    /// Asks `logind` to hibernate when it says it can (`CanHibernate` answers "yes"), else to suspend.
+    pub(crate) fn hibernate_or_suspend(&mut self) {
+        let Some(connection) = self.sleep.connection.clone() else {
+            eprintln!("zohara-session: could not hibernate or suspend: no logind");
+            return;
+        };
         std::thread::spawn(move || {
             let asked = manager(&connection).and_then(|m| {
-                if when_idle && blocked(&m.get_property::<String>("BlockInhibited")?) {
+                let can = m.call::<_, _, String>("CanHibernate", &()).unwrap_or_default() == "yes";
+                // a hibernation that is refused after all must not leave the battery to run empty
+                if can && m.call::<_, _, ()>("Hibernate", &(false,)).is_ok() {
                     return Ok(());
                 }
                 m.call::<_, _, ()>("Suspend", &(false,))
             });
             if let Err(e) = asked {
-                eprintln!("zohara-session: could not suspend: {e}");
+                eprintln!("zohara-session: could not hibernate or suspend: {e}");
+            }
+        });
+    }
+
+    fn logind_call(&mut self, method: &'static str, when_idle: bool) {
+        let Some(connection) = self.sleep.connection.clone() else {
+            eprintln!("zohara-session: could not {method}: no logind");
+            return;
+        };
+        std::thread::spawn(move || {
+            let asked = manager(&connection).and_then(|m| {
+                if when_idle && blocked(&m.get_property::<String>("BlockInhibited")?) {
+                    return Ok(());
+                }
+                m.call::<_, _, ()>(method, &(false,))
+            });
+            if let Err(e) = asked {
+                eprintln!("zohara-session: could not {method}: {e}");
             }
         });
     }
@@ -282,7 +407,7 @@ impl State {
             self.not_idle();
             return;
         }
-        let after = idle_after(&self.config.power, on_battery(Path::new("/sys/class/power_supply")));
+        let after = idle_after(&self.config.power, on_battery(&crate::critical::supplies_dir()));
         if due(after, self.idle_for(), self.kept_awake(), self.sleep.asked.map(|t| t.elapsed())) {
             self.sleep.asked = Some(Instant::now());
             self.suspend(true);
@@ -303,30 +428,62 @@ impl State {
 
     pub fn lid_closed(&mut self) {
         self.sleep.lid_shut = true;
+        let lid = self.config.power.lid();
         if self.lid_would_suspend() {
             self.suspend(false);
             return;
+        }
+        // "lock": with no other screen lit the screens go off and the lock is on, as an idle lock would
+        if lid == LidClose::Lock && self.lid_alone() {
+            self.lock_under_shut_lid();
         }
         // with another screen lit the laptop's own panel goes dark
         #[cfg(feature = "drm")]
         self.lid_closed_panel();
     }
 
+    /// The lid set to "lock", with no other screen lit: locked, and the screens off.
+    fn lock_under_shut_lid(&mut self) {
+        if !self.lock.locked {
+            self.start_locker();
+        }
+        self.idle.screens_off = true;
+        // a password the eye holds open goes back to dots, as when the screens go off by idle time
+        self.hide_shown_password();
+        #[cfg(feature = "drm")]
+        self.screens_off();
+        self.announce_power();
+    }
+
+    /// The lid's own check: with the lid set to sleep, a closed lid with no other screen lit suspends.
     fn lid_would_suspend(&self) -> bool {
+        self.lid_suspends_with(self.config.power.lid() == LidClose::Sleep)
+    }
+
+    /// No other screen is lit under the shut lid: the laptop is on its own.
+    fn lid_alone(&self) -> bool {
+        self.lid_suspends_with(true)
+    }
+
+    fn lid_suspends_with(&self, wanted: bool) -> bool {
         #[cfg(feature = "drm")]
         let (plugged, test) = (self.screens_lit(), self.test_panel_name());
         #[cfg(not(feature = "drm"))]
         let (plugged, test) = (self.space.outputs().map(|o| (o.name(), true)).collect::<Vec<_>>(), None::<String>);
-        lid_suspends(self.config.power.suspend_on_lid_close, &plugged, test.as_deref())
+        lid_suspends(wanted, &plugged, test.as_deref())
     }
 
-    /// The only other screen was unplugged under the shut lid: the machine suspends, unless the screen is back within a
+    /// The only other screen was unplugged under the shut lid: the machine suspends (or locks, as set), unless the screen is back within a
     /// few seconds (some monitors drop off the cable and return).
     #[cfg(feature = "drm")]
     pub fn suspend_under_shut_lid(&mut self) {
         let added = self.handle.insert_source(Timer::from_duration(UNPLUGGED_FOR), |_, _, state| {
-            if state.sleep.lid_shut && !state.sleep.sleeping && state.console_in_front() && state.lid_would_suspend() {
-                state.suspend(false);
+            if state.sleep.lid_shut && !state.sleep.sleeping && state.console_in_front() {
+                if state.lid_would_suspend() {
+                    state.suspend(false);
+                } else if state.config.power.lid() == LidClose::Lock && state.lid_alone() {
+                    state.lock_under_shut_lid();
+                }
             }
             TimeoutAction::Drop
         });
@@ -386,6 +543,16 @@ mod tests {
     }
 
     #[test]
+    fn each_lid_setting_asks_logind_for_its_own_blocks() {
+        use LidClose::*;
+        assert_eq!(wanted_blocks(Sleep, true), vec![POWER_KEY], "the lid is left to logind's own sleep");
+        assert_eq!(wanted_blocks(Lock, true), vec![POWER_KEY, LID_SWITCH]);
+        assert_eq!(wanted_blocks(Nothing, true), vec![POWER_KEY, LID_SWITCH]);
+        assert!(wanted_blocks(Lock, false).is_empty(), "another console in front: all of them let go");
+        assert!(wanted_blocks(Sleep, false).is_empty());
+    }
+
+    #[test]
     fn only_idle_and_sleep_blocks_count() {
         assert!(blocked("shutdown:idle"));
         assert!(blocked("sleep"));
@@ -418,17 +585,22 @@ mod tests {
     #[test]
     fn talks_to_logind() {
         use std::io::{BufRead, Read};
-        struct Manager(std::sync::mpsc::Sender<OwnedFd>, std::sync::mpsc::Sender<bool>);
+        struct Manager(std::sync::mpsc::Sender<OwnedFd>, std::sync::mpsc::Sender<String>);
         #[zbus::interface(name = "org.freedesktop.login1.Manager")]
         impl Manager {
             fn inhibit(&self, what: &str, _who: &str, _why: &str, mode: &str) -> zbus::zvariant::OwnedFd {
-                assert_eq!((what, mode), ("sleep", "delay"));
+                assert!(matches!((what, mode), ("sleep", "delay") | ("handle-power-key", "block") | ("handle-lid-switch", "block")), "{what} {mode}");
+                let _ = self.1.send(format!("inhibit {what} {mode}"));
                 let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
                 self.0.send(ours.into()).unwrap();
                 OwnedFd::from(theirs).into()
             }
             fn suspend(&self, interactive: bool) {
-                self.1.send(interactive).unwrap();
+                self.1.send(format!("suspend {interactive}")).unwrap();
+            }
+            #[zbus(name = "PowerOff")]
+            fn power_off(&self, interactive: bool) {
+                self.1.send(format!("poweroff {interactive}")).unwrap();
             }
             #[zbus(property)]
             fn lid_closed(&self) -> bool {
@@ -451,7 +623,7 @@ mod tests {
         std::io::BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address).unwrap();
         let bus = || connection::Builder::address(address.trim()).unwrap();
         let (inhibited, held) = std::sync::mpsc::channel();
-        let (suspended, suspends) = std::sync::mpsc::channel();
+        let (suspended, calls) = std::sync::mpsc::channel::<String>();
         let logind = bus()
             .name("org.freedesktop.login1")
             .unwrap()
@@ -490,7 +662,30 @@ mod tests {
         assert!(!blocked(&proxy.get_property::<String>("BlockInhibited").unwrap()));
         assert!(proxy.get_property::<bool>("LidClosed").unwrap());
         proxy.call::<_, _, ()>("Suspend", &(false,)).unwrap();
-        assert_eq!(suspends.recv_timeout(secs(5)).unwrap(), false);
+        // a block let go of is let go of at logind: no other copy of it stays open here (or in a program we start)
+        let dropped = block(&proxy, LID_SWITCH).unwrap();
+        let mut theirs = std::os::unix::net::UnixStream::from(held.recv_timeout(secs(5)).unwrap());
+        theirs.set_read_timeout(Some(secs(5))).unwrap();
+        let flags = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", std::os::fd::AsRawFd::as_raw_fd(&dropped))).unwrap();
+        let flags = flags.lines().find_map(|l| l.strip_prefix("flags:")).map(|f| u32::from_str_radix(f.trim(), 8).unwrap()).unwrap();
+        assert_ne!(flags & 0o2000000, 0, "the block is not inherited by programs: {flags:o}");
+        drop(dropped);
+        assert_eq!(theirs.read(&mut [0]).unwrap(), 0, "dropping the block releases it");
+        // the blocks the settings ask for, and the actions the compositor sends to logind
+        let _power_key = block(&proxy, POWER_KEY).unwrap();
+        let _lid = block(&proxy, LID_SWITCH).unwrap();
+        proxy.call::<_, _, ()>("PowerOff", &(false,)).unwrap();
+        let mut seen = Vec::new();
+        while let Ok(call) = calls.recv_timeout(secs(5)) {
+            seen.push(call);
+            if seen.iter().any(|c| c == "poweroff false") {
+                break;
+            }
+        }
+        assert!(seen.contains(&"suspend false".to_string()), "{seen:?}");
+        assert!(seen.contains(&"inhibit handle-power-key block".to_string()), "{seen:?}");
+        assert!(seen.contains(&"inhibit handle-lid-switch block".to_string()), "{seen:?}");
+        assert!(seen.contains(&"poweroff false".to_string()), "{seen:?}");
         daemon.kill().unwrap();
         let _ = daemon.wait();
     }

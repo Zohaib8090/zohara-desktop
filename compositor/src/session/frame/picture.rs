@@ -83,7 +83,7 @@ struct ButtonKey {
     button: &'static str,
     under_pointer: bool,
     light: bool,
-    /// Behind a modal dialog (`dim_parent`).
+    /// Behind a modal dialog, or not in use.
     dim: bool,
     pixels: i32,
     scale: i32,
@@ -235,8 +235,8 @@ where
         .is_some_and(|t| state.seat.get_keyboard().is_some_and(|k| k.current_focus().as_ref() == Some(t.wl_surface())));
     // a flashed title bar (the program rang the bell) shows the other colours for a moment
     let colour = colours(metrics.light, active != state.bell_flashing(window));
-    // a parent with a modal dialog open over it is dimmed as a whole, title bar and border too
-    let dim = state.dims_parent(window);
+    // a dimmed window is dimmed as a whole, title bar and border too
+    let dim = state.dims(window);
     let colour = if dim { colour.dimmed() } else { colour };
     let scale = screen.scale;
     // both corners are rounded to pixels on their own, so neighbouring rectangles leave no gap at 125 per cent

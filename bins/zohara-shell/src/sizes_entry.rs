@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use shell_adapter::{AdapterResult, AppAction, AppEntry, AppsService};
+use shell_adapter::{AdapterResult, AppAction, AppEntry, AppsService, WindowHint};
 use shell_model::AppId;
 
 const ID: &str = "org.zohara.DesktopSizes";
@@ -72,6 +72,23 @@ impl AppsService for WithSizes {
         self.apps.launch(id)
     }
 
+    // the rest of what a program's entry says is the installed programs' own to answer: a wrapper that leaves one of
+    // these out silently turns the feature off in the shell
+    fn window_hint(&self, id: &AppId) -> Option<WindowHint> {
+        if *id == AppId::from(ID) {
+            return None;
+        }
+        self.apps.window_hint(id)
+    }
+
+    fn actions(&self, id: &AppId) -> Vec<AppAction> {
+        self.apps.actions(id)
+    }
+
+    fn launch_action(&self, id: &AppId, action: &str) -> AdapterResult<()> {
+        self.apps.launch_action(id, action)
+    }
+
     fn set_gpu_preferences(&self, preferences: std::collections::BTreeMap<String, String>) {
         self.apps.set_gpu_preferences(preferences);
     }
@@ -113,17 +130,34 @@ mod tests {
             Ok(())
         }
 
+        fn window_hint(&self, _id: &AppId) -> Option<WindowHint> {
+            Some(WindowHint { single: true, wm_class: Some("ZedWin".to_owned()) })
+        }
+
         fn actions(&self, _id: &AppId) -> Vec<AppAction> {
-            vec![AppAction { id: "new".to_owned(), name: "New".to_owned() }]
+            vec![AppAction { id: "new".to_owned(), name: "New file".to_owned() }]
         }
 
         fn launch_action(&self, id: &AppId, action: &str) -> AdapterResult<()> {
-            self.launch(&AppId(format!("{}:{action}", id.0)))
+            self.0.lock().unwrap().push(AppId::from(format!("{}:{action}", id.0).as_str()));
+            Ok(())
         }
 
         fn suggested(&self) -> Vec<AppId> {
             vec![AppId::from("zed")]
         }
+    }
+
+    #[test]
+    fn what_an_entry_says_reaches_the_shell_through_the_wrapper() {
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let apps = WithSizes::new(Box::new(Inner(Arc::clone(&launched))), Arc::new(|| {}));
+        let zed = AppId::from("zed");
+        assert!(apps.window_hint(&zed).is_some_and(|h| h.single && h.wm_class.as_deref() == Some("ZedWin")));
+        assert_eq!(apps.window_hint(&AppId::from(ID)), None);
+        assert_eq!(apps.actions(&zed).len(), 1);
+        apps.launch_action(&zed, "new").unwrap();
+        assert_eq!(*launched.lock().unwrap(), [AppId::from("zed:new")]);
     }
 
     #[test]

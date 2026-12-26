@@ -1,5 +1,6 @@
 # session: start-zshell.sh
 # env: ZOHARA_LEDS_DIR=/tmp/fakeleds
+# env: ZOHARA_BACKLIGHT_DIR=/tmp/nobacklight
 # Quick settings, second round, with stand-ins from guest/fake-devices.py: a Bluetooth adapter with two paired devices and
 # one that is not, a music player, a microphone that records, and a keyboard light folder. The controls are clicked and
 # what reaches the stand-ins is read from their logs. The panel grows upwards, so its lower rows are at fixed places.
@@ -19,6 +20,9 @@ def ask(words):
 def click(x, y, wait=2):
     vm.move(x, y); nap(0.4); button(True); nap(0.1); button(False); nap(wait)
 source = sh(RT + 'pactl get-default-source').strip()
+# A folder with a light that says nothing: no brightness slider, neither the backlight's nor (the VM has no backlight)
+# the software one, so the rows stand where the clicks expect them.
+sh('mkdir -p /tmp/nobacklight/none')
 try:
     sh('mkdir -p /tmp/fakeleds/asus::kbd_backlight && echo 1 > /tmp/fakeleds/asus::kbd_backlight/brightness && echo 3 > /tmp/fakeleds/asus::kbd_backlight/max_brightness')
     # the real service starts by itself when an adapter appears, and would take the name
@@ -38,11 +42,12 @@ try:
 
     key('meta_l', 'a'); nap(4); shot('860-quick-panel')
     check("Super+A draws the panel", 'quick:drawn' in events(), events()[-5:])
-    click(1102, 492)
+    # pw-record runs: the line "Microphone: pw-record" stands under the player and moves it and the tiles up by 29
+    click(1102, 463)
     check("the pause button reaches the player", 'PlayPause' in player(), player())
-    click(1146, 492)
+    click(1146, 463)
     check("and so does next", 'Next ()' in player(), player())
-    click(1173, 452)
+    click(1173, 423)
     seeks = [l for l in player().split('\n') if 'SetPosition' in l]
     place = int(seeks[-1].split(',')[-1].strip(' )')) / 1e6 if seeks else 0
     check("a click on the seek bar seeks in this track", 160 < place < 200 and '/test/track/1' in seeks[-1], (place, seeks[-2:]))
@@ -50,7 +55,7 @@ try:
     check("the microphone slider moves the microphone", mic() != 'Volume: 1.00' and '0.' in mic(), mic())
     shot('861-moved')
 
-    click(995, 285, 4); shot('862-bluetooth')
+    click(995, 256, 4); shot('862-bluetooth')
     # the page: a header with the switch, then one row for each paired device, each with its button at the right
     click(1200, 667, 4)
     check("Disconnect reaches the headset", 'dev_AA_00_00_00_00_01 Disconnect' in bluez(), bluez())
@@ -66,7 +71,7 @@ try:
     key('meta_l', 'a'); nap(4)
     click(1195, 711, 3); shot('864-pick')
     check("the camera button closes the panel", 'quick:closed' in events()[-3:], events()[-4:])
-    vm.move(300, 200); nap(0.3); button(True); nap(0.2); vm.move(400, 260); nap(0.2); vm.move(500, 320); nap(0.3); button(False); nap(3)
+    vm.move(300, 200); nap(0.3); button(True); nap(0.2); vm.move(400, 260); nap(0.2); vm.move(500, 320); nap(0.3); button(False); nap(1); key('ret'); nap(3)
     check("and an area drawn after it becomes a picture", int(pictures()) == int(had) + 1, (had, pictures()))
     errs = sh("grep -i -E 'panic|CRITICAL' /tmp/wmtest/shell.log; sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i panic | tail -3")
     check("no panic", errs.strip() == '', errs)

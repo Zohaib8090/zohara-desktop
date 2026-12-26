@@ -51,11 +51,13 @@ impl State {
     }
 
     fn drawn_with_screen(&self, live: &Live, output: &Output) -> bool {
-        match &live.target {
-            Target::Screen(name) => *name == output.name(),
-            // nothing of a window is shown behind the lock: the share waits
-            Target::Window(_) => !self.lock.locked,
-        }
+        // nothing is sent while the screen is locked, as for a screenshot (the lock screen can show the typed password):
+        // the share waits
+        !self.lock.locked
+            && match &live.target {
+                Target::Screen(name) => *name == output.name(),
+                Target::Window(_) => true,
+            }
     }
 
     /// Sends the shares that wait their next picture, where something changed. `shown` is the screen whose picture

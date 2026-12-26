@@ -85,9 +85,23 @@ pub struct AppAction {
     pub name: String,
 }
 
+/// What a program's `.desktop` file says about its windows: whether it allows one main window, and the window class
+/// its windows carry when that is not its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowHint {
+    /// SingleMainWindow=true or X-GNOME-SingleWindow=true: a second start brings the window forward instead.
+    pub single: bool,
+    /// StartupWMClass, when the entry gives one.
+    pub wm_class: Option<String>,
+}
+
 pub trait AppsService: Send + Sync {
     fn list_apps(&self) -> Vec<AppEntry>;
     fn launch(&self, id: &AppId) -> AdapterResult<()>;
+    /// What the entry says about its windows. A service that does not know the entry says nothing.
+    fn window_hint(&self, _id: &AppId) -> Option<WindowHint> {
+        None
+    }
     /// The actions the program's `.desktop` file offers, in the file's order. A service without them offers none.
     fn actions(&self, _id: &AppId) -> Vec<AppAction> {
         Vec::new()

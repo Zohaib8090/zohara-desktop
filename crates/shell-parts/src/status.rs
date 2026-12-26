@@ -1,12 +1,13 @@
 //! The taskbar's status button: network, sound and battery at a glance. A click opens quick settings.
 
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{cell::{Cell, RefCell}, rc::Rc, time::{Duration, Instant}};
 
 use gtk4::{
     Box as GtkBox, Button, EventControllerScroll, EventControllerScrollFlags, GestureClick, Image,
     Label, Widget, gdk, gio, glib, prelude::*,
 };
-use shell_services::system::{self, Battery, Network, SINK};
+use shell_model::privacy::{Holder, Users};
+use shell_services::{privacy, system::{self, Battery, Network, SINK}};
 
 use crate::{ICON, PartContext};
 
@@ -16,6 +17,8 @@ pub(crate) struct Shown {
     volume: bool,
     battery: bool,
     quiet: bool,
+    /// The privacy signs: a microphone, a camera or a screen while a program uses one.
+    privacy: bool,
 }
 
 impl Shown {
@@ -25,6 +28,7 @@ impl Shown {
             volume: true,
             battery: true,
             quiet: true,
+            privacy: true,
         }
     }
 
@@ -34,6 +38,7 @@ impl Shown {
             volume: false,
             battery: false,
             quiet: false,
+            privacy: false,
         }
     }
 
@@ -43,6 +48,7 @@ impl Shown {
             volume: true,
             battery: false,
             quiet: false,
+            privacy: false,
         }
     }
 
@@ -52,6 +58,7 @@ impl Shown {
             volume: false,
             battery: true,
             quiet: false,
+            privacy: false,
         }
     }
 }
@@ -211,6 +218,13 @@ pub(crate) fn build(shown: Shown, ctx: &PartContext) -> Widget {
     let airplane = picture(false);
     let volume = picture(shown.volume);
     let moon = picture(false);
+    // the privacy signs stay hidden until a program uses the microphone, a camera or the screen
+    let (mic, camera, screen) = (picture(false), picture(false), picture(false));
+    mic.set_icon_name(Some("audio-input-microphone-symbolic"));
+    camera.set_from_gicon(&gio::ThemedIcon::from_names(&["camera-web-symbolic", "camera-video-symbolic"]));
+    screen.set_from_gicon(&gio::ThemedIcon::from_names(&["video-display-symbolic", "computer-symbolic"]));
+    // the lines the privacy sign adds to the tooltip, as the sign last read them
+    let sign_lines: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     // the notifications kept, beside the moon
     let kept = Label::new(None);
     kept.set_visible(false);
@@ -249,6 +263,7 @@ pub(crate) fn build(shown: Shown, ctx: &PartContext) -> Widget {
     }
 
     let weak = button.downgrade();
+    let shown_lines = sign_lines.clone();
     let show = move |state: State| {
         let Some(button) = weak.upgrade() else {
             return;
@@ -288,6 +303,7 @@ pub(crate) fn build(shown: Shown, ctx: &PartContext) -> Widget {
         if flying {
             tip.push("Airplane mode".to_owned());
         }
+        tip.extend(shown_lines.borrow().iter().cloned());
         if let Some((level, muted)) = state.volume.filter(|_| shown.volume) {
             tip.push(if muted {
                 "Sound muted".to_owned()
@@ -308,6 +324,11 @@ pub(crate) fn build(shown: Shown, ctx: &PartContext) -> Widget {
         button.set_tooltip_text(Some(&tip.join("\n")));
     };
 
+    if shown.privacy {
+        let weak = button.downgrade();
+        glib::spawn_future_local(privacy_loop(weak, (mic, camera, screen), sign_lines.clone(), ctx.on_event.clone()));
+    }
+
     // asked off the drawing thread, again and again while the button exists
     let weak = button.downgrade();
     glib::spawn_future_local(async move {
@@ -323,6 +344,40 @@ pub(crate) fn build(shown: Shown, ctx: &PartContext) -> Widget {
         }
     });
     button.upcast()
+}
+
+/// Shows the sign of each kind of use that is held now, and says in the tooltip which programs use it.
+fn show_signs(signs: &(gtk4::Image, gtk4::Image, gtk4::Image), users: &Users, lines: &RefCell<Vec<String>>) {
+    signs.0.set_visible(!users.microphone.is_empty());
+    signs.1.set_visible(!users.camera.is_empty());
+    signs.2.set_visible(!users.screen.is_empty());
+    *lines.borrow_mut() = users.lines();
+}
+
+/// Asks which programs use the microphone, the camera or the screen, about once a second, and holds each sign for two
+/// seconds after its last use. Ends with the button. A change is also written to the test log.
+async fn privacy_loop(
+    weak: glib::WeakRef<Button>,
+    signs: (gtk4::Image, gtk4::Image, gtk4::Image),
+    lines: Rc<RefCell<Vec<String>>>,
+    log: Option<Rc<dyn Fn(&str)>>,
+) {
+    let mut holder = Holder::default();
+    loop {
+        let Ok(found) = gio::spawn_blocking(privacy::users).await else {
+            break;
+        };
+        if weak.upgrade().is_none() {
+            break;
+        }
+        let users = holder.update(Instant::now(), found).clone();
+        let before = lines.borrow().clone();
+        show_signs(&signs, &users, &lines);
+        if let Some(log) = log.as_ref().filter(|_| before != *lines.borrow()) {
+            log(&format!("privacy:{}", lines.borrow().join("; ")));
+        }
+        glib::timeout_future(Duration::from_secs(1)).await;
+    }
 }
 
 #[cfg(test)]

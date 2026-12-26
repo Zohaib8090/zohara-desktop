@@ -27,6 +27,9 @@ fn tile_name(tile: Tile) -> &'static str {
         Tile::Keyboard => "Keyboard",
         Tile::Access => "Accessibility",
         Tile::Tablet => "Tablet mode",
+        Tile::RotationLock => "Rotation lock",
+        Tile::Touchscreen => "Touch screen",
+        Tile::ColourPicker => "Colour picker",
     }
 }
 
@@ -198,6 +201,44 @@ impl QuickSettings {
                     "The compositor did not change tablet mode",
                 );
             }
+            Tile::RotationLock => {
+                // draws nothing until the compositor says a sensor can turn the screen
+                let Some(state) = now.rotation.filter(|r| r.sensor) else {
+                    return false;
+                };
+                self.tile(
+                    row,
+                    "object-rotate-right-symbolic",
+                    "Rotation lock",
+                    state.locked,
+                    move || {
+                        // the compositor writes the file back; a moment is given for it
+                        let sent = control::set_rotation_lock(!state.locked);
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        sent
+                    },
+                    "The compositor did not change the rotation lock",
+                );
+            }
+            Tile::Touchscreen => {
+                // draws nothing until the compositor says there is a touch screen
+                let Some(state) = now.touchscreen.filter(|t| t.present) else {
+                    return false;
+                };
+                self.tile(
+                    row,
+                    "input-touchscreen-symbolic",
+                    "Touch screen",
+                    state.on,
+                    move || {
+                        // the compositor writes the file back; a moment is given for it
+                        let sent = control::set_touchscreen(!state.on);
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        sent
+                    },
+                    "The compositor did not change the touch screen",
+                );
+            }
             Tile::Keyboard => {
                 // the shell's own keyboard, asked the way the keys ask: this program with `--toggle keyboard`
                 self.tile(
@@ -213,6 +254,20 @@ impl QuickSettings {
                     },
                     "Could not show the keyboard",
                 );
+            }
+            Tile::ColourPicker => {
+                // the panel closes first, so that its colours are not in the way
+                let button = super::tile_button("color-select-symbolic", "Colour picker", false);
+                let weak = Rc::downgrade(self);
+                button.connect_clicked(move |_| {
+                    if let Some(this) = weak.upgrade() {
+                        this.close();
+                        if !control::pick_colour() {
+                            eprintln!("shell-surface: could not ask the compositor for the colour picker");
+                        }
+                    }
+                });
+                row.append(&button);
             }
         }
         true

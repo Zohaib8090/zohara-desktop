@@ -8,12 +8,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, CssProvider, Entry,
-    EventControllerFocus, EventControllerKey, GestureClick, Image, Label, Orientation, PolicyType, ProgressBar,
+    EventControllerFocus, EventControllerKey, EventControllerMotion, GestureClick, Image, Label, Orientation, PolicyType,
+    ProgressBar,
     PropagationPhase, ScrolledWindow, gdk, glib, pango,
 };
 use gtk4_layer_shell::{Edge as LayerEdge, KeyboardMode, Layer, LayerShell};
@@ -155,6 +156,25 @@ fn lengths(n: &Notification, sizes: &Sizes) -> (bool, bool) {
 }
 
 /// The words and the bar of a card on the screen, to be changed where they are.
+/// A finger down on a card this long was resting on it, to keep it, and not tapping it.
+const FINGER_RESTS: Duration = Duration::from_millis(600);
+
+/// Whether letting go of a card after `down` is a click on it: a mouse button always is, a finger only if it did not rest.
+fn is_click(finger: bool, down: Duration) -> bool {
+    !finger || down < FINGER_RESTS
+}
+
+/// What holds a pop-up's time while it is under the pointer or pressed.
+#[derive(Clone, Copy)]
+enum Grip {
+    Pointer,
+    Press,
+}
+
+/// Called with the launcher name and the program's name of a card a click brings forward. Returns whether a window of
+/// the program was found and brought forward.
+pub type ProgramHook = Rc<dyn Fn(&str, &str) -> bool>;
+
 struct Live {
     id: u32,
     title: Label,
@@ -387,29 +407,85 @@ impl NotificationsUi {
             card.add_controller(right);
         }
 
-        if n.has_default {
-            let click = GestureClick::new();
-            let (center, id) = (Rc::clone(&self.center), n.id);
-            // a link opened by the keyboard earlier must not swallow this click
-            let used = Rc::clone(&used_link);
-            click.connect_pressed(move |_, _, _, _| used.set(false));
-            click.connect_released(move |gesture, _, x, y| {
-                // a click on a link is the link's alone, and one on the reply box or a setting is theirs
-                let picked = gesture
-                    .widget()
-                    .and_then(|card| card.pick(x, y, gtk4::PickFlags::DEFAULT));
-                let on_own = picked.as_ref().is_some_and(|w| {
-                    w.ancestor(Entry::static_type()).is_some() || w.ancestor(CheckButton::static_type()).is_some()
-                });
-                let on_link = picked
-                    .and_downcast::<Label>()
-                    .is_some_and(|l| l.current_uri().is_some());
-                if !used_link.replace(false) && !on_link && !on_own {
-                    center.invoke(id, "default");
+        // a click or tap on the card (not on a link, a button, the reply box or a switch) does what the program offered,
+        // and brings its window forward. A press holds the card's time like a pointer over it; the shell's own cards
+        // have no program.
+        let click = GestureClick::new();
+        let (own, entry, app) = (n.sender.is_empty(), n.desktop_entry.clone(), n.app.clone());
+        let (id, resident, has_default) = (n.id, n.resident, n.has_default);
+        let used = Rc::clone(&used_link);
+        let (pressed_ui, released_ui, cancel_ui) =
+            (Rc::downgrade(self), Rc::downgrade(self), Rc::downgrade(self));
+        let since = Rc::new(Cell::new(Instant::now()));
+        let down_since = Rc::clone(&since);
+        // a finger "enters" the card under it like a pointer, and nothing ever says that it left: lifting it ends both
+        let touched = Rc::new(Cell::new(false));
+        let (down_touched, cancel_touched) = (Rc::clone(&touched), Rc::clone(&touched));
+        click.connect_pressed(move |gesture, _, _, _| {
+            used.set(false);
+            let finger = gesture.current_event_device().is_some_and(|d| d.source() == gdk::InputSource::Touchscreen);
+            down_touched.set(finger);
+            down_since.set(Instant::now());
+            if let Some(ui) = pressed_ui.upgrade() {
+                ui.rest(id, Grip::Press, true);
+            }
+        });
+        click.connect_cancel(move |_, _| {
+            if let Some(ui) = cancel_ui.upgrade() {
+                ui.lifted(id, cancel_touched.get());
+            }
+        });
+        let center = Rc::clone(&self.center);
+        click.connect_released(move |gesture, _, x, y| {
+            if let Some(ui) = released_ui.upgrade() {
+                ui.lifted(id, touched.get());
+            }
+            // a click on a link is the link's alone, and one on the reply box, a setting or a button is theirs
+            let picked = gesture
+                .widget()
+                .and_then(|card| card.pick(x, y, gtk4::PickFlags::DEFAULT));
+            let on_own = picked.as_ref().is_some_and(|w| {
+                w.ancestor(Entry::static_type()).is_some()
+                    || w.ancestor(CheckButton::static_type()).is_some()
+                    || w.ancestor(Button::static_type()).is_some()
+            });
+            let on_link = picked
+                .and_downcast::<Label>()
+                .is_some_and(|l| l.current_uri().is_some());
+            if used_link.replace(false) || on_link || on_own {
+                return;
+            }
+            let finger = gesture.current_event_device().is_some_and(|d| d.source() == gdk::InputSource::Touchscreen);
+            if !is_click(finger, since.get().elapsed()) {
+                return;
+            }
+            let forwarded = !own
+                && !shell_services::control::locked()
+                && released_ui.upgrade().is_some_and(|ui| ui.bring_forward(&entry, &app));
+            if has_default {
+                center.invoke(id, "default");
+            } else if forwarded && !resident {
+                center.dismiss(id);
+            }
+        });
+        card.add_controller(click);
+
+        // a pointer over the card keeps its time from running; it runs again, from the start, when it leaves
+        let over = EventControllerMotion::new();
+        {
+            let (enter_ui, leave_ui) = (Rc::downgrade(self), Rc::downgrade(self));
+            over.connect_enter(move |_, _, _| {
+                if let Some(ui) = enter_ui.upgrade() {
+                    ui.rest(id, Grip::Pointer, true);
                 }
             });
-            card.add_controller(click);
+            over.connect_leave(move |_| {
+                if let Some(ui) = leave_ui.upgrade() {
+                    ui.rest(id, Grip::Pointer, false);
+                }
+            });
         }
+        card.add_controller(over);
         card
     }
 
@@ -492,6 +568,39 @@ impl NotificationsUi {
         row.append(&send);
         self.event(&format!("notifications:reply-box:{id}"));
         row
+    }
+
+    /// A pointer over a card, or a press on it, holds its time. The time runs again when neither is on it any more.
+    fn rest(self: &Rc<Self>, id: u32, grip: Grip, on: bool) {
+        let changed = {
+            let mut set = match grip {
+                Grip::Pointer => self.pointed.borrow_mut(),
+                Grip::Press => self.pressed.borrow_mut(),
+            };
+            if on { set.insert(id) } else { set.remove(&id) }
+        };
+        if !changed {
+            return;
+        }
+        if on {
+            self.center.hold(id);
+        } else if !self.pointed.borrow().contains(&id) && !self.pressed.borrow().contains(&id) {
+            self.let_go(id);
+        }
+    }
+
+    /// A press on a card ended. After a finger's, the pointer is not on the card either.
+    fn lifted(self: &Rc<Self>, id: u32, finger: bool) {
+        if finger {
+            self.rest(id, Grip::Pointer, false);
+        }
+        self.rest(id, Grip::Press, false);
+    }
+
+    /// Brings the window of the program forward, if the shell found one.
+    fn bring_forward(&self, entry: &str, app: &str) -> bool {
+        let hook = self.on_program.borrow().clone();
+        hook.is_some_and(|hook| hook(entry, app))
     }
 
     fn start_typing(&self, id: u32, sender: &str, text: String) {
@@ -681,6 +790,11 @@ pub struct NotificationsUi {
     closed_groups: RefCell<HashSet<String>>,
     /// Do not disturb at the last look.
     quiet: Cell<bool>,
+    /// Cards under the pointer, and cards a press is on: each holds its time while it is in either.
+    pointed: RefCell<HashSet<u32>>,
+    pressed: RefCell<HashSet<u32>>,
+    /// Brings the window of a card's program forward.
+    on_program: RefCell<Option<ProgramHook>>,
 }
 
 impl NotificationsUi {
@@ -747,6 +861,9 @@ impl NotificationsUi {
             settings_for: Cell::new(None),
             closed_groups: RefCell::default(),
             quiet: Cell::new(false),
+            pointed: RefCell::default(),
+            pressed: RefCell::default(),
+            on_program: RefCell::default(),
         });
 
         let keys = EventControllerKey::new();
@@ -861,6 +978,11 @@ impl NotificationsUi {
         *self.look.borrow_mut() = (look.clone(), *sizes, bar_edge);
         self.drawn.take();
         self.redraw();
+    }
+
+    /// Called when a card is clicked: brings the window of its program forward (see `notifications::window_for`).
+    pub fn set_on_program(&self, hook: ProgramHook) {
+        *self.on_program.borrow_mut() = Some(hook);
     }
 
     pub fn count(&self) -> Rc<Cell<usize>> {
@@ -994,6 +1116,11 @@ impl NotificationsUi {
 
         // the old widgets going away is not the person leaving a box
         self.drawing.set(true);
+        // a card drawn again takes the pointer and the press with it: their holds are let go first, so none sticks
+        let rested: Vec<u32> = self.pointed.take().into_iter().chain(self.pressed.take()).collect();
+        for id in rested {
+            self.let_go(id);
+        }
         clear_children(&self.popup_list);
         clear_children(&self.panel_box);
         self.popup_list.set_spacing(sizes.spacing);
@@ -1236,6 +1363,13 @@ impl NotificationsUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finger_that_rested_on_a_card_did_not_click_it() {
+        assert!(super::is_click(true, Duration::from_millis(100)), "a tap");
+        assert!(!super::is_click(true, Duration::from_secs(11)), "held to keep it, then lifted");
+        assert!(super::is_click(false, Duration::from_secs(11)), "a mouse button is a click however long");
+    }
 
     #[test]
     fn times_read_as_how_long_ago() {

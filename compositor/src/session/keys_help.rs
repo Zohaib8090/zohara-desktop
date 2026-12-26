@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use smithay::{
     backend::input::{ButtonState, InputTime, KeyState},
-    input::keyboard::{FilterResult, Keycode},
+    input::keyboard::{FilterResult, Keycode, Keysym},
     reexports::calloop::timer::{TimeoutAction, Timer},
     utils::{Point, SERIAL_COUNTER},
 };
@@ -48,6 +48,11 @@ impl State {
         let now = self.millis();
         // the key is read with the person's own keymap, not one a virtual keyboard left behind
         self.restore_keymap();
+        // the machine's power button is down for a moment only: slow keys would lose it
+        if self.raw_sym(code) == Keysym::XF86_PowerOff.raw() {
+            self.keyboard_key(code, state, time);
+            return;
+        }
         match state {
             KeyState::Pressed => {
                 let kind = Kind::of(self.raw_sym(code), self.access.mouse_keys);

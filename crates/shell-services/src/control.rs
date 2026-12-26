@@ -19,9 +19,15 @@ fn named(dir: &Path, name: &str, display: &str) -> Option<PathBuf> {
     Some(dir.join(format!("{name}-{display}")))
 }
 
-fn runtime_file(name: &str) -> Option<PathBuf> {
+pub(crate) fn runtime_file(name: &str) -> Option<PathBuf> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")?;
     named(Path::new(&dir), name, &std::env::var("WAYLAND_DISPLAY").ok()?)
+}
+
+/// The programs reading the screen, one name a line, as the compositor last wrote them. None when there is no compositor
+/// to say so.
+pub fn screen_readers() -> Option<String> {
+    std::fs::read_to_string(runtime_file("zohara-screen-readers")?).ok()
 }
 
 /// Whether the night light is on, as the compositor last wrote it. None when there is no compositor to say so.
@@ -63,6 +69,52 @@ pub fn set_tablet(on: bool) -> bool {
     send(if on { "tablet on" } else { "tablet off" })
 }
 
+/// The rotation lock, and whether a sensor turns the screen, as the compositor last wrote them. None when there is no
+/// compositor to say so.
+pub fn rotation() -> Option<Rotation> {
+    Some(parse_rotation(&std::fs::read_to_string(runtime_file("zohara-rotation")?).ok()?))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rotation {
+    pub locked: bool,
+    pub sensor: bool,
+}
+
+/// The file's lines: `locked yes` and `sensor yes`. Anything else is unlocked and no sensor.
+pub fn parse_rotation(text: &str) -> Rotation {
+    let says = |line: &str| text.lines().any(|l| l.trim() == line);
+    Rotation { locked: says("locked yes"), sensor: says("sensor yes") }
+}
+
+/// Asks the compositor to keep the screen's turn while the laptop turns, or to follow it again. False when it cannot be told.
+pub fn set_rotation_lock(on: bool) -> bool {
+    send(if on { "rotation-lock on" } else { "rotation-lock off" })
+}
+
+/// The touch screen, as the compositor last wrote it: on or off for the session, and whether there is one. None when
+/// there is no compositor to say so.
+pub fn touchscreen() -> Option<TouchScreen> {
+    Some(parse_touchscreen(&std::fs::read_to_string(runtime_file("zohara-touchscreen")?).ok()?))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TouchScreen {
+    pub on: bool,
+    pub present: bool,
+}
+
+/// The file's lines: `on yes` and `present yes`. Anything else is off and no touch screen.
+pub fn parse_touchscreen(text: &str) -> TouchScreen {
+    let says = |line: &str| text.lines().any(|l| l.trim() == line);
+    TouchScreen { on: says("on yes"), present: says("present yes") }
+}
+
+/// Asks the compositor to turn the touch screen on or off for this session. False when it cannot be told.
+pub fn set_touchscreen(on: bool) -> bool {
+    send(if on { "touchscreen on" } else { "touchscreen off" })
+}
+
 /// The keyboard layout in use, as the compositor last wrote it. None when there is no compositor to say so.
 pub fn keyboard_layout() -> Option<KeyboardLayout> {
     parse_layout(&std::fs::read_to_string(runtime_file("zohara-layout")?).ok()?)
@@ -96,13 +148,15 @@ pub fn parse_code(text: &str) -> Option<(String, String)> {
 
 #[cfg(test)]
 mod tablet_tests {
-    use super::{Tablet, parse_tablet};
+    use super::{Rotation, Tablet, parse_rotation, parse_tablet};
 
     #[test]
     fn the_two_facts_are_read() {
         assert_eq!(parse_tablet("tablet on\ntouch no\n"), Tablet { on: true, touch: false });
         assert_eq!(parse_tablet("tablet off\ntouch yes\n"), Tablet { on: false, touch: true });
         assert_eq!(parse_tablet("tablet onwards\n"), Tablet::default());
+        assert_eq!(parse_rotation("locked yes\nsensor yes\n"), Rotation { locked: true, sensor: true });
+        assert_eq!(parse_rotation("locked yes please\n"), Rotation::default());
     }
 }
 
@@ -170,6 +224,27 @@ pub fn parse_on_off(text: &str) -> Option<bool> {
     }
 }
 
+/// The light set in software where there is no backlight, as the compositor last wrote it (20 to 100 percent). None when
+/// there is no compositor to say so.
+pub fn screen_dim_percent() -> Option<u8> {
+    parse_screen_dim(&std::fs::read_to_string(runtime_file("zohara-screen-dim")?).ok()?)
+}
+
+/// The file's text: a number from 20 to 100.
+pub fn parse_screen_dim(text: &str) -> Option<u8> {
+    text.trim().parse::<u8>().ok().filter(|n| (20..=100).contains(n))
+}
+
+/// Asks the compositor for the light in software: `up`, `down`, or a percent from 20 to 100. False when it cannot be told.
+pub fn screen_dim(word: &str) -> bool {
+    send(&format!("screen-dim {word}"))
+}
+
+/// The light after one brightness key, as the compositor makes it (`dim::next`): a step of 10, from 20 to 100.
+pub fn screen_dim_step(now: u8, up: bool) -> u8 {
+    if up { now.saturating_add(10).min(100) } else { now.saturating_sub(10).max(20) }
+}
+
 /// Asks the compositor to set the night light (`Some`), or to toggle it (`None`). False when it cannot be told.
 pub fn set_night_light(on: Option<bool>) -> bool {
     let word = match on {
@@ -216,6 +291,11 @@ pub fn screenshot_area() -> bool {
     send("screenshot-area")
 }
 
+/// Asks the compositor to open the colour picker (`zohara-shell --pick-colour`). False when it cannot be told.
+pub fn pick_colour() -> bool {
+    send("pick-colour")
+}
+
 /// Asks the compositor for a picture of the screen after this many seconds (0, 3 or 10). It takes this from the shell it
 /// started and from nothing else. False when it cannot be told.
 pub fn screenshot_after(seconds: u8) -> bool {
@@ -231,6 +311,11 @@ pub fn share_answer(serial: u64, chosen: Option<&shell_model::share::Source>) ->
 /// Asks the compositor to minimise every window, or to bring them back (what Super+D does). False when it cannot be told.
 pub fn show_desktop() -> bool {
     send("show-desktop toggle")
+}
+
+/// Opens or closes the window overview, as Super+W does (the taskbar's Task View button). False when it cannot be told.
+pub fn overview_toggle() -> bool {
+    send("overview toggle")
 }
 
 /// Peeks at the window with this capture identifier (the others are seen through), or stops with `None`: the taskbar's
@@ -588,5 +673,41 @@ mod tests {
         assert_eq!(parse_attention(&many).len(), MOST_ATTENTION);
         let long = format!("a\t{}\n", "x".repeat(MOST_NAME * 2));
         assert_eq!(parse_attention(&long)[0].1.chars().count(), MOST_NAME);
+    }
+}
+
+#[cfg(test)]
+mod screen_dim_tests {
+    use super::{parse_screen_dim, screen_dim_step};
+
+    #[test]
+    fn the_software_light_file_says_a_percent_from_20_to_100() {
+        assert_eq!(parse_screen_dim("55\n"), Some(55));
+        assert_eq!(parse_screen_dim("100"), Some(100));
+        assert_eq!(parse_screen_dim("20"), Some(20));
+        assert_eq!(parse_screen_dim("19"), None);
+        assert_eq!(parse_screen_dim("101"), None);
+        assert_eq!(parse_screen_dim("dark"), None);
+    }
+
+    #[test]
+    fn a_brightness_key_moves_the_predicted_light_by_ten_within_the_range() {
+        assert_eq!(screen_dim_step(100, true), 100);
+        assert_eq!(screen_dim_step(100, false), 90);
+        assert_eq!(screen_dim_step(25, false), 20);
+        assert_eq!(screen_dim_step(95, true), 100);
+    }
+}
+
+#[cfg(test)]
+mod touchscreen_tests {
+    use super::{TouchScreen, parse_touchscreen};
+
+    #[test]
+    fn the_touch_screen_facts_are_read() {
+        assert_eq!(parse_touchscreen("on yes\npresent yes\n"), TouchScreen { on: true, present: true });
+        assert_eq!(parse_touchscreen("on no\npresent yes\n"), TouchScreen { on: false, present: true });
+        assert_eq!(parse_touchscreen("on yes please\n"), TouchScreen::default());
+        assert_eq!(parse_touchscreen(""), TouchScreen::default());
     }
 }

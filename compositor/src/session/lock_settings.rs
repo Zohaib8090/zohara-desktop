@@ -51,11 +51,13 @@ pub struct LockSettings {
     pub message: String,
     /// The desktop's wallpaper as the settings name it (a path or a `file:` address). Empty: none.
     pub wallpaper: String,
+    /// The eye button beside the typed password: held, it shows the characters.
+    pub reveal: bool,
 }
 
 impl Default for LockSettings {
     fn default() -> Self {
-        Self { power: true, media: Media::Controls, animations: true, notifications: "count".into(), message: String::new(), wallpaper: String::new() }
+        Self { power: true, media: Media::Controls, animations: true, notifications: "count".into(), message: String::new(), wallpaper: String::new(), reveal: false }
     }
 }
 
@@ -79,13 +81,14 @@ impl LockSettings {
     pub fn render(&self) -> String {
         let on = |b: bool| if b { "on" } else { "off" };
         format!(
-            "power {}\nmedia {}\nanimations {}\nnotifications {}\nmessage {}\nwallpaper {}\n",
+            "power {}\nmedia {}\nanimations {}\nnotifications {}\nmessage {}\nwallpaper {}\nreveal {}\n",
             on(self.power),
             self.media.word(),
             on(self.animations),
             one_line(&self.notifications, 16),
             one_line(&self.message, MOST_MESSAGE),
             usable_path(&self.wallpaper),
+            on(self.reveal),
         )
     }
 
@@ -100,6 +103,7 @@ impl LockSettings {
                 "notifications" => out.notifications = one_line(value, 16),
                 "message" => out.message = one_line(value, MOST_MESSAGE),
                 "wallpaper" => out.wallpaper = usable_path(value).to_owned(),
+                "reveal" => out.reveal = value == "on",
                 _ => {}
             }
         }
@@ -120,11 +124,18 @@ mod tests {
             notifications: "programs".into(),
             message: "If found, ring 123".into(),
             wallpaper: "file:///home/a/My%20Picture.png".into(),
+            reveal: true,
         };
         assert_eq!(LockSettings::parse(&set.render()), set);
         assert_eq!(LockSettings::parse(&LockSettings::default().render()), LockSettings::default());
         assert_eq!(LockSettings::parse(""), LockSettings::default());
         assert_eq!(LockSettings::parse("junk\nmedia loud\npower maybe\n"), LockSettings::default());
+        // the eye: 'reveal off' round trips, and only 'on' turns it on
+        let off = LockSettings { reveal: false, ..LockSettings::default() };
+        assert!(off.render().contains("\nreveal off\n"));
+        assert_eq!(LockSettings::parse(&off.render()), off);
+        assert!(LockSettings::parse("reveal yes\n").reveal == false);
+        assert!(LockSettings::parse("reveal on\n").reveal);
     }
 
     #[test]

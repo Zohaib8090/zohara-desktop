@@ -199,6 +199,11 @@ pub struct Share {
 }
 
 impl Share {
+    /// Whether something is shared now.
+    pub fn running(&self) -> bool {
+        !self.live.is_empty()
+    }
+
     /// `portal_there`: the portal program and its settings are installed.
     pub fn new(wanted: bool, portal_there: bool) -> Self {
         if wanted && !portal_there {

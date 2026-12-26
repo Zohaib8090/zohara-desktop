@@ -193,6 +193,7 @@ impl State {
             self.cursor_status = CursorImageStatus::Named(CursorIcon::Crosshair);
         }
         self.window_menu_motion(location);
+        self.desktop_menu_motion(location);
         self.maximise_hover();
         self.layout_motion(location);
     }
@@ -205,24 +206,38 @@ impl State {
         let Some(spot) = self.corner_watch.enter(crate::corners::spot_at(at, &screens)) else { return };
         let grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
         let full = self.space.outputs().any(|o| self.fullscreen_on(o).is_some());
-        let panel = self.pick.is_some() || self.switcher.is_some() || self.overview.is_some() || self.displays.is_some() || self.layouts.is_some();
+        let panel = self.choosing() || self.switcher.is_some() || self.overview.is_some() || self.displays.is_some() || self.layouts.is_some();
         if self.lock.locked || self.buttons_down > 0 || grabbed || full || panel || self.pointer_held() {
             return;
         }
         if let Some(action) = self.config.corners.get(spot).action() {
             self.end_key_move(true);
             self.close_window_menu();
+            self.close_desktop_menu();
             self.act(action);
         }
     }
 
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        // a touch screen switched off: its touches are dropped before anything hears of them, so they wake nothing and
+        // do not count as a finger for the on-screen keyboard (the device is disabled too, where it can be)
+        if self.touch.off
+            && matches!(
+                event,
+                InputEvent::TouchDown { .. } | InputEvent::TouchMotion { .. } | InputEvent::TouchUp { .. } | InputEvent::TouchFrame { .. } | InputEvent::TouchCancel { .. }
+            )
+        {
+            return;
+        }
         self.note_input(&event);
         if !matches!(event, InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. } | InputEvent::SwitchToggle { .. }) {
             self.someone_is_here();
         }
         // a press ends a peek, also when the shell that asked for it is gone
-        if matches!(event, InputEvent::Keyboard { .. } | InputEvent::PointerButton { .. } | InputEvent::TouchDown { .. }) {
+        // the switcher's own peek stays while its keys are used: it ends it itself, when the choice moves or it closes
+        if matches!(event, InputEvent::Keyboard { .. } | InputEvent::PointerButton { .. } | InputEvent::TouchDown { .. })
+            && self.switcher.as_ref().is_none_or(|s| s.peeked().is_none())
+        {
             self.peek = None;
         }
         if matches!(
@@ -260,9 +275,8 @@ impl State {
                 self.pointer_moved_to(to, event.time());
                 self.corner_motion(self.pointer_location);
                 self.hover_motion();
-                if self.pick.is_some() {
-                    self.pick_move(self.pointer_location, None);
-                    self.cursor_status = CursorImageStatus::Named(CursorIcon::Crosshair);
+                if self.choosing() {
+                    self.chooser_motion();
                 }
             }
             InputEvent::PointerButton { event } => self.pointer_button(event.button_code(), event.state(), event.time()),
@@ -271,6 +285,11 @@ impl State {
                 self.locate.ctrl.spoil();
                 self.keys_used();
                 let source = event.source();
+                // Super+Ctrl and the wheel: how much of the window under the pointer is seen through
+                let notches = event.amount_v120(Axis::Vertical).map_or_else(|| event.amount(Axis::Vertical).unwrap_or(0.0) / 15.0, |v| v / 120.0);
+                if self.opacity_wheel(notches) {
+                    return;
+                }
                 // a finger on a touchpad scrolls with the touchpad's speed, a wheel or a mouse with the mouse's
                 let speed = if source == AxisSource::Finger { self.config.touchpad.scroll_speed } else { self.config.mouse.scroll_speed };
                 let amount = |axis| event.amount(axis).unwrap_or_else(|| event.amount_v120(axis).unwrap_or(0.0) * 15.0 / 120.0);
@@ -306,7 +325,8 @@ impl State {
                 if self.edge_touch_motion(event.slot(), location, Event::time(&event)) {
                     return;
                 }
-                if self.pick.is_some() {
+                if self.choosing() {
+                    self.colour_move(location, Some(event.slot()));
                     self.pick_move(location, Some(event.slot()));
                     return;
                 }
@@ -322,18 +342,28 @@ impl State {
                 touch.frame(self);
                 self.frame_motion(Some(event.slot()), location);
                 self.window_menu_motion(location);
+                self.desktop_menu_motion(location);
+                self.desktop_hold_motion(event.slot(), location);
             }
             InputEvent::TouchUp { event } => {
                 if self.edge_touch_up(event.slot()) {
                     return;
                 }
-                if self.pick.is_some() {
+                if self.choosing() {
+                    self.colour_release(Some(event.slot()));
                     self.pick_done(Some(event.slot()));
                     return;
+                }
+                // a tap on the ground with every window minimised brings one back now: it did not when the finger landed
+                if let Some(at) = self.desktop_hold_end(event.slot()) {
+                    if self.space.elements().next().is_none() {
+                        self.focus_at(at);
+                    }
                 }
                 if let Some(at) = self.fingers.iter().find(|(slot, _)| *slot == event.slot()).map(|f| f.1) {
                     self.frame_release(Some(event.slot()), at);
                     self.window_menu_release(at, Some(event.slot()));
+                    self.desktop_menu_release(at, Some(event.slot()));
                 }
                 self.fingers.retain(|(slot, _)| *slot != event.slot());
                 let touch = self.seat.get_touch().unwrap();
@@ -346,6 +376,11 @@ impl State {
             }
             InputEvent::TouchCancel { .. } => {
                 self.gesture.edge = None;
+                // the colour picker was following the finger: it closes, and nothing is taken
+                if self.colour_picker.as_ref().is_some_and(|p| p.finger.is_some()) {
+                    self.end_colour_pick();
+                }
+                self.pick_cancel_touch();
                 self.cancel_touches();
             }
             InputEvent::TouchFrame { .. } => {
@@ -463,6 +498,12 @@ impl State {
             let sym = handle.modified_sym();
             // the letter on the key without Shift or Caps Lock
             let plain = handle.raw_latin_sym_or_raw_current_sym().unwrap_or(sym);
+            // the machine's power button, before every panel, chooser and program that takes keys, and whatever modifiers
+            // are held: logind is held off for it, so a press that got lost here would do nothing at all
+            if plain == Keysym::XF86_PowerOff && state.config.action_for(&ModifiersState::default(), plain) == Some(Action::PowerButton) {
+                state.suppressed_keys.insert(code);
+                return FilterResult::Intercept(Shortcut::Do(Action::PowerButton));
+            }
             // a window picked for force close: Escape gives the pick up, and that key goes no further
             if state.close_pick && !state.lock.locked && sym == Keysym::Escape {
                 state.end_close_pick();
@@ -496,16 +537,22 @@ impl State {
                 }
                 return FilterResult::Forward;
             }
-            // while a part of the screen is being chosen nothing is typed; Escape gives up
-            if state.pick.is_some() && !sym.is_modifier_key() {
-                if sym == Keysym::Escape {
-                    state.end_pick();
+            // while something is being chosen for a picture nothing is typed. While its delay counts the programs have the
+            // keys again, and only Escape is ours: it stops the count. The key that locks, the console keys and Ctrl+Alt
+            // stay what they are: a chooser left open must not stop the screen from being locked
+            let counting_stopped = sym == Keysym::Escape && state.pick.as_ref().is_some_and(|p| p.counting());
+            if (state.choosing() && !sym.is_modifier_key() && !kept) || counting_stopped {
+                match sym {
+                    _ if state.colour_picker.is_none() => state.pick_key(sym, mods.shift, mods.ctrl),
+                    Keysym::Escape => state.end_colour_pick(),
+                    Keysym::Return | Keysym::KP_Enter => state.colour_take(),
+                    _ => {}
                 }
                 state.suppressed_keys.insert(code);
                 return FilterResult::Intercept(Shortcut::Nothing);
             }
             // an open window menu takes the keys meant for programs
-            if let Some(key) = state.window_menu.is_some().then(|| crate::frame::MenuKey::of(sym)).flatten() {
+            if let Some(key) = (state.window_menu.is_some() || state.desktop_menu.open.is_some()).then(|| crate::frame::MenuKey::of(sym)).flatten() {
                 if !mods.ctrl && !mods.alt && !mods.logo {
                     state.suppressed_keys.insert(code);
                     return FilterResult::Intercept(Shortcut::Menu(key));
@@ -617,7 +664,7 @@ impl State {
                     FilterResult::Intercept(action)
                 }
                 // other keys are not typed into the window behind a menu (modifiers are no harm)
-                None if (state.window_menu.is_some() || state.key_move.is_some()) && !sym.is_modifier_key() => {
+                None if (state.window_menu.is_some() || state.desktop_menu.open.is_some() || state.key_move.is_some()) && !sym.is_modifier_key() => {
                     state.suppressed_keys.insert(code);
                     FilterResult::Intercept(Shortcut::Nothing)
                 }
@@ -643,6 +690,7 @@ impl State {
         }
         if super_alone {
             self.close_snap_assist();
+            self.close_desktop_menu();
             self.act(Action::StartMenu);
         }
         if switched {
@@ -671,12 +719,18 @@ impl State {
                 if !action.view_only() {
                     self.end_key_move(true);
                 }
-                let had_menu = !action.view_only() && self.close_window_menu();
+                let had_menu = !action.view_only() && (self.close_window_menu() | self.close_desktop_menu());
                 if !(had_menu && action == Action::WindowMenu) {
                     self.act(action);
                 }
             }
-            Some(Shortcut::Menu(key)) => self.window_menu_key(key),
+            Some(Shortcut::Menu(key)) => {
+                if self.desktop_menu.open.is_some() {
+                    self.desktop_menu_key(key);
+                } else {
+                    self.window_menu_key(key);
+                }
+            }
             Some(Shortcut::Arrange(key)) => self.key_move_key(key),
             Some(Shortcut::Open(held, backward)) => {
                 self.close_overview();
@@ -705,9 +759,33 @@ impl State {
         self.pointer_moved_to(to, time);
         self.corner_motion(self.pointer_location);
         self.hover_motion();
-        if self.pick.is_some() {
+        if self.choosing() {
+            self.chooser_motion();
+        }
+    }
+
+    /// The wheel turned `notches` with Super and Ctrl held over a window: it is seen through more, or less, never under a
+    /// fifth. True when the scroll was for this, and no program gets it.
+    fn opacity_wheel(&mut self, notches: f64) -> bool {
+        let held = self.seat.get_keyboard().map(|k| k.modifier_state()).is_some_and(|m| m.logo && m.ctrl && !m.alt && !m.shift);
+        if !held || self.lock.locked || self.choosing() || self.overview.is_some() || self.shortcuts_inhibited() {
+            return false;
+        }
+        // a full-screen window is drawn solid whatever it is set to: the scroll is left to it
+        let Some(window) = self.window_at(self.pointer_location).filter(|w| windows::mode(w) != windows::Mode::Fullscreen) else { return false };
+        if notches != 0.0 {
+            windows::set_opacity(&window, windows::wheeled(windows::opacity_of(&window), notches));
+        }
+        true
+    }
+
+    /// The pointer moved while the chooser or the colour picker is open.
+    fn chooser_motion(&mut self) {
+        if self.colour_picker.is_some() {
+            self.colour_move(self.pointer_location, None);
+        } else {
             self.pick_move(self.pointer_location, None);
-            self.cursor_status = CursorImageStatus::Named(CursorIcon::Crosshair);
+            self.pick_cursor();
         }
     }
 
@@ -751,12 +829,29 @@ impl State {
             return;
         }
         // choosing a part of the screen: the buttons are for that and reach no program
-        if self.pick.is_some() {
+        if self.colour_picker.is_some() {
+            match (button_state, code) {
+                (ButtonState::Pressed, BTN_LEFT) => self.colour_press(self.pointer_location, None),
+                (ButtonState::Pressed, _) => self.end_colour_pick(),
+                (ButtonState::Released, BTN_LEFT) => self.colour_release(None),
+                _ => {}
+            }
+            return;
+        }
+        if self.choosing() {
             match (button_state, code) {
                 (ButtonState::Pressed, BTN_LEFT) => self.pick_begin(self.pointer_location, None),
                 (ButtonState::Pressed, _) => self.end_pick(),
                 (ButtonState::Released, BTN_LEFT) => self.pick_done(None),
                 _ => {}
+            }
+            return;
+        }
+        // the desktop menu takes the presses on it; a press elsewhere closes it and goes no further
+        if button_state == ButtonState::Pressed && self.desktop_menu.open.is_some() {
+            if !self.desktop_menu_press(self.pointer_location, None) {
+                self.close_desktop_menu();
+                self.swallowed_button = Some(code);
             }
             return;
         }
@@ -780,9 +875,13 @@ impl State {
             if !in_menu && self.menu_is_left(at) {
                 self.dismiss_popups();
             }
-            // the right button on empty ground only opens the desktop's menu: it brings no minimised window back
-            if !in_menu && !pointer.is_grabbed() && !(code == BTN_RIGHT && self.ground_at(at)) {
-                self.focus_at(at);
+            if !in_menu && !pointer.is_grabbed() {
+                // with everything minimised a press on empty ground brings a window back, over the place where the
+                // desktop menu is asked for: a right press for the menu does not
+                let for_menu = code == BTN_RIGHT && self.config.windows.desktop_menu() && self.space.elements().next().is_none() && self.hit(at).is_none();
+                if !for_menu {
+                    self.focus_at(at);
+                }
                 let logo = self.seat.get_keyboard().is_some_and(|k| k.modifier_state().logo);
                 if code == BTN_LEFT && !logo {
                     if let Some((window, part)) = self.frame_at(at) {
@@ -802,15 +901,18 @@ impl State {
             .then(|| self.title_at(self.pointer_location))
             .flatten()
             .filter(|_| stretch.is_none());
-        // and on empty ground the desktop's
-        let ground = button_state == ButtonState::Pressed && code == BTN_RIGHT && !held && !in_menu && !pointer.is_grabbed() && self.ground_at(self.pointer_location);
+        // a right button on bare wallpaper: its release opens the desktop menu
+        if code == BTN_RIGHT && button_state == ButtonState::Pressed {
+            self.desktop_menu_right_down(self.pointer_location, pointer.is_grabbed() || held);
+        }
         self.tell_modifiers();
         pointer.button(self, &ButtonEvent { button: code, state: button_state, serial, time: time });
         pointer.frame(self);
         if let Some(window) = open {
             self.open_window_menu(window, self.pointer_location);
-        } else if ground {
-            self.open_ground_menu(self.pointer_location);
+        }
+        if button_state == ButtonState::Released && code == BTN_RIGHT {
+            self.desktop_menu_right_up(self.pointer_location);
         }
         if let Some(window) = stretch {
             let axis = if code == BTN_MIDDLE { Stretch::Vertical } else { Stretch::Horizontal };
@@ -818,6 +920,7 @@ impl State {
         }
         if button_state == ButtonState::Released {
             self.window_menu_release(self.pointer_location, None);
+            self.desktop_menu_release(self.pointer_location, None);
             if code == BTN_LEFT {
                 self.frame_release(None, self.pointer_location);
                 self.frame_cursor();
@@ -832,7 +935,11 @@ impl State {
         if std::env::var_os("ZOHARA_DEBUG").is_some() && !self.text_input.secret() {
             eprintln!("zohara-session: touch down at {location:?} (desktop {:?})", self.bounds());
         }
-        if self.pick.is_some() {
+        if self.colour_picker.is_some() {
+            self.colour_press(location, Some(slot));
+            return;
+        }
+        if self.choosing() {
             self.pick_begin(location, Some(slot));
             return;
         }
@@ -871,11 +978,30 @@ impl State {
         if first && self.popup_grab.is_some() && !self.surface_under(location).is_some_and(|(s, _)| self.in_popup(&s) || self.on_keyboard(&s)) {
             self.dismiss_popups();
         }
+        // the desktop menu takes the finger on it; a finger elsewhere closes it and goes no further
+        if self.desktop_menu.open.is_some() {
+            if !self.desktop_menu_press(location, Some(slot)) {
+                self.close_desktop_menu();
+                return;
+            }
+            in_menu = true;
+        }
         let under = self.surface_under(location);
+        // one finger alone on bare wallpaper may hold the desktop menu open; a second finger cancels that
+        let mut holding = false;
+        if !self.fingers.is_empty() {
+            self.desktop_hold_cancel();
+        } else if !in_menu && !self.lock.locked && self.config.windows.desktop_menu() && self.hit(location).is_none() {
+            self.desktop_hold_start(slot, location);
+            holding = true;
+        }
         self.fingers.retain(|(s, _)| *s != slot);
         self.fingers.push((slot, location));
         // only the first finger moves the focus: later ones belong to the same gesture
-        if first && !in_menu && !self.seat.get_keyboard().unwrap().is_grabbed() {
+        // (with every window minimised the ground brings one back, over the menu being asked for: only a tap does that,
+        // when it lifts)
+        let waits = holding && self.space.elements().next().is_none();
+        if first && !in_menu && !waits && !self.seat.get_keyboard().unwrap().is_grabbed() {
             self.focus_at(location);
         }
         let touch = self.seat.get_touch().unwrap();
@@ -884,8 +1010,6 @@ impl State {
         if first && !in_menu {
             if let Some((window, part)) = self.frame_at(location) {
                 self.frame_press(window, part, location, Some(slot));
-            } else if self.ground_at(location) {
-                self.wait_for_ground_menu(slot, location);
             }
         }
     }
@@ -962,6 +1086,8 @@ impl State {
             Action::TouchpadToggle => self.set_touchpad_off(!self.touchpad_off),
             Action::TouchpadOn => self.set_touchpad_off(false),
             Action::TouchpadOff => self.set_touchpad_off(true),
+            Action::TouchscreenToggle => self.set_touchscreen(None),
+            Action::RotationLock => self.set_rotation_lock(None),
             Action::NextLayout => self.next_layout(),
             Action::WindowMenu => self.window_menu_by_key(),
             // the shell's own start menu, asked through its socket
@@ -971,11 +1097,11 @@ impl State {
             Action::Accessibility => self.spawn("exec zohara-shell --toggle accessibility"),
             Action::Taskbar(n) => self.spawn(&format!("exec zohara-shell --taskbar {}", n + 1)),
             Action::PowerMenu => self.spawn("exec zohara-shell --toggle power-menu"),
+            Action::PowerButton => self.power_button(),
             Action::Notifications => self.spawn("exec zohara-shell --toggle notifications"),
             Action::Clipboard => self.spawn("exec zohara-shell --toggle clipboard"),
             Action::Emoji => self.spawn("exec zohara-shell --toggle emoji"),
             Action::Shortcuts => self.spawn("exec zohara-shell --toggle shortcuts"),
-            Action::Drives => self.spawn("exec zohara-shell --toggle drives"),
             Action::Wallpaper => self.spawn("exec zohara-shell --wallpaper"),
             Action::Displays => self.open_displays(),
             Action::SnapLayouts => self.snap_layouts_by_key(),
@@ -1014,6 +1140,7 @@ impl State {
                 }
             }
             Action::ScreenshotArea => self.start_pick(),
+            Action::PickColour => self.start_colour_pick(),
             Action::ScreenshotWindow => self.screenshot_window(),
             Action::Screenshot => self.take_screenshot(&crate::shots::Shot::Screen),
             Action::Close
@@ -1045,6 +1172,7 @@ impl State {
     /// Takes every finger back: programs are told their touches did not count.
     pub fn cancel_touches(&mut self) {
         self.frames.let_go_of_fingers();
+        self.desktop_hold_cancel();
         let fingers = std::mem::take(&mut self.fingers);
         let touch = self.seat.get_touch().unwrap();
         // Smithay cancels only fingers with something not yet sent, so each is given a movement to where it is

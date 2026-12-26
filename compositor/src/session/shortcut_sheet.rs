@@ -24,8 +24,8 @@ const SHEET: &[(&str, &[(&str, &str)])] = &[
         ("emoji", "Emoji"),
         ("displays", "Displays"),
         ("wallpaper", "Change the wallpaper"),
-        ("drives", "USB drives"),
         ("power-menu", "Power menu"),
+        ("power-button", "Power button"),
         ("lock", "Lock the screen"),
         ("shortcuts", "This list"),
     ]),
@@ -65,6 +65,7 @@ const SHEET: &[(&str, &[(&str, &str)])] = &[
         ("screenshot", "The whole screen"),
         ("screenshot-area", "A part of the screen"),
         ("screenshot-window", "The window in use"),
+        ("pick-colour", "Copy a colour from the screen"),
     ]),
     ("Seeing and typing", &[
         ("magnify-in", "Magnifier: larger"),
@@ -94,6 +95,8 @@ const SHEET: &[(&str, &[(&str, &str)])] = &[
         ("touchpad-toggle", "Touchpad off or on"),
         ("touchpad-on", "Touchpad on"),
         ("touchpad-off", "Touchpad off"),
+        ("touchscreen-toggle", "Touch screen off or on"),
+        ("rotation-lock", "Keep the screen as it is turned, or let it turn"),
     ]),
 ];
 
@@ -274,7 +277,7 @@ mod tests {
         assert_eq!(keys(&rows, "Terminal"), ["Super+T"]);
         assert!(keys(&rows, "Close").is_empty());
         assert_eq!(keys(&rows, "Change the wallpaper"), ["Super+Alt+W"]);
-        assert!(keys(&rows, "USB drives").is_empty(), "no usual keys");
+        assert!(keys(&rows, "Touch screen off or on").is_empty(), "no usual keys");
     }
 
     #[test]

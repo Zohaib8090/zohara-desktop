@@ -3,7 +3,7 @@
 # sharing: on
 # Sharing one window: it is shared alone, also when it is covered or minimised, the pictures take a new size after the
 # window did, and closing it ends the share. The window is ONE or TWO, the last tile of the picker.
-# Needs in the VM what test 140 needs. NOT RUN YET (25 Dec 2026).
+# Needs in the VM what test 161 needs. NOT RUN YET (25 Dec 2026).
 import re
 BUS = ENV + " export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; "
 events = lambda: sh("cat /tmp/wmtest/events.log").splitlines()
@@ -35,7 +35,7 @@ def moving(seconds=4):
 stop = lambda: sh("pkill -f \"[s]harer.py\"; true")
 
 try:
-    check("the picker comes up", share(2), said()); nap(2); shot("1410-picker")
+    check("the picker comes up", share(2), said()); nap(2); shot("1620-picker")
     done, what = pick(["shift", "tab"], ["ret"])
     # from Cancel, Shift+Tab is the last tile; Enter takes it. Tab goes on to Cancel, and again to Share
     done, what = pick(["tab"], ["tab"], ["ret"])

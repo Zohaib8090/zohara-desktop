@@ -11,7 +11,7 @@ FILE = '$XDG_RUNTIME_DIR/zohara-layout-$WAYLAND_DISPLAY'
 cfg = '~/.config/zohara/compositor.toml'
 BAR_Y = 776
 # left of the clock, a few pixels at a time
-SCAN = range(1200, 1150, -8)
+SCAN = range(1180, 1130, -8)
 layout_text = lambda: sh(ENV + f' cat {FILE} 2>/dev/null')
 def layout():
     lines = layout_text().splitlines()

@@ -87,7 +87,15 @@ where
             out.push(Elements::Solid(solid_bar(bar, down, scale, alpha)));
         }
     }
-    for (from_front, window) in state.space.elements().rev().enumerate() {
+    // the window the switcher peeks at is drawn in front of the others, for its picture only: the stacking is the same
+    let mut order: Vec<&smithay::desktop::Window> = state.space.elements().rev().collect();
+    if let Some(peeked) = state.switcher.as_ref().and_then(|s| s.peeked()) {
+        if let Some(i) = order.iter().position(|w| *w == peeked) {
+            let front = order.remove(i);
+            order.insert(0, front);
+        }
+    }
+    for (from_front, window) in order.into_iter().enumerate() {
         let Some(at) = state.space.element_location(window) else { continue };
         let Some(mut look) = state.window_look(window, screen.area) else { continue };
         // while a thumbnail is peeked at, the other windows are seen through
@@ -100,8 +108,9 @@ where
         }
         look.alpha *= windows::opacity_of(window);
         let at = at - window.geometry().loc - screen.area.loc + Point::from((look.across, look.down));
-        // a parent with a modal dialog open over it is dimmed behind the dialog (`dim_parent`); its frame is dimmed in frame/picture.rs
-        if size.w > 0 && size.h > 0 && state.dims_parent(window) {
+        // a parent behind its modal dialog (`dim_parent`) or a window not in use (`dim_inactive`) is dimmed; its frame is
+        // dimmed in frame/picture.rs
+        if size.w > 0 && size.h > 0 && state.dims(window) {
             let body = Rectangle::new(at + window.geometry().loc, size).to_physical_precise_round(scale);
             // the bottom corners of a window we frame are round (`push_window`), and the dim follows them
             let inner = state.frame_of(window).map_or(0, |layout| state.corner_radius(window, &layout) - layout.border);
@@ -145,7 +154,7 @@ where
 }
 
 /// A window that is not in the space (of the desktop coming in, or of one sliding away), with its frame as at rest.
-fn push_away<R>(renderer: &mut R, state: &State, window: &Window, screen: &Screen, at: Point<i32, Logical>, look: animation::Look, out: &mut Drawn<R>)
+pub(super) fn push_away<R>(renderer: &mut R, state: &State, window: &Window, screen: &Screen, at: Point<i32, Logical>, look: animation::Look, out: &mut Drawn<R>)
 where
     R: crate::render::rounded::Shade + ImportAll + ImportMem,
     R::TextureId: Clone + Send + 'static,

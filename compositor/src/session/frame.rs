@@ -31,14 +31,16 @@ use crate::{
 };
 
 pub mod buttons;
+mod desktop_menu;
 mod displays;
-mod ground_menu;
 mod menu;
 mod overview;
 pub mod layouts;
 mod picture;
 pub mod size_label;
 mod switcher;
+mod switcher_grid;
+pub use desktop_menu::{DesktopMenus, draw as draw_desktop_menu};
 pub use displays::{DisplayPanel, draw as draw_displays};
 pub use layouts::{Picker, Strip, draw as draw_layouts};
 pub use menu::{MenuKey, WindowMenu, draw as draw_menu};
@@ -235,6 +237,16 @@ impl Layout {
             resizable,
             spacing: metrics.spacing,
         })
+    }
+
+    /// All that is drawn of the window: its content, title bar and border. The room beside it where an edge can be
+    /// taken is not.
+    pub fn outer(&self) -> Rectangle<i32, Logical> {
+        let b = self.border;
+        Rectangle::new(
+            (self.title.loc.x - b, self.title.loc.y - b).into(),
+            (self.title.size.w + 2 * b, self.title.size.h + self.client.size.h + 2 * b).into(),
+        )
     }
 
     /// Which piece is at `pos`; nothing inside the window itself.
@@ -685,6 +697,17 @@ mod tests {
         let mut found: Vec<_> = layout.buttons.iter().map(|(b, a)| (a.loc.x, b.name)).collect();
         found.sort_unstable();
         found.into_iter().map(|f| f.1).collect()
+    }
+
+    #[test]
+    fn what_is_drawn_takes_in_the_border_and_not_the_room_beside_it() {
+        let metrics = metrics(false);
+        let l = Layout::new(&metrics, window(), Mode::Normal).unwrap();
+        let (b, t) = (metrics.border, metrics.title);
+        assert_eq!(l.outer(), Rectangle::new((100 - b, 100 - t - b).into(), (400 + 2 * b, 300 + t + 2 * b).into()));
+        // a maximised window has no border
+        let l = Layout::new(&metrics, window(), Mode::Maximized).unwrap();
+        assert_eq!(l.outer(), Rectangle::new((100, 100 - t).into(), (400, 300 + t).into()));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 # session: start-zshell.sh
+# env: ZOHARA_BACKLIGHT_DIR=/tmp/nobacklight
 # Bluetooth pairing in quick settings, with a pretend org.bluez (guest/fake-devices.py bluez, which logs to
 # /tmp/fake-bluez.log). "Add a device" starts discovery and registers the agent; the speaker is found only while the page
 # is open. Stranger asks for a number to compare (Yes), Kitchen speaker asks for a PIN that is typed (its digits must not
@@ -23,6 +24,9 @@ def click(x, y, wait=2):
     vm.move(x, y); nap(0.4); button(True); nap(0.1); button(False); nap(wait)
 def ask(line):
     sh(f'echo "{line}" >> /tmp/fake-bluez.cmd'); nap(2)
+# A folder with a light that says nothing: no brightness slider, neither the backlight's nor (the VM has no backlight)
+# the software one, so the rows stand where the clicks expect them.
+sh('mkdir -p /tmp/nobacklight/none')
 try:
     sh('sudo systemctl mask --runtime --now bluetooth.service 2>&1; sudo modprobe hci_vhci; '
        'sudo setsid python3 /tmp/wmtest/fake-devices.py bluez /tmp/fake-bluez.log > /tmp/fake-bluez.err 2>&1 < /dev/null &')

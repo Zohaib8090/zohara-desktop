@@ -14,7 +14,8 @@ use gtk4_layer_shell::{Edge as LayerEdge, Layer, LayerShell};
 use shell_adapter::AppsService;
 use shell_model::marks::TaskMarks;
 use shell_model::preset::{
-    BarAlign, BarConfig, BarLength, BarScreen, BarVisibility, Edge, LookConfig, PART_NAMES,
+    BarAlign, BarConfig, BarLength, BarScreen, BarVisibility, Edge, LookConfig, PART_NAMES, with_drive_button,
+    with_task_view,
 };
 
 use crate::apply_kwin_blur;
@@ -93,6 +94,8 @@ pub struct SurfaceManager {
     notifications: Option<NotificationsHook>,
     /// What the Wi-Fi, sound and battery button does.
     quick_settings: Option<Rc<dyn Fn()>>,
+    /// What a click on the clock does: the card with the month and the focus timer.
+    clock_card: Option<Rc<dyn Fn()>>,
     /// Set while something (the Start menu) needs the hiding bars to stay.
     held: Rc<Cell<bool>>,
     /// The size of all text, as a factor of the usual one.
@@ -153,6 +156,7 @@ impl SurfaceManager {
             apps: None,
             notifications: None,
             quick_settings: None,
+            clock_card: None,
             held: Rc::new(Cell::new(false)),
             text: 1.0,
         }));
@@ -234,6 +238,12 @@ impl SurfaceManager {
     /// Wire the Wi-Fi, sound and battery button.
     pub fn set_quick_settings(&mut self, click: Rc<dyn Fn()>) {
         self.quick_settings = Some(click);
+        self.rebuild();
+    }
+
+    /// Wire the clock: a click opens its card.
+    pub fn set_clock_card(&mut self, click: Rc<dyn Fn()>) {
+        self.clock_card = Some(click);
         self.rebuild();
     }
 
@@ -384,11 +394,12 @@ impl SurfaceManager {
             on_notifications_click: self.notifications.as_ref().map(|n| Rc::clone(&n.0)),
             notification_count: self.notifications.as_ref().map(|n| Rc::clone(&n.1)),
             on_quick_settings_click: self.quick_settings.clone(),
+            on_clock_click: self.clock_card.clone(),
             ..Default::default()
         };
 
         let mut new_active = Vec::new();
-        for cfg in &self.bars {
+        for cfg in &with_task_view(&with_drive_button(&self.bars)) {
             let cfg = &grown_bar(cfg, self.text);
             match cfg.screen {
                 BarScreen::Primary => {
@@ -512,12 +523,11 @@ fn bar_css(look: &LookConfig, bars: &[BarConfig]) -> String {
          window.zohara-bar button:hover {{ background: rgba(127, 127, 127, 0.28); }} \
          window.zohara-bar button.zohara-launcher-btn {{ padding: 2px 15px; }} \
          window.zohara-bar .zohara-part-launcher-button {{ font-size: 15pt; }} \
+         window.zohara-bar .zohara-part-clock {{ padding: 0 10px; }} \
+         window.vertical.zohara-bar .zohara-part-clock {{ padding: 0; }} \
          window.vertical button {{ padding: 2px; }} \
          window.vertical button.zohara-launcher-btn {{ padding: 2px; }} \
          window.zohara-autohide-trigger {{ background-color: rgba(0, 0, 0, 0.01); }} \
-         popover.zohara-calendar > contents, popover.zohara-calendar > arrow, \
-         popover.zohara-calendar calendar {{ background-color: rgb({r}, {g}, {b}); color: {text}; \
-           border-color: rgba(127, 127, 127, 0.35); }} \
          popover.zohara-task-popover > contents, popover.zohara-task-popover > arrow {{ \
            background-color: rgb({r}, {g}, {b}); color: {text}; border-color: rgba(127, 127, 127, 0.35); }}"
     );
@@ -526,11 +536,9 @@ fn bar_css(look: &LookConfig, bars: &[BarConfig]) -> String {
         " window.zohara-bar .zohara-workspaces button.active {{ background: {}; color: #ffffff; }}",
         look.accent
     ));
-    // the window in use: a lighter button with a thin line under it, in the text's own colour, so that it is not taken
-    // for one that asks for attention
+    // the window in use: a lighter button, with the long pill of `task_mark` on it
     css.push_str(&format!(
-        " window.zohara-bar button.zohara-task-active {{ background: rgba(127, 127, 127, 0.34); \
-          box-shadow: inset 0 -2px 0 {text}; }} \
+        " window.zohara-bar button.zohara-task-active {{ background: rgba(127, 127, 127, 0.34); }} \
           window.zohara-bar button.zohara-task-active:hover {{ background: rgba(127, 127, 127, 0.46); }}"
     ));
     // the taskbar's marks: the count, the progress line along the foot, and the attention line under a button
@@ -539,7 +547,8 @@ fn bar_css(look: &LookConfig, bars: &[BarConfig]) -> String {
           min-width: 12px; padding: 0 3px; font-size: 6.75pt; font-weight: bold; }} \
           window.zohara-bar .zohara-task-progress trough {{ min-height: 3px; min-width: 0; background: rgba(127, 127, 127, 0.3); }} \
           window.zohara-bar .zohara-task-progress progress {{ min-height: 3px; min-width: 0; background: {accent}; }} \
-          window.zohara-bar button.zohara-task-attention {{ box-shadow: inset 0 -3px 0 {accent}; }}",
+          window.zohara-bar button.zohara-task-attention {{ box-shadow: inset 0 -3px 0 {accent}; }} \
+          window.zohara-bar .zohara-task-run {{ background: {accent}; border-radius: 2px; min-width: 0; min-height: 0; }}",
         accent = look.accent
     ));
     // tray icons stand close together; one that needs attention is lined like a task button
@@ -808,11 +817,11 @@ fn spawn_bar(
         content.set_width_request((thickness - 2 * padding).max(1));
     }
     win.set_child(Some(&content));
-
     // Populate bar content with parts from the config.
     let part_ctx = PartContext {
         sizes: cfg.sizes.clone(),
         vertical: !horiz,
+        edge: Some(cfg.edge),
         room: room(cfg),
         on_window_button: part_ctx.on_window_button.clone().map(|tell| {
             let bar = win.downgrade();
@@ -841,9 +850,13 @@ fn spawn_bar(
         }
     });
 
+    // what the bar menu calls when it closes with the pointer gone from an auto-hiding bar
+    let menu_events = on_event.clone();
+    let mut let_go: Option<std::rc::Weak<dyn Fn()>> = None;
     let (trigger_win, reveal_fn) = if cfg.visibility == BarVisibility::AutoHide {
         let (trig, hide_fn, reveal_fn) =
             setup_autohide(app, cfg, monitor, &win, on_event, Rc::clone(held));
+        let_go = Some(Rc::downgrade(&hide_fn));
         hide_hooks.borrow_mut().push(hide_fn);
         (Some(trig), Some(reveal_fn))
     } else {
@@ -858,6 +871,8 @@ fn spawn_bar(
         win.present();
         (None, None)
     };
+    // a right click or a held finger on the empty part of the bar opens its menu
+    crate::bar_menu::attach(&content, menu_events, Rc::clone(held), let_go);
 
     (
         BarSurface {
@@ -1001,7 +1016,8 @@ fn setup_autohide(
         });
     }
     {
-        let bar = bar_win.clone();
+        // weakly: the window's own controller would otherwise keep it, and its parts' timers, after a rebuild
+        let bar = bar_win.downgrade();
         let timer = Rc::clone(&hide_timer);
         let rev = Rc::clone(&revealed);
         let cb = on_event.clone();
@@ -1010,7 +1026,7 @@ fn setup_autohide(
             if let Some(src) = timer.borrow_mut().take() {
                 src.remove();
             }
-            let bar2 = bar.clone();
+            let Some(bar2) = bar.upgrade() else { return };
             let rev2 = Rc::clone(&rev);
             let cb2 = cb.clone();
             let id2 = id.clone();

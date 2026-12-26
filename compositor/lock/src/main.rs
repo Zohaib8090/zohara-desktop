@@ -30,6 +30,7 @@ mod media;
 mod notes;
 mod pointing;
 mod power;
+mod reveal;
 mod session;
 mod status;
 mod user;
@@ -38,7 +39,7 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     sync::mpsc::SyncSender,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use ab_glyph::FontVec;
@@ -118,6 +119,8 @@ struct App {
     board: Board,
     power: Power,
     entry: Entry,
+    /// The eye of the password field: held, it shows the characters.
+    reveal: reveal::Reveal,
     /// The notes the shell writes, as last read, and where they are.
     notes: Shown,
     notes_path: Option<PathBuf>,
@@ -137,6 +140,8 @@ struct App {
     name: String,
     font: Option<FontVec>,
     answers: Sender<Result<(), String>>,
+    /// Where the answer to "has the account no password?" goes (`look_at_account`).
+    account: Option<Sender<bool>>,
     drawn_minute: Option<u8>,
     stale: bool,
     /// The password was right before the compositor had said "locked": unlock as soon as it does.
@@ -191,12 +196,16 @@ impl App {
                 return;
             }
         };
+        // the password's own bytes, borrowed for this drawing only, and only while the eye holds them
+        let revealed = if layout.eye.is_some() && self.reveal.held() { std::str::from_utf8(self.entry.password()).ok() } else { None };
         let show = draw::Show {
             time: time.map(|t| (t.hour, t.minute)),
             date: time.map(|t| (t.weekday, t.day, t.month)),
             name: &self.name,
             characters: self.entry.characters(),
+            revealed,
             status: &self.entry.status,
+            no_password: self.entry.no_password,
             caps_lock: self.keyboard.caps_lock,
             layout: &layout,
             label: &label,
@@ -232,6 +241,7 @@ impl App {
             message: !self.settings.message.is_empty(),
             media: self.playing.is_some(),
             title: self.playing.as_ref().is_some_and(|p| !p.title.is_empty()),
+            reveal: self.settings.reveal && self.entry.characters() > 0,
         };
         Layout::new(width, height, scale, self.keys_shown.then_some(self.board.page), &self.power, extras)
     }
@@ -302,6 +312,16 @@ impl App {
     }
 
     fn press(&mut self, pressed: &Pressed) {
+        // Alt+F8: the characters shown or hidden, for the keyboard; Escape also hides them
+        if pressed.alt && pressed.sym == Keysym::F8 {
+            if self.settings.reveal && self.entry.characters() > 0 && self.reveal.toggle(SystemTime::now()) {
+                self.draw_all();
+            }
+            return;
+        }
+        if pressed.sym == Keysym::Escape && self.reveal.hide() {
+            self.draw_all();
+        }
         let ctrl = pressed.ctrl;
         let key = match pressed.sym {
             Keysym::Return | Keysym::KP_Enter => Key::Enter,
@@ -317,6 +337,10 @@ impl App {
 
     /// A key of the password entry. Enter sends the password to be checked.
     fn send(&mut self, key: Key<'_>) {
+        // Enter sends the password: the characters go back to dots, and so do they when the field empties
+        if matches!(key, Key::Enter) {
+            self.reveal.hide();
+        }
         if let Some(password) = self.entry.key(key) {
             let (answers, login) = (self.answers.clone(), self.login.clone());
             // the check can take seconds, so the screen must stay alive meanwhile
@@ -330,6 +354,9 @@ impl App {
             if let Err(e) = started {
                 self.entry.answer(Err(format!("Could not check the password: {e}")));
             }
+        }
+        if self.entry.characters() == 0 {
+            self.reveal.hide();
         }
         self.draw_all();
     }
@@ -358,18 +385,49 @@ impl App {
     /// Something was pressed on screen `surface` at `x`, `y` (points). What is there acts. A finger on the password field
     /// brings the keyboard; the mouse does not.
     fn tap(&mut self, surface: &WlSurface, x: f64, y: f64, finger: bool) {
-        let Some(i) = self.screens.iter().position(|s| s.surface.wl_surface() == surface) else { return };
-        let Some((w, h)) = self.screens[i].size else { return };
+        if let Some(target) = self.target_at(surface, x, y) {
+            self.act(target, finger);
+        }
+    }
+
+    /// What is at a point of a screen (`surface`, `x`, `y` in points), if anything.
+    fn target_at(&self, surface: &WlSurface, x: f64, y: f64) -> Option<Target> {
+        let i = self.screens.iter().position(|s| s.surface.wl_surface() == surface)?;
+        let (w, h) = self.screens[i].size?;
         let scale = self.screens[i].scale.clamp(1, 8) as f32;
         let layout = self.layout(w as f32 * scale, h as f32 * scale, scale);
-        let Some(target) = layout.target_at(x as f32 * scale, y as f32 * scale) else { return };
-        self.act(target, finger);
+        layout.target_at(x as f32 * scale, y as f32 * scale)
+    }
+
+    /// Everything that holds the characters open lets go: a taken back touch, or the keyboard taken away (the
+    /// compositor does that when the screens go off).
+    fn reveal_off(&mut self) {
+        if self.reveal.hide() {
+            self.draw_all();
+        }
+    }
+
+    /// The eye is held down (by the mouse or a finger): the characters show until it is let go.
+    fn reveal_begin(&mut self, hold: reveal::Hold) {
+        if self.reveal.begin(hold, SystemTime::now()) {
+            self.draw_all();
+        }
+    }
+
+    fn reveal_end(&mut self, hold: reveal::Hold) {
+        if self.reveal.end(hold) {
+            self.draw_all();
+        }
     }
 
     fn act(&mut self, target: Target, finger: bool) {
         match target {
             Target::Key(act) => self.key(act),
+            // nothing to type: the field itself is the button
+            Target::Field if self.entry.no_password && self.entry.characters() == 0 => self.send(Key::Enter),
             Target::Field => self.keys_shown |= finger,
+            // held down, not clicked: see `reveal_begin` and `reveal_end`
+            Target::Reveal => {}
             Target::KeyboardButton => {
                 self.keys_shown = !self.keys_shown;
                 if !self.keys_shown {
@@ -413,12 +471,34 @@ impl App {
 
     fn pointer_left(&mut self) {
         self.pointer = None;
+        self.reveal_end(reveal::Hold::Pointer);
     }
 
     fn pointer_pressed(&mut self) {
         if let Some(pointer) = self.pointer.clone() {
-            self.tap(&pointer.surface, pointer.x, pointer.y, false);
+            if matches!(self.target_at(&pointer.surface, pointer.x, pointer.y), Some(Target::Reveal)) {
+                self.reveal_begin(reveal::Hold::Pointer);
+            } else {
+                self.tap(&pointer.surface, pointer.x, pointer.y, false);
+            }
         }
+    }
+
+    fn pointer_released(&mut self) {
+        self.reveal_end(reveal::Hold::Pointer);
+    }
+
+    /// A finger came down on screen `surface` at `x`, `y`: the eye holds the characters, anything else is a tap.
+    fn touch_down(&mut self, surface: &WlSurface, x: f64, y: f64, id: i32) {
+        if matches!(self.target_at(surface, x, y), Some(Target::Reveal)) {
+            self.reveal_begin(reveal::Hold::Finger(id));
+        } else {
+            self.tap(surface, x, y, true);
+        }
+    }
+
+    fn touch_up(&mut self, id: i32) {
+        self.reveal_end(reveal::Hold::Finger(id));
     }
 
     /// Once a second: the notes the shell wrote, if they have changed.
@@ -433,13 +513,28 @@ impl App {
     }
 
     fn answered(&mut self, result: Result<(), String>) {
+        // a wrong password (or any answer) puts the dots back
+        self.reveal.hide();
         if self.entry.answer(result) {
             self.accepted = true;
             self.unlock_when_possible();
         } else if matches!(self.entry.status, entry::Status::Refused(_)) {
+            self.look_at_account();
             self.shake();
         }
         self.draw_all();
+    }
+
+    /// Asks, on a thread of its own, whether the account has no password. At the start, and again after a refusal.
+    fn look_at_account(&self) {
+        let Some(say) = self.account.clone() else { return };
+        let login = self.login.clone();
+        let asked = std::thread::Builder::new().name("account".into()).spawn(move || {
+            let _ = say.send(user::has_no_password(&login));
+        });
+        if let Err(e) = asked {
+            eprintln!("zohara-lock: no look at the account: {e}");
+        }
     }
 
     /// Unlocking is only possible once the compositor has said "locked"; before that the request would be dropped and
@@ -607,6 +702,7 @@ fn run() -> Result<u8, String> {
         board: Board::default(),
         power: Power::new(settings.power),
         entry: Entry::new(),
+        reveal: reveal::Reveal::default(),
         notes: Shown::Nothing,
         notes_path: notes::path(),
         settings,
@@ -620,6 +716,7 @@ fn run() -> Result<u8, String> {
         name: user.shown,
         font: draw::load_font(),
         answers,
+        account: None,
         drawn_minute: None,
         stale: false,
         accepted: false,
@@ -649,6 +746,9 @@ fn run() -> Result<u8, String> {
             if zohara_lock_sys::local_time().map(|t| t.minute) != app.drawn_minute {
                 app.draw_all();
             }
+            if app.reveal.expire(SystemTime::now()) {
+                app.draw_all();
+            }
             app.look_at_notes();
             TimeoutAction::ToDuration(Duration::from_secs(1))
         })
@@ -669,6 +769,21 @@ fn run() -> Result<u8, String> {
 fn start_extras(app: &mut App) {
     let handle = app.handle.clone();
     let without = |what: &str, e: &dyn std::fmt::Display| eprintln!("zohara-lock: no {what}: {e}");
+
+    let (say, told) = channel();
+    let heard = handle.insert_source(told, |event, (), app: &mut App| {
+        if let Event::Msg(no_password) = event {
+            app.entry.no_password = no_password;
+            app.draw_all();
+        }
+    });
+    match heard {
+        Ok(_) => {
+            app.account = Some(say);
+            app.look_at_account();
+        }
+        Err(e) => without("look at the account", &e),
+    }
 
     let (picture, read) = channel();
     let heard = handle.insert_source(read, |event, (), app: &mut App| {

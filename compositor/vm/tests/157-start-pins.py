@@ -21,8 +21,8 @@ def start_again():
 try:
     nap(3)
     check("nothing is pinned at the start", pins() == [], pins())
-    click(25, 776); nap(2); typ('testapp1'); nap(1.5); shot('1350-search')
-    right(*RESULT); shot('1351-pinned')
+    click(25, 776); nap(2); typ('testapp1'); nap(1.5); shot('1570-search')
+    right(*RESULT); shot('1571-pinned')
     check("a right click pins the program", 'pinned:zohara-test-app1' in events(), events()[-5:])
     check("and the file has it", pins() == ['zohara-test-app1'], pins())
     key('esc'); nap(1)
@@ -30,7 +30,7 @@ try:
     check("the shell runs again", sh('pgrep -cf "[z]ohara-shell --config-dir"').strip() == '1', sh('tail -5 /tmp/wmtest/shell.log'))
     check("the pin is still in the file", pins() == ['zohara-test-app1'], pins())
     sh('rm -f /tmp/wmtest/launched.txt')
-    click(25, 776); nap(2); shot('1352-after')
+    click(25, 776); nap(2); shot('1572-after')
     click(*PINNED); nap(2)
     check("and on the menu, where a click starts it", 'app1' in sh('cat /tmp/wmtest/launched.txt 2>/dev/null'), events()[-5:])
     # unpinned again

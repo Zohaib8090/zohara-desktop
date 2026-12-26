@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 use crate::gpu::{GpuChoice, GpuFiles, launch_env};
-use shell_adapter::{AdapterError, AdapterResult, AppAction, AppEntry, AppsService};
+use shell_adapter::{AdapterError, AdapterResult, AppAction, AppEntry, AppsService, WindowHint};
 use shell_model::AppId;
 
 const TERMINAL_CANDIDATES: &[&str] = &["foot", "kitty", "alacritty", "konsole", "xterm"];
@@ -23,6 +23,10 @@ struct StoredApp {
     terminal: bool,
     /// The `[Desktop Action]` sections the entry lists, in its order.
     actions: Vec<StoredAction>,
+    /// SingleMainWindow or X-GNOME-SingleWindow is true.
+    single: bool,
+    /// StartupWMClass, when the entry gives one.
+    wm_class: Option<String>,
     /// When the entry came onto this computer, in seconds since 1970.
     added: i64,
 }
@@ -206,6 +210,19 @@ impl AppsService for DesktopAppsService {
         apps
     }
 
+    fn window_hint(&self, id: &AppId) -> Option<WindowHint> {
+        // an entry installed since the shell began is not in the cache yet: read the entries once for it
+        let missing = self.cache.lock().map_or(true, |guard| !guard.contains_key(id));
+        if missing {
+            self.reload();
+        }
+        let guard = self.cache.lock().ok()?;
+        guard.get(id).map(|stored| WindowHint {
+            single: stored.single,
+            wm_class: stored.wm_class.clone(),
+        })
+    }
+
     fn launch(&self, id: &AppId) -> AdapterResult<()> {
         self.launch_with_env(
             id,
@@ -312,6 +329,8 @@ fn parse_desktop_file(path: &Path, id: AppId) -> Option<StoredApp> {
     let mut terminal = false;
     let mut only_in: Option<String> = None;
     let mut not_in: Option<String> = None;
+    let mut single = false;
+    let mut wm_class: Option<String> = None;
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -371,6 +390,10 @@ fn parse_desktop_file(path: &Path, id: AppId) -> Option<StoredApp> {
             "Terminal" => terminal = val.eq_ignore_ascii_case("true"),
             "OnlyShowIn" => only_in = Some(val.to_owned()),
             "NotShowIn" => not_in = Some(val.to_owned()),
+            "SingleMainWindow" | "X-GNOME-SingleWindow" => {
+                single |= val.eq_ignore_ascii_case("true");
+            }
+            "StartupWMClass" if !val.is_empty() => wm_class = Some(val.to_owned()),
             _ => {}
         }
     }
@@ -407,6 +430,8 @@ fn parse_desktop_file(path: &Path, id: AppId) -> Option<StoredApp> {
         try_exec,
         terminal,
         actions,
+        single,
+        wm_class,
         added: added_at(path),
     })
 }
@@ -516,6 +541,31 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn d2_reads_the_single_window_and_class_keys() {
+        let dir = temp_dir("d2-hint");
+        let entry = |name: &str, extra: &str| {
+            fs::write(
+                dir.join(format!("{name}.desktop")),
+                format!("[Desktop Entry]\nType=Application\nName={name}\nExec=/bin/true\n{extra}"),
+            )
+            .unwrap();
+        };
+        entry("one", "SingleMainWindow=true\nStartupWMClass=OneWin\n");
+        entry("gnome", "X-GNOME-SingleWindow=TRUE\n");
+        entry("plain", "SingleMainWindow=false\nStartupWMClass=\n");
+        let svc = DesktopAppsService::with_dirs(vec![dir.clone()]);
+        let hint = |id: &str| svc.window_hint(&AppId::from(id));
+        assert_eq!(
+            hint("one"),
+            Some(WindowHint { single: true, wm_class: Some("OneWin".into()) })
+        );
+        assert_eq!(hint("gnome"), Some(WindowHint { single: true, wm_class: None }));
+        assert_eq!(hint("plain"), Some(WindowHint { single: false, wm_class: None }));
+        assert_eq!(hint("nothing"), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

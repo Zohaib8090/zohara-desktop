@@ -8,7 +8,7 @@ use crate::osk::Hold;
 use crate::{
     entry::Status,
     keys::Act,
-    layout::{Layout, NOTES, Place, Rect, Target},
+    layout::{Layout, MOST_DOTS, NOTES, Place, Rect, Target, dot_row},
     media::{Control, Playing},
 };
 
@@ -24,8 +24,6 @@ const FONTS: [&str; 6] = [
     "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
     "/usr/share/fonts/gnu-free/FreeSans.otf",
 ];
-/// More dots than this are not drawn.
-const MOST_DOTS: usize = 28;
 
 pub struct Show<'a> {
     pub time: Option<(u8, u8)>,
@@ -33,7 +31,11 @@ pub struct Show<'a> {
     pub date: Option<(u8, u8, u8)>,
     pub name: &'a str,
     pub characters: usize,
+    /// The characters typed, while the eye holds them open (only when the eye is offered); borrowed, never copied.
+    pub revealed: Option<&'a str>,
     pub status: &'a Status,
+    /// The account has no password: the field says how to go on.
+    pub no_password: bool,
     pub caps_lock: bool,
     /// Where everything is (`layout`).
     pub layout: &'a Layout,
@@ -212,7 +214,7 @@ pub fn screen(pixels: &mut [u8], width: i32, height: i32, font: Option<&FontVec>
     }
     // the field, its dots and its hint stand to the side together while it shakes
     let field = Rect { x: layout.field.x + show.shake, ..layout.field };
-    field_and_dots(&mut canvas, &field, s, show);
+    field_and_dots(&mut canvas, font, &field, s, show);
     for (act, rect) in &layout.keys {
         let fill = match act {
             Act::Shift if show.shift != Hold::Off => ACCENT,
@@ -233,7 +235,7 @@ pub fn screen(pixels: &mut [u8], width: i32, height: i32, font: Option<&FontVec>
     power_panel(&mut canvas, font, show);
 }
 
-fn field_and_dots(canvas: &mut Canvas<'_>, field: &Rect, s: f32, show: &Show<'_>) {
+fn field_and_dots(canvas: &mut Canvas<'_>, font: Option<&FontVec>, field: &Rect, s: f32, show: &Show<'_>) {
     let edge = match show.status {
         Status::Refused(_) => WARN,
         Status::Checking | Status::Unlocking => ACCENT,
@@ -241,13 +243,45 @@ fn field_and_dots(canvas: &mut Canvas<'_>, field: &Rect, s: f32, show: &Show<'_>
     };
     canvas.rounded(field.x - 2.0 * s, field.y - 2.0 * s, field.w + 4.0 * s, field.h + 4.0 * s, 28.0 * s, edge, 0.55);
     canvas.rounded(field.x, field.y, field.w, field.h, 26.0 * s, [18, 22, 36], 1.0);
-    let dots = show.characters.min(MOST_DOTS);
-    let step = (11.0 * s).min((field.w - 40.0 * s) / MOST_DOTS as f32);
-    let from = field.x + field.w / 2.0 - step * dots as f32 / 2.0;
-    for i in 0..dots {
-        let d = 8.0 * s;
-        canvas.rounded(from + i as f32 * step + (step - d) / 2.0, field.y + (field.h - d) / 2.0, d, d, d / 2.0, WHITE, 1.0);
+    // the eye moves with the field when it shakes
+    let eye = show.layout.eye.map(|e| Rect { x: e.x + field.x - show.layout.field.x, ..e });
+    match (show.revealed, font, eye) {
+        // the characters, the last ones that fit left of the eye: the text is a part of the password, never a copy
+        (Some(text), Some(font), Some(eye)) => {
+            let (left, right) = (field.x + 20.0 * s, eye.x - 8.0 * s);
+            let size = 22.0 * s;
+            let shown = last_that_fits(text, |part| width_of(font, part, size) <= right - left);
+            // in the field's middle, where the dots are, moved left only as far as a long one needs to stay clear of the eye
+            let at = (field.x + field.w / 2.0).min(right - width_of(font, shown, size) / 2.0);
+            canvas.text(font, shown, size, at, field.y + field.h / 2.0 + 8.0 * s, WHITE);
+        }
+        _ => {
+            let dots = show.characters.min(MOST_DOTS);
+            let (from, step) = dot_row(*field, s, dots, show.layout.eye);
+            for i in 0..dots {
+                // smaller where a long row is drawn closer, so that the dots stay apart
+                let d = (8.0 * s).min(step * 0.8);
+                canvas.rounded(from + i as f32 * step + (step - d) / 2.0, field.y + (field.h - d) / 2.0, d, d, d / 2.0, WHITE, 1.0);
+            }
+        }
     }
+    if let Some(eye) = eye {
+        eye_icon(canvas, &eye, show.revealed.is_some());
+    }
+}
+
+/// The eye: an almond with its iris and pupil, lit while the characters show.
+fn eye_icon(canvas: &mut Canvas<'_>, eye: &Rect, shown: bool) {
+    let side = eye.w;
+    let almond = if shown { ACCENT } else { SOFT };
+    canvas.rounded(eye.x + side * 0.16, eye.y + side * 0.32, side * 0.68, side * 0.36, side * 0.18, almond, 1.0);
+    canvas.rounded(eye.x + side * 0.36, eye.y + side * 0.36, side * 0.28, side * 0.28, side * 0.14, [18, 22, 36], 1.0);
+    canvas.rounded(eye.x + side * 0.44, eye.y + side * 0.44, side * 0.12, side * 0.12, side * 0.06, WHITE, 1.0);
+}
+
+/// The longest end of `text` for which `fits` holds, borrowed from `text`.
+fn last_that_fits<'t>(text: &'t str, fits: impl Fn(&str) -> bool) -> &'t str {
+    text.char_indices().map(|(i, _)| &text[i..]).find(|part| fits(part)).unwrap_or("")
 }
 
 /// The lines of text: clock, date, name, what is going on, notes, the person's own line and the corner.
@@ -269,6 +303,7 @@ fn words(canvas: &mut Canvas<'_>, font: &FontVec, field: &Rect, show: &Show<'_>)
         let hint = match show.status {
             Status::Checking => "Checking…",
             Status::Unlocking => "Unlocking…",
+            _ if show.no_password => "Press Enter or tap here",
             _ => "Password",
         };
         canvas.text(font, hint, 18.0 * s, field.x + field.w / 2.0, field.y + field.h / 2.0 + 6.0 * s, SOFT);
@@ -346,7 +381,7 @@ mod tests {
     use crate::layout::Extras;
     use crate::osk::Page;
 
-    const EVERYTHING: Extras = Extras { altgr: true, layouts: true, message: true, media: true, title: true };
+    const EVERYTHING: Extras = Extras { altgr: true, layouts: true, message: true, media: true, title: true, reveal: true };
 
     fn label(act: Act) -> String {
         match act {
@@ -361,7 +396,9 @@ mod tests {
             date: Some((2, 1, 12)),
             name: "A very long name indeed ".repeat(20).leak(),
             characters,
+            revealed: None,
             status,
+            no_password: false,
             caps_lock: true,
             layout,
             label,
@@ -450,5 +487,15 @@ mod tests {
         let cut = fitted(&font, &"wide words ".repeat(30), 18.0, 200.0);
         assert!(cut.ends_with('…') && width_of(&font, &cut, 18.0) <= 201.0, "{cut}");
         assert_eq!(fitted(&font, "short", 18.0, 200.0), "short");
+    }
+
+    #[test]
+    fn the_characters_shown_are_the_longest_end_that_fits() {
+        assert_eq!(last_that_fits("abcdef", |part| part.len() <= 3), "def");
+        assert_eq!(last_that_fits("abcdef", |_| true), "abcdef", "all of it when it fits");
+        assert_eq!(last_that_fits("abcdef", |_| false), "", "none when nothing does");
+        // never cut inside a character
+        assert_eq!(last_that_fits("h\u{e9}llo", |part| part.chars().count() <= 3), "llo");
+        assert_eq!(last_that_fits("a\u{e9}", |part| part.len() <= 2), "\u{e9}");
     }
 }

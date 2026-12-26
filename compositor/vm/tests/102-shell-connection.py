@@ -45,7 +45,7 @@ print('CAPTURE:' + ','.join(c for c in CAPTURE if c in names))
 '''
 events = lambda: sh('cat /tmp/wmtest/events.log').split()
 hover = lambda x, y: (vm.move(x, y), nap(0.5))
-BUTTON = (90, 776)
+BUTTON = (132, 776)
 def pictured_since(mark, seconds):
     for _ in range(int(seconds * 4)):
         if any(w.startswith('thumbs:picture') for w in events()[mark:]):

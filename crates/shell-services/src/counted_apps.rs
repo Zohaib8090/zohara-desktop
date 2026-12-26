@@ -12,7 +12,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use shell_adapter::{AdapterResult, AppAction, AppEntry, AppsService};
+use shell_adapter::{AdapterResult, AppAction, AppEntry, AppsService, WindowHint};
 use shell_model::{AppId, used::Used};
 
 use crate::state_file;
@@ -83,6 +83,10 @@ impl AppsService for CountedApps {
         self.apps.launch(id)?;
         self.count(id);
         Ok(())
+    }
+
+    fn window_hint(&self, id: &AppId) -> Option<WindowHint> {
+        self.apps.window_hint(id)
     }
 
     fn actions(&self, id: &AppId) -> Vec<AppAction> {

@@ -25,8 +25,8 @@ sh(f'rm -f {cfg}')
 try:
     sh('pkill -f "[w]in.py"'); nap(1.5); foot('LOW', 'low')
     alt_space(MOVE); [key('left') for _ in range(4)]; key('ret'); nap(0.5)
-    low = bar('1310-low'); check("a framed window", low is not None, low)
-    foot('HIGH', 'high'); high = bar('1311-high'); check("a second one over it, lower and further right", high is not None and high[0] > low[0], (low, high))
+    low = bar('1550-low'); check("a framed window", low is not None, low)
+    foot('HIGH', 'high'); high = bar('1551-high'); check("a second one over it, lower and further right", high is not None and high[0] > low[0], (low, high))
     free = (low[0] + 20, low[1] + 200)                 # only LOW is there
     both = (high[0] + 200, high[1] + 200)              # both are there
     click(*free); click(*both); typ('aa'); key('ret'); nap(0.5)
@@ -46,7 +46,7 @@ try:
     # the rule: the new window is on top of nothing
     sh('pkill -x foot'); nap(1.5)
     sh(f'mkdir -p ~/.config/zohara; printf \'[window_rules]\\n"foot" = {{ title = "LOW", below = true }}\\n\' > {cfg}'); nap(2.5)
-    foot('HIGH', 'high'); high = bar('1312-high'); foot('LOW', 'low'); low = bar('1313-low')
+    foot('HIGH', 'high'); high = bar('1552-high'); foot('LOW', 'low'); low = bar('1553-low')
     both = (max(low[0], high[0]) + 200, max(low[1], high[1]) + 200) if low and high else (640, 400)
     click(*both); typ('ii'); key('ret'); nap(0.5)
     check("a rule keeps a new window below", low is not None and typed('high')[-1:] == ['ii'] and typed('low') == [], (low, high, typed('low'), typed('high')))

@@ -15,7 +15,7 @@ use gtk4::{
 use shell_adapter::{AdapterResult, AppsService};
 use shell_model::{AppId, WindowId};
 
-use crate::PartContext;
+use crate::{PartContext, launch};
 
 /// The Close item for a program with `windows` windows open: none for none, Close window for one, Close all for more.
 pub fn close_label(windows: usize) -> Option<&'static str> {
@@ -119,7 +119,7 @@ pub fn attach(
         if let Some(apps) = &apps
             && let Some(id) = entry_of(apps, &app.borrow())
         {
-            report(apps.launch(&id));
+            report(launch::start(&**apps, &id, true).map(|_| ()));
         }
     });
     launch.connect_released(|gesture, _, _, _| {
@@ -192,7 +192,7 @@ fn fill(
             list.append(&Separator::new(Orientation::Horizontal));
         }
         let svc = Rc::clone(apps);
-        add(list, pop, "New window", move || report(svc.launch(&id)));
+        add(list, pop, "New window", move || report(launch::start(&*svc, &id, true).map(|_| ())));
     }
     if let Some((pinned, on_pin)) = pin {
         add(list, pop, pin_label(pinned), move || on_pin(&name, !pinned));

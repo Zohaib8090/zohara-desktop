@@ -11,7 +11,7 @@ BUS = ENV + ' export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; '
 CMDS = '/tmp/wmtest/tray.cmd'
 BAR_Y = 776
 # the clock is at the right edge, the tray left of it
-SCAN = range(1206, 1060, -10)
+SCAN = range(1186, 1040, -10)
 events = lambda: sh('cat /tmp/wmtest/events.log').split()
 said = lambda: sh('cat /tmp/wmtest/tray.log')
 def last(prefix):

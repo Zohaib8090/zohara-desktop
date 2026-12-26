@@ -9,8 +9,8 @@
 # The places were read from 990-card.png: ONE above TWO, both of the same program. A window that a rule keeps out of
 # captures must have no picture in the card.
 # ONE's button is where tests 29, 53 and 78 click it; TWO is in use when the test starts.
-BUTTON = (90, 776)
-CARD_PICTURE = (90, 700)
+BUTTON = (132, 776)
+CARD_PICTURE = (132, 700)
 PICTURE_ONE = (130, 500)
 events = lambda: sh('cat /tmp/wmtest/events.log').split()
 in_use = lambda n: state(n).get('active') is True
@@ -24,6 +24,8 @@ def wait_for(word, mark, seconds):
     return False
 try:
     check("TWO is in use at the start", in_use('two') and not in_use('one'), (state('one'), state('two')))
+    # an earlier test may have left the pointer on the button, and the guest drops a position it already has
+    vm.move(400, 300); nap(0.5)
     mark = len(events())
     hover(*BUTTON)
     check("resting on the button opens the card", wait_for('thumbs:opened', mark, 3), events()[mark:][-5:])

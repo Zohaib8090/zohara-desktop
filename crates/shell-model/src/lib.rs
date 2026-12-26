@@ -3,19 +3,26 @@
 
 pub mod bluez;
 pub mod calc;
+pub mod calendar;
+pub mod colour_pick;
 pub mod lock_notes;
 pub mod clipboard;
-pub mod drives;
 pub mod emoji;
+pub mod focus;
+pub mod launching;
 pub mod marks;
+pub mod markup;
 pub mod osk;
 pub mod osk_auto;
 pub mod osk_shape;
 pub mod polkit;
 pub mod preset;
+pub mod privacy;
 pub mod quick_tiles;
 pub mod quiet;
+pub mod removable;
 pub mod screenshot;
+pub mod session_end;
 pub mod settings_notice;
 pub mod share;
 pub mod shortcuts;
@@ -227,6 +234,7 @@ mod tests {
     fn f3_preset_v1_model_covers_all_parts() {
         let all_parts = vec![
             PartSpec::LauncherButton { icon: None },
+            PartSpec::TaskView,
             PartSpec::Tasks {
                 pinned: vec!["org.kde.dolphin".into(), "firefox".into()],
                 group: true,
@@ -258,6 +266,7 @@ mod tests {
             },
             PartSpec::Media { show_art: true },
             PartSpec::Notifications { show_count: true },
+            PartSpec::Drives,
             PartSpec::Workspaces { show_names: true },
             PartSpec::WindowTitle {
                 max_chars: Some(40),
@@ -283,7 +292,7 @@ mod tests {
                 show_memory: true,
             },
         ];
-        assert_eq!(all_parts.len(), 24);
+        assert_eq!(all_parts.len(), 26);
 
         let preset = Preset {
             schema: 1,
@@ -344,6 +353,6 @@ mod tests {
 
         assert_eq!(preset.schema, 1);
         assert_eq!(preset.bar.len(), 1);
-        assert_eq!(preset.bar[0].part.len(), 24);
+        assert_eq!(preset.bar[0].part.len(), 26);
     }
 }

@@ -4,9 +4,9 @@
 # the button stays when the windows are gone; Unpin takes it away.
 # NOT RUN yet. The menu stands over its button with its foot at about y 750; PIN and PIN_ALONE are worked out from the
 # height of its items, not measured: if a click misses, read them from the shots.
-BUTTON = (90, 776)
-PIN = (90, 700)          # New window, Pin, Close window
-PIN_ALONE = (75, 735)    # New window, Unpin: no window to close
+BUTTON = (132, 776)
+PIN = (132, 700)          # New window, Pin, Close window
+PIN_ALONE = (117, 735)    # New window, Unpin: no window to close
 CONF = '/tmp/wmtest/conf/desktop.toml'
 events = lambda: sh('cat /tmp/wmtest/events.log').split()
 def right(x, y):
@@ -22,16 +22,16 @@ try:
     nap(3)
     before = sh(f'cat {CONF}')
     bars = len([e for e in events() if e.startswith('bar:mapped')])
-    right(*BUTTON); shot('1360-menu'); click(*PIN); nap(1.5); shot('1361-pinned')
+    right(*BUTTON); shot('1580-menu'); click(*PIN); nap(1.5); shot('1581-pinned')
     check("Pin is told", 'taskbar:pinned:python3' in events(), events()[-5:])
     after = sh(f'cat {CONF}')
     check("the preset file has it, and the rest as it was", after.replace('pinned = ["python3"]\n', '') == before, after)
     check("the bar was not made again", len([e for e in events() if e.startswith('bar:mapped')]) == bars, events()[-5:])
-    vm.move(900, 500); sh("pkill -f '[w]in.py'"); nap(3); shot('1362-alone')
-    check("with its windows gone the pin stays on the bar", not blank('1362-alone', 55, 90), 'see 1362-alone.png')
-    right(75, 776); shot('1363-menu'); click(*PIN_ALONE); nap(1.5); vm.move(900, 500); nap(1); shot('1364-unpinned')
+    vm.move(900, 500); sh("pkill -f '[w]in.py'"); nap(3); shot('1582-alone')
+    check("with its windows gone the pin stays on the bar", not blank('1582-alone', 97, 132), 'see 1582-alone.png')
+    right(117, 776); shot('1583-menu'); click(*PIN_ALONE); nap(1.5); vm.move(900, 500); nap(1); shot('1584-unpinned')
     check("Unpin is told", 'taskbar:unpinned:python3' in events(), events()[-5:])
-    check("and the bar is empty there", blank('1364-unpinned', 55, 200), 'see 1364-unpinned.png')
+    check("and the bar is empty there", blank('1584-unpinned', 97, 242), 'see 1584-unpinned.png')
     check("and the list in the file too", 'python3' not in sh(f'cat {CONF}'), sh(f'cat {CONF}'))
 finally:
     sh('rm -f /tmp/wmtest/apps/python3.desktop')

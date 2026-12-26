@@ -73,7 +73,7 @@ try:
 
     # a finger held on a task button
     mark = len(events())
-    finger('hold 90 776'); nap(1.5); finger('up'); nap(2)
+    finger('hold 132 776'); nap(1.5); finger('up'); nap(2)
     check("a finger held on a task button opens its menu", len(said(mark, 'taskmenu:opened')) == 1, events()[mark:][-6:])
     finger('tap 900 300'); nap(2)
 

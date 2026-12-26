@@ -2,7 +2,7 @@
 # With the shell: the bar lists the windows of every desktop, choosing one goes to its desktop, and a notice names it.
 events = lambda: sh('cat /tmp/wmtest/events.log').split('\n')
 nap(3)
-one, two = (90, 776), (170, 776)
+one, two = (132, 776), (212, 776)
 vm.move(900, 600); nap(0.3)   # the last run left the pointer on the button: a move to the same spot is no move
 click(*one); nap(1); click(*two); nap(1)   # TWO is in use at the start, and a click on its button would minimise it
 key('meta_l', 'shift', '2'); nap(1); check("TWO is sent away", state('one').get('active') and not state('two').get('active'), (state('one'), state('two')))

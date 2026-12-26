@@ -4,7 +4,7 @@
 # Nobody gets the screen without the picker: an ordinary program is offered no capture (as in test 102) and cannot answer
 # the picker; one that calls xdg-desktop-portal-wlr directly, with a screen it names itself (its "restore data", which
 # skips the chooser), gets no picture and does not stop sharing for others; the lock closes the picker as a no.
-# Needs in the VM what test 140 needs. NOT RUN YET (25 Dec 2026).
+# Needs in the VM what test 161 needs. NOT RUN YET (25 Dec 2026).
 import re
 BUS = ENV + " export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; "
 events = lambda: sh("cat /tmp/wmtest/events.log").splitlines()

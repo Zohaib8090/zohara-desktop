@@ -110,8 +110,8 @@ impl State {
     /// every shortcut.
     fn gestures_free(&self) -> bool {
         let grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed()) || self.seat.get_touch().is_some_and(|t| t.is_grabbed());
-        let panel = self.pick.is_some() || self.close_pick || self.switcher.is_some() || self.displays.is_some() || self.layouts.is_some() || self.key_move.is_some();
-        let menu = self.window_menu.is_some() || self.popup_grab.is_some();
+        let panel = self.choosing() || self.close_pick || self.switcher.is_some() || self.displays.is_some() || self.layouts.is_some() || self.key_move.is_some();
+        let menu = self.window_menu.is_some() || self.desktop_menu.open.is_some() || self.popup_grab.is_some();
         !(self.lock.locked || grabbed || panel || menu || self.buttons_down > 0 || self.shortcuts_inhibited())
     }
 

@@ -246,11 +246,11 @@ impl State {
         match (p.stage, key) {
             (_, SwitcherKey::Close) => {}
             (Stage::Choose, SwitcherKey::Cancel) => self.close_displays(),
-            (Stage::Choose, SwitcherKey::Next) => p.chosen = next_offered(p.chosen, p.can, true),
-            (Stage::Choose, SwitcherKey::Previous) => p.chosen = next_offered(p.chosen, p.can, false),
+            (Stage::Choose, SwitcherKey::Next | SwitcherKey::Down) => p.chosen = next_offered(p.chosen, p.can, true),
+            (Stage::Choose, SwitcherKey::Previous | SwitcherKey::Up) => p.chosen = next_offered(p.chosen, p.can, false),
             (Stage::Choose, SwitcherKey::Confirm) => self.choose_display(),
             (Stage::Keep(_), SwitcherKey::Cancel) => self.go_back_display(),
-            (Stage::Keep(_), SwitcherKey::Next | SwitcherKey::Previous) => p.chosen = 1 - p.chosen,
+            (Stage::Keep(_), SwitcherKey::Next | SwitcherKey::Previous | SwitcherKey::Up | SwitcherKey::Down) => p.chosen = 1 - p.chosen,
             (Stage::Keep(_), SwitcherKey::Confirm) => {
                 if p.chosen == 0 {
                     self.keep_displays();

@@ -387,6 +387,17 @@ impl State {
         Some(look)
     }
 
+    /// Whether any window is on its way somewhere now. A finished entry stays in its list until the next animation of
+    /// its kind, so each is asked.
+    pub fn windows_moving(&self) -> bool {
+        let length = duration();
+        self.desktops_held()
+            || self.leaving.iter().any(|l| l.look(length).is_some())
+            || self.closed.iter().any(|c| c.now(length).is_some())
+            || self.flights.iter().any(|f| f.now(length).is_some())
+            || self.sliding.iter().any(|(_, side)| side.now(length).is_some())
+    }
+
     /// The screen a window is on, in points.
     pub fn screen_of(&self, window: &Window) -> Option<Rectangle<i32, Logical>> {
         self.space.output_geometry(&self.output_for(window)?)

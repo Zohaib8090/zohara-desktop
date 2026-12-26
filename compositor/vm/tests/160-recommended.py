@@ -13,14 +13,14 @@ def start(words):
 try:
     nap(3)
     check("nothing is counted at the start", used() == [], used())
-    start('testapp3'); shot('1380-started')
+    start('testapp3'); shot('1600-started')
     check("a program started from the menu is counted", used() == ['zohara-test-app3'], (used(), events()[-5:]))
     check("in a file for the person alone", sh(f'stat -c %a {USED}').strip() == '600', sh(f'stat -c %a {USED}'))
     mark = len(events())
-    click(25, 776); nap(2); shot('1381-recommended'); click(*FIRST); nap(2)
+    click(25, 776); nap(2); shot('1601-recommended'); click(*FIRST); nap(2)
     check("and stands first under Recommended", 'launched:zohara-test-app3' in events()[mark:], events()[mark:])
     sh("sed -i 's/^recommended = true/recommended = false/' /tmp/wmtest/conf/desktop.toml"); nap(3)
-    start('testapp2'); shot('1382-off')
+    start('testapp2'); shot('1602-off')
     check("with Recommended off nothing is counted", used() == ['zohara-test-app3'], used())
 finally:
     key('esc'); nap(1)

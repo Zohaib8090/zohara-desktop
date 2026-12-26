@@ -20,12 +20,13 @@ use shell_model::preset::{Edge, LookConfig, ThemeMode};
 use shell_model::screenshot::{self as model, Report, Written};
 use shell_services::shot;
 
-use crate::SurfaceEventCallback;
+use crate::{SurfaceEventCallback, shot_edit};
 
 const TICK_MS: u32 = 250;
 
 /// The keys and labels of the buttons, on the card and in the list.
-const ACTIONS: [(&str, &str); 4] = [("copy", "Copy"), ("open", "Open"), ("folder", "Show in folder"), ("delete", "Delete")];
+const ACTIONS: [(&str, &str); 5] =
+    [("copy", "Copy"), ("edit", "Edit"), ("open", "Open"), ("folder", "Show in folder"), ("delete", "Delete")];
 
 /// The small picture's pixels, made off the thread that draws.
 struct Small {
@@ -89,6 +90,7 @@ fn label(text: &str) -> Label {
 }
 
 pub struct ShotCard {
+    app: Application,
     win: ApplicationWindow,
     css: CssProvider,
     center: Rc<Center>,
@@ -130,6 +132,7 @@ impl ShotCard {
         number.add_css_class("zohara-shot-count");
         count.set_child(Some(&number));
         let this = Rc::new(Self {
+            app: app.clone(),
             count,
             number,
             counting: RefCell::default(),
@@ -295,6 +298,22 @@ impl ShotCard {
 
     /// Does what a button says, off the thread that draws. `entry` is the picture's entry in the list.
     fn act(self: &Rc<Self>, key: &str, path: PathBuf, written: Written, entry: u32) {
+        if key == "edit" {
+            // the editor reads only this file, and leaves it alone until the person saves over it
+            self.event("shot:edit");
+            match shot_edit::open(&self.app, path.clone(), written) {
+                // the card stands over the editor's own buttons: it goes, and the list keeps the picture
+                Ok(()) => {
+                    if self.shown.borrow().as_deref() == Some(path.as_path()) {
+                        self.close();
+                    }
+                }
+                Err(why) => {
+                    self.list(None, why, "", true);
+                }
+            }
+            return;
+        }
         let key = key.to_owned();
         let uri = gio::File::for_path(&path).uri().to_string();
         let weak = Rc::downgrade(self);

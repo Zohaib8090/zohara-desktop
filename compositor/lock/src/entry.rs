@@ -69,15 +69,23 @@ pub enum Key<'a> {
 pub struct Entry {
     typed: Secret,
     pub status: Status,
+    /// The account has no password: Enter with nothing typed is checked too. Without this it is not sent, because an
+    /// empty try counts as a wrong one.
+    pub no_password: bool,
 }
 
 impl Entry {
     pub fn new() -> Self {
-        Self { typed: Secret::new(), status: Status::Ready }
+        Self { typed: Secret::new(), status: Status::Ready, no_password: false }
     }
 
     pub fn characters(&self) -> usize {
         self.typed.characters()
+    }
+
+    /// The password's bytes, as they are typed: borrowed, never copied (the eye shows them).
+    pub fn password(&self) -> &[u8] {
+        self.typed.bytes()
     }
 
     /// A key. Returns the password when it is to be checked now.
@@ -102,7 +110,7 @@ impl Entry {
                 self.status = Status::Ready;
             }
             Key::Enter => {
-                if self.typed.characters() > 0 {
+                if self.typed.characters() > 0 || self.no_password {
                     self.status = Status::Checking;
                     return Some(std::mem::replace(&mut self.typed, Secret::new()));
                 }
@@ -122,6 +130,9 @@ impl Entry {
                 true
             }
             Err(why) => {
+                // the password may have been set while the screen was locked: no more empty tries until the account
+                // has been looked at again
+                self.no_password = false;
                 self.status = Status::Refused(why);
                 false
             }
@@ -158,6 +169,20 @@ mod tests {
         assert!(e.key(Key::Enter).is_none());
         e.key(Key::Backspace);
         assert_eq!(e.status, Status::Ready);
+    }
+
+    #[test]
+    fn an_account_without_a_password_sends_enter_alone_and_is_still_checked() {
+        let mut e = Entry { no_password: true, ..Entry::new() };
+        let sent = e.key(Key::Enter).unwrap();
+        assert!(sent.bytes().is_empty());
+        assert_eq!(e.status, Status::Checking);
+        assert!(!e.answer(Err("no".into())), "the check decides, not the flag");
+        assert!(e.key(Key::Enter).is_none(), "a second empty try would count against an account that has a password now");
+        // looked at again: still no password
+        e.no_password = true;
+        assert!(e.key(Key::Enter).is_some());
+        assert!(e.answer(Ok(())));
     }
 
     #[test]

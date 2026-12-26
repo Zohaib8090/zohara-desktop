@@ -10,7 +10,8 @@ def colour_count(name, hexes, box='360x60+460+470'):
     return int(out or 0)
 white = lambda n: colour_count(n, '#FFFFFF')
 running = lambda: sh('pgrep -x zohara-lock').strip()
-dead = lambda: sh("ps -eo stat= | grep -c '^Z'").strip()
+# only the compositor's own children: the VM's Plasma session on another console leaves its own dead entries behind
+dead = lambda: sh("ps -o stat= --ppid $(pgrep -nx zohara-session) | grep -c '^Z'").strip()
 sh('sudo sh /tmp/wmtest/lock-test-pam.sh on')
 try:
     click(392, 220); typ('a'); check("before the lock typing reaches the window", last('two', 'text').endswith('a'), last('two', 'text'))
@@ -41,7 +42,7 @@ try:
     typ(token); key('ret'); nap(3); shot('192-open'); check("and unlocks", not locked('192-open'), '')
     sh('sudo rm /etc/pam.d/zohara-lock'); key('meta_l', 'l'); nap(3); shot('193-nopam'); typ('c')
     check("with no password service it refuses to lock instead of locking for ever", not locked('193-nopam') and running() == '' and last('two', 'text').endswith('c'), (running(), pixel('193-nopam', 3, 3), last('two', 'text')))
-    check("programs that ended are not left behind as dead entries", dead() == '0', sh("ps -eo pid,stat,comm | grep ' Z'"))
+    check("programs that ended are not left behind as dead entries", dead() == '0', sh("ps -o pid,stat,comm --ppid $(pgrep -nx zohara-session)"))
     errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3"); check("no panic", errs.strip() == '', errs)
 finally:
     sh('sudo sh /tmp/wmtest/lock-test-pam.sh off; pkill -9 -x zohara-lock')
