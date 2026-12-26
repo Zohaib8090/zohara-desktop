@@ -94,9 +94,9 @@ try:
     check("after 10 s with no window the spinner is gone", band('1395-never-gone') == before_never, 'bar still changed')
 
     # singleone from the Start menu: its window comes; a second start brings it forward and starts nothing
-    # (Enter in the search box launches nothing, so Tab goes to the only result first)
+    # (Enter in the search box starts the first result; the second time Tab goes to the result's cell first)
     mark = len(events())
-    key('meta_l'); nap(1); typ('single one'); nap(1); key('tab'); nap(0.5); key('ret'); nap(6)
+    key('meta_l'); nap(1); typ('single one'); nap(1); key('ret'); nap(6)
     check("the Start menu's launch is logged", any('launched:singleone' in l for l in events()[mark:]), events()[mark:][-4:])
     check("its window is in use", state('singleone').get('active') is True, state('singleone'))
     key('meta_l', 'd'); nap(1.5)
