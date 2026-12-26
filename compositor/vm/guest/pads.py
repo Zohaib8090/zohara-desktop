@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Runs as root INSIDE the test VM: a virtual touchpad (100 x 70 mm) driven by lines read from a FIFO, so that libinput
    makes real swipe, pinch and hold events. Distances are in millimetres of finger movement.
-   swipe N DX DY MS | start N | by DX DY MS | lift | pinch MS | hold N MS | quit"""
+   swipe N DX DY MS | start N | by DX DY MS | lift | pinch MS | hold N MS | tap N | tapdrag DX DY | wait MS | quit
+   Several lines written at once are done one after the other, so the times between them are this program's."""
 import fcntl, os, struct, sys, time
 EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
 BTN_LEFT, BTN_TOUCH = 0x110, 0x14a
@@ -51,4 +52,9 @@ while True:
         elif op == "pinch":
             down([(42, 35), (58, 35)]); time.sleep(0.03); move([(-20, 0), (20, 0)], a[0]); lift()
         elif op == "hold": down(row(int(a[0]), 50, 35)); time.sleep(a[1] / 1000); lift()
+        elif op == "tap": down(row(int(a[0]), 50, 35)); time.sleep(0.05); lift()
+        elif op == "tapdrag":
+            down(row(1, 50, 35)); time.sleep(0.05); lift(); time.sleep(0.08)
+            down(row(1, 50, 35)); time.sleep(0.05); move([(a[0], a[1])], 300); time.sleep(0.05); lift()
+        elif op == "wait": time.sleep(a[0] / 1000)
         elif op == "quit": sys.exit(0)
