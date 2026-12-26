@@ -43,6 +43,9 @@ starting (or has no screen or terminal), the script starts Plasma instead, so no
 | Super+1 to Super+4 | Go to desktop 1 to 4 (the others: the bar, the overview, or going round with Super+Ctrl+Left and Right) |
 | Super+Alt+1 to Super+Alt+9 | The taskbar's Nth program: shown, or started when it is pinned and not running (`taskbar-1` to `taskbar-9` in `[shortcuts]`); see "Super+Alt+1 to 9" |
 | Super+Ctrl+Left, Super+Ctrl+Right | The desktop before or after, going round |
+| Super+Ctrl+D | A new desktop, and the screens go to it (`new-desktop`); with `dynamic`, to the empty one at the end. Nothing at 16 |
+| Ctrl+Alt+Tab | The window switcher that stays open when the keys are let go (`sticky-switcher`): arrows or Tab choose, Enter or a click switches, Escape closes. Opens with one window too; another shortcut (and any with Super) closes it and acts; it also closes for the password dialog, or when its screen goes |
+| Super+Ctrl+F4 | Closes the desktop shown (`close-desktop`): its windows go to the one on the left (from the first, the second one's join it); no window is closed. Nothing with one desktop |
 | Super+BackSpace | The desktop shown before the one now (`last-desktop` in `[shortcuts]`); again goes back to the other one. Nothing before the first change |
 | Super+Alt+Up | A normal window becomes as tall as its screen (`maximise-vertical`); again gives back its old size. Not on a maximised, snapped or full-screen window |
 | Super+Alt+Right | A normal window becomes as wide as its screen (`maximise-horizontal`); again gives back its old size |
@@ -65,6 +68,31 @@ starting (or has no screen or terminal), the script starts Plasma instead, so no
 | Alt+Print | The window in use alone (`screenshot-window`): its content, without the title bar the desktop draws. Needs `grim` 1.5 or later |
 | Ctrl+Alt+F1 to F12 | Another console |
 | Ctrl+Alt+Backspace | End the session at once |
+
+### Fine steps, and keys that wait
+
+- Shift with a volume or brightness key steps by 1% instead of 5% (the software light: by 1 instead of 10). The actions
+  are `volume-up-fine`, `volume-down-fine`, `brightness-up-fine` and `brightness-down-fine`. Programs no longer get
+  Shift with these keys, unless the person has given them to something else in `[shortcuts]`.
+- A media key is for a player that plays; with none playing, for the one the last media key controlled
+  (`$XDG_RUNTIME_DIR/zohara-media-last-DISPLAY`); else as before. A pause clicked inside a player is not remembered.
+- Any shortcut may be written `"Release:Super+X"` (acts when the key is let go) or `"Hold:Super+X"` (acts after 600 ms).
+  There are none by default. Another key in between cancels. A plain shortcut of the same keys then acts on a short press,
+  when they are let go. An action written only this way loses its usual keys, as with any key of your own. Not for
+  `XF86PowerOff`, `lock` or the two window switchers. Nothing fires on a locked screen (unless the action works there), while a
+  program has the shortcuts, or once the overview, switcher, displays panel or a chooser has opened.
+
+### Double-click time, finger marks and hold as right click
+
+- `[mouse] double_click_ms` (100 to 2000): the time between two clicks of a double click on our title bars and in the
+  screenshot chooser; the shell also sets the GNOME key `org.gnome.desktop.peripherals.mouse double-click` from it, for
+  GTK programs, and resets the key when the setting is removed (only if it set it). Left out: 500 ms on title bars, 400 ms
+  in the chooser, and the key is not touched. Qt, KDE and X11 programs are not told.
+- `[touchscreen] show_touches` draws a ring under each finger (at most ten).
+- `[touchscreen] hold_right_click` lists programs by `app_id` (`*` and `?` allowed; at most 64 patterns). In those, one
+  finger held still (within 12 points) for 600 ms on a window becomes a right click: the program's touch is cancelled
+  first. Not on a title bar, a menu, a bar or a panel. Empty by default: GTK programs handle a long press themselves and
+  would show two menus.
 
 ## Screenshots
 
@@ -149,13 +177,15 @@ can be saved (full disk, no folder, no `grim`) the card says why, also with `car
 ## Start menu power entries
 
 Sleep, restart and shut down ask the system (`systemctl`), Log out ends this login session, Lock starts `zohara-lock`.
+Hibernate and "Restart to firmware settings" (press it twice) are there when `logind` offers them (D125).
 Tested in the VM; after a suspend the VM's own graphics driver does not bring the picture back, so that part is not
 tested.
 
 ## Power menu (Super+X)
 
-A small panel by the bar, in the start menu's look: Settings, Terminal, Files, Task manager, Run..., Lock, Sleep, Sign
-out, Restart, Shut down. An entry for a program that is not installed is left out (Settings: `zohara-settings`; Terminal:
+A small panel by the bar, in the start menu's look: Settings, Terminal, Files, Task manager, Run..., Lock, Sleep,
+Hibernate, Sign out, Restart to firmware settings (asks first), Restart, Shut down. Hibernate and the firmware entry are
+there only when `logind` offers them (D125). An entry for a program that is not installed is left out (Settings: `zohara-settings`; Terminal:
 `ZOHARA_TERMINAL` or the first of foot, kitty, alacritty, konsole, xterm; Files: `xdg-open`; Task manager: the first of
 plasma-systemmonitor, gnome-system-monitor, missioncenter, xfce4-taskmanager; Lock: `zohara-lock`). Sign out, Restart and
 Shut down ask first with Cancel focused. Escape or a click outside closes it. The power entries use the same commands as
@@ -247,6 +277,10 @@ Bluetooth, real battery or real screen light there.
 * Dragging a maximised or snapped window's title bar gives it its old size back.
 * Dragging a window to the left or right edge snaps it to that half; dragging it to the top maximises it. With a finger
   the edge is wider. While the window is held at such an edge, an outline shows where it will land.
+* `[windows] drag_to_desktop = true` (default off): a dragged window held at the left or right edge for 0.7 s goes to the
+  desktop on that side, still in hand; its dialogs go too. It happens once per visit to the edge, only at an outer edge
+  of the screens and never round from the last desktop to the first. Let go sooner and it snaps to the half as always
+  (also after the change, if let go while still at the edge). `desktops.rs` (`flip_side`, `EdgeWatch`, `edge_flip`).
 * Until a bar lists the windows, a click or tap on empty ground with every window minimised brings the last one back.
 * Shaking a dragged title bar (three turns of at least 60 points, within 0.9 s) minimises the other windows of the
   desktop (dialogs of the shaken window stay); shaking again brings them back. `[windows] shake = false` turns it off.
@@ -374,6 +408,7 @@ lit. The overview is drawn over the windows and the wallpaper, under the bars an
 | Delete, middle click, click on the cross of a picture | Asks that window to close; it leaves the overview, the rest stay |
 | Drag a picture onto a desktop of the strip | The window moves to that desktop and leaves the overview; the rest stay |
 | Click on a desktop of the strip | Goes to that desktop and leaves the overview, after 0.35 s (the wait is for a second click) |
+| Drag a desktop of the strip onto another | It takes that place, with its name and windows (not with a finger) |
 | Click on a desktop's name twice quickly | Renames it: the letters typed (up to 24) replace the name, Enter keeps it, an empty name gives the number back, Escape gives the rename up; the overview stays open |
 | Click the plus at the end of the strip | A new desktop at the end (not with `dynamic`, at most 16) |
 | Click the small cross on an empty desktop that is not the one shown | Removes it; the desktops after it come down one (not with `dynamic`) |
@@ -405,7 +440,8 @@ lit. The overview is drawn over the windows and the wallpaper, under the bars an
 * Not in it: the rounded corners and frames of the windows, and the desktop-entry icons (only a program's own icon is shown).
 * Logged as `overview: opened with N windows on M screens`, `overview: tile I at x y w h`, `overview: desktop D at x y w h`,
   `overview: chose tile I`, `closed tile I`, `moved tile I to desktop D`, `went to desktop D`, `overview: closed`, and
-  `overview: desktop added, N in all`, `overview: desktop D removed, N left` and `overview: leaving`.
+  `overview: desktop added, N in all`, `overview: desktop D removed, N left`, `overview: desktop moved D to E` and
+  `overview: leaving`; the keys and the edge log `desktops: closed D, N left` and `desktops: window carried to D`.
 * Code: `frame/overview.rs` (the grid, the strip and the mark are pure functions with unit tests; the rest is the State's
   methods), `render/desktop.rs` draws it, `input.rs` takes the keys and clicks, `Action::Overview` in `config.rs`.
   Test 98 (`vm/tests/98-overview.py`) and test 103 (`vm/tests/103-overview-more.py`, minimised cards, the full-screen opening,
@@ -607,6 +643,7 @@ repeat_rate = 25
 repeat_delay = 200
 num_lock = true                # Num Lock when the session starts; left out: as it is
 on_screen = "auto"             # the on-screen keyboard by itself: auto (a touch screen and a finger), always, or never
+per_window = false             # each window keeps the layout it was left with (a panel or bar changes nothing); a new one starts with the first
 
 [touchpad]                     # [mouse] takes natural_scroll, speed, acceleration, left_handed, scroll_speed, hide_after and hide_while_typing too; the rest are touchpad only
 tap = true
@@ -618,6 +655,24 @@ left_handed = false             # the left button is the main one (mouse and tou
 scroll_speed = 1.0              # 0.1 to 10: the scroll amount programs get (mouse and touchpad)
 natural_scroll = false
 speed = 0.0                    # -1 to 1
+# each of these left out is the device's own choice; all but middle_emulation are [touchpad] only
+tap_drag = true                # tap, then slide: drags
+drag_lock = "timeout"          # "off", "timeout" (a lifted finger may come back) or "sticky" (held until a tap)
+tap_buttons = "left-right-middle"   # or "left-middle-right": what one, two and three finger taps press
+scroll_method = "two-finger"   # or "edge" or "none"
+disable_while_trackpointing = true
+middle_emulation = false       # left and right pressed together are the middle button (also under [mouse])
+three_finger_drag = false      # three fingers drag; libinput then gives no three-finger swipes: use four
+
+[trackpoint]                   # a pointing stick (udev ID_INPUT_POINTINGSTICK); a value left out is the one under [mouse]
+speed = 0.0                    # -1 to 1
+acceleration = "flat"          # or "adaptive"
+natural_scroll = false
+middle_emulation = false
+
+[touchscreen]                  # also `enabled` (the touch screen itself on or off)
+show_touches = false           # a soft ring under each finger (not in captures, not while locked)
+hold_right_click = []          # app_id patterns ("*": every program) where a finger held still is a right click
 
 [power]
 screen_off_after = 600        # seconds without input; 0 never
@@ -654,7 +709,7 @@ terminal = "Super+T"
 close = ["Alt+F4", "Super+Q"]
 ```
 
-Actions: `pick-colour` (Super+Shift+C), `terminal`, `close`, `maximise`, `lower`, `minimise`, `fullscreen`, `next-window`, `next-program-window` (Alt+`), `screenshot`, `snap-left`, `snap-right`, `lock`, `window-menu`, `next-layout`, `volume-up`, `volume-down`, `volume-mute`, `mic-mute`, `brightness-up`, `brightness-down`, `quick-settings`, `notifications`, `clipboard`, `emoji`, `power-menu`, `last-desktop` (Super+BackSpace), `maximise-vertical` (Super+Alt+Up), `maximise-horizontal` (Super+Alt+Right), `snap-layouts` (Super+Z).
+Actions: `pick-colour` (Super+Shift+C), `terminal`, `close`, `maximise`, `lower`, `minimise`, `fullscreen`, `next-window`, `next-program-window` (Alt+`), `screenshot`, `snap-left`, `snap-right`, `lock`, `window-menu`, `next-layout`, `volume-up`, `volume-down`, `volume-mute`, `mic-mute`, `brightness-up`, `brightness-down`, `quick-settings`, `notifications`, `clipboard`, `emoji`, `power-menu`, `last-desktop` (Super+BackSpace), `maximise-vertical` (Super+Alt+Up), `maximise-horizontal` (Super+Alt+Right), `snap-layouts` (Super+Z), `new-desktop` (Super+Ctrl+D), `close-desktop` (Super+Ctrl+F4), `sticky-switcher` (Ctrl+Alt+Tab).
 Hiding the pointer is a `[mouse]` setting only (`touchpad` refuses it): `hide_after = 30` hides it after that many seconds
 without a movement (1 to 86400; 0, the default, never), `hide_while_typing = true` hides it while keys are pressed. It comes
 back at the first movement, click or scroll; a touch does not bring it back. Hiding only changes the drawing: the pointer
@@ -683,6 +738,7 @@ The compositor talks to `logind` over D-Bus (only as the session on the real scr
 suspend_after = 0                # on mains: seconds without input, then suspend; 0 never
 suspend_after_on_battery = 900   # the same on battery; 0 never
 lid_close = "sleep"              # "sleep", "lock" or "nothing"
+sleep_mode = "sleep"             # or "sleep-then-hibernate" (D125)
 ```
 
 * Times are 0 or 10 to 86400 seconds. A wrong value keeps the settings in use, as for the whole file.
@@ -927,6 +983,19 @@ which GTK scales (it does not scale px sizes), and its bars grow thicker above 1
 Not tested: the shell's own text at 2 on a real screen, the look of the bar, the panels, the title
 bar and the overview at 2, the slider's clicks. VM test 105 is written (`compositor/vm/tests/105-text-size.py`) and passes.
 
+## Taskbar: this desktop only, and the attention sign (D120)
+
+- `[windows] taskbar_this_desktop = true` (default off): the taskbar lists the windows of the desktop shown and those on
+  all desktops. The compositor writes the others (minimised ones too, at most 64) to `zohara-elsewhere-DISPLAY` in the
+  runtime directory, one `app id<TAB>title` line each, and the file is empty while the setting is off (`control.rs`,
+  `sync_elsewhere_file`). The shell takes out one button for each line (`shell_model::marks::drop_elsewhere`); only the
+  drawing is filtered. Titles go to no log.
+- Two windows with the same program and title on different desktops: the button of the window in use is never the one
+  hidden, but of two not in use the wrong one may be. A pinned program running only on another desktop shows as not
+  running. Super+Alt+1 to 9 still counts the programs of every desktop.
+- A window that asked for attention and was not gone to has an orange dot in the window switcher: at the right of its
+  title in the thumbnails, at the right end of its row in the list.
+
 ## Window switcher
 
 Alt+Tab or Super+Tab, with the key held, opens a panel in the middle of the screen under the pointer. It lists the windows
@@ -1121,12 +1190,65 @@ VM tests 87 and 88 pass. `ZOHARA_SNOOZE_SECONDS` shortens the hour for them.
 
 VM test 111 (`compositor/vm/tests/111-notifications-more.py`) is written and has not been run.
 
+## Keyboard on the bar, Super+X and flyouts
+
+| Keys | What | `[shortcuts]` name |
+|---|---|---|
+| Super+T | The keyboard goes to the taskbar: Start, Task view, desktops and program buttons | `taskbar-keys` |
+| Super+B | The keyboard goes to the status end: tray, drives, layout, status, notifications, clock | `tray-keys` |
+| Super+S | Opens or closes the start menu (Super alone still does) | `start-menu` (naming it replaces Super+S, not the lone Super) |
+
+* In the bar: arrows, Tab, Home and End move; Enter or Space presses; the Menu key or Shift+F10 opens a program
+  button's menu; Esc, the same shortcut again or a click elsewhere gives the keyboard back. With a full-screen window
+  nothing happens (the bar is hidden) and the request is dropped after a second. An auto-hidden bar comes up.
+* A shortcut of your own on the same chord wins over these.
+* Super+X also lists Apps, Display, Sound, Network, Bluetooth, Power and About (when `zohara-settings` is installed),
+  above Settings. The first entry has the keyboard; a letter jumps to the next entry starting with it. On a low screen
+  the rows close up so that all fit; only on a very low screen does the panel scroll.
+* The notification list closes when the keyboard leaves it (a click elsewhere); the Run box closes on a click beside it (not one
+  on a bar or a docked on-screen keyboard, which it does not cover).
+* Code: `crates/shell-surface/src/bar_keys.rs`, `bar.rs`, `power.rs`, `run.rs`, `notifications.rs`. VM test 144: passes (2026-12-26).
+
+## Taskbar by mouse
+
+* The wheel over the task buttons goes to the next (down) or previous window in the bar's order. A list with more
+  buttons than fit is scrolled instead, as before.
+* Something dragged and held over a task button for half a second brings its window forward, so that it can be dropped
+  there; on a group's button the window used last. An auto-hidden bar comes up for a drag too. A window on another
+  desktop does not come while the drag is held (the desktops do not change during a grab).
+* A right click on the Start button opens the Super+X menu.
+* **End task**, below Close in a button's menu, ends the program: the first click changes it to "End now - unsaved work is
+  lost", a second click after a moment does it. TERM first, KILL after the grace time, as Force quit. It ends the whole
+  process (every window of it), and never the shell, the lock screen, X11 programs or another user's programs. A group's
+  button means every window of that program. A window's button ends nothing when windows of two programs have the same
+  program id and title (two terminals in one folder, say): which was meant cannot be told. No setting: the second click
+  is the guard.
+* Control socket: `end-task APP [TITLE]` (the title exactly, or its start when longer than the request holds), taken from
+  the compositor's own shell only and never while locked. A shell started by hand can therefore not end a task.
+* While a button's menu is open the card of its windows stays shut, and the keyboard is in the menu. The item Enter will
+  press is ringed, also where the menu was opened by mouse (so the first item is ringed as the menu opens).
+* VM test 143: passes (2026-12-26).
+
+## Start menu search
+
+* A typing slip still finds a program: from four letters one slip (a letter added, left out, changed, or two swapped),
+  from eight letters two. Such finds come after every exact match.
+* Among equally good matches the program started more often from the menu comes first, so what Enter starts can change.
+  The record is `~/.local/state/zohara/app-use.tsv` (an id and a count; never what was typed; readable by you only).
+  "Forget what I use" under the results removes it. `rank_by_use = false` under `[launcher]` in `desktop.toml` keeps the
+  order by name and records nothing.
+* `wifi`, `sound`, `display` and the like also list a "Settings: ..." row that opens that page (when `zohara-settings`
+  is installed). Enter opens it when no program matches.
+* From the search box, Down moves into the results, the arrows move among them and Enter starts one.
+* Code: `crates/shell-model/src/search.rs`, `settings_pages.rs`, `crates/shell-services/src/app_use.rs`. VM test 142:
+  passes (2026-12-26).
+
 ## Sums in the start menu
 
 Typing a sum in the start menu search shows its answer above the results: `2+3*(4-1)` gives `= 11`. Enter copies the
 answer to the clipboard. Operators: `+ - * / ^ %` (`%` is the remainder, `^` binds tighter than `*` and goes right to
 left, `-2^2` is -4), brackets, decimals with a point. A lone number, a word or a broken sum gives no answer, and Enter
-copies nothing. Limits: 64 characters, 32 levels of brackets or signs, results must be finite. Code:
+then starts the first program found: the name itself, then names that start with the text, then a word that does. Limits: 64 characters, 32 levels of brackets or signs, results must be finite. Code:
 `crates/shell-model/src/calc.rs` (no eval, no program run, unit tests). The line shows only when the text has an
 operator. Answers from 1e21 up, or under 1e-9, are written as powers of ten (`1e300`). VM test 80 (`compositor/vm/tests/80-sums-and-show-desktop.py`) passes.
 
@@ -2233,11 +2355,11 @@ NOT TESTED / NOT DONE:
 
 ## Power button, lid and logind blocks (lane A, A2, D105)
 
-- Settings in `[power]`: `power_button = "sleep"` (or `"menu"` for the power menu, `"lock"`, `"shutdown"`, `"nothing"`),
+- Settings in `[power]`: `power_button = "sleep"` (or `"hibernate"`, `"menu"` for the power menu, `"lock"`, `"shutdown"`, `"nothing"`),
   `lid_close = "sleep"` (or `"lock"`, `"nothing"`). Unknown words are refused with the key named. `lid_close` wins when it
   is written; otherwise the old `suspend_on_lid_close = false` means `"nothing"` (`Power::lid()`, `config.rs`).
 - Shortcut `power-button`, usual key `XF86PowerOff`, allowed while locked. What it does is one pure function,
-  `power_keys::button_effect(choice, locked, woke)`: while locked only `sleep` acts; a press that lit screens which were
+  `power_keys::button_effect(choice, locked, woke)`: while locked only `sleep` and `hibernate` act; a press that lit screens which were
   off only wakes them (`idle.woke`, set by `someone_is_here`, which runs before the key is read). Presses during a sleep
   and for 3 s after a wake are dropped, so the press that woke the machine does not send it back to sleep.
 - The physical `XF86PowerOff` key passes no filter and no panel: it skips slow, bounce and sticky keys (`keys_help.rs`;
@@ -2434,3 +2556,85 @@ NOT TESTED / NOT DONE:
   device; those that reach the compositor after the switch are dropped by the guard. Doubt: a touch screen that does not
   offer DISABLED in its send-events modes is dropped by the compositor alone, so libinput still sees its touches.
 
+
+## Motion: full screen, one speed, reduced motion (D121)
+
+- Going into and out of full screen stretches the window like maximise does (`windows.rs`, `fullscreen` and
+  `unfullscreen`); while it moves it is drawn with the desktop, so the bars are over it for that moment. The old picture
+  is stretched while the program redraws: slow programs, games and X11 programs may flash.
+- `[appearance] animation_speed = 1.0` (0.25 to 4; 2 is twice as fast) divides the time of the compositor's movements
+  (windows, desktops, menus). It does not change programs' own animations or fixed effects (bell flash, pointer finder,
+  dimming).
+- With animations off (`animations = false`, the Accessibility page, the `animations off` request) the shell also sets
+  `org.gnome.desktop.interface enable-animations` to false, and back to true only if it was the one that switched it off
+  (`crates/shell-parts/src/motion.rs`, noted in `~/.local/state/zohara/motion.shell`; the text size's one-second timer).
+  The key belongs to the account: a session that ends with animations off leaves it off until the next Zohara session.
+  Qt and KDE programs are probably not reached (not checked).
+VM runs (2026-12-26): tests 145 (desktops), 146 (this desktop only, sticky switcher, dot), 147 (full screen, speed,
+reduced motion), 148 (pointer devices), 149 (keys) and 150 (touch) pass in the VM. Nothing here was tried on real hardware.
+
+## Hibernate, firmware restart and programs that block (D125)
+
+- The shell asks `logind` once at its start, on a thread (`busctl`, `shell-services/src/logind.rs`): `CanHibernate` and
+  `CanRebootToFirmwareSetup`. Only a plain `yes` adds "Hibernate" (`systemctl hibernate`) and "Restart to firmware
+  settings" (`systemctl reboot --firmware-setup`; asks first) to the power menu and the start menu's Power list. A swap
+  set up later is seen after the next sign-in. The power menu logs `power-menu:entries A|B|...` when it opens.
+- Before Sleep, Hibernate, Restart, firmware restart and Shut down the shell reads `ListInhibitors`. Programs holding a
+  `block` lock on `sleep` or `shutdown` (not delay locks, not our own) are listed in the sign-out card as "name: reason"
+  (control and bidi marks removed, cut to 80 characters), with "Go back" and "<action> anyway". While the card waits
+  the list is asked again each second; when the last lock goes the action runs by itself. A sleep asks no window to close.
+- "anyway" over a lock runs `systemctl --check-inhibitors=no`, so `logind` asks for an administrator's password
+  (polkit `*-ignore-inhibit`), in our password dialog. Session-level (portal) inhibitors are not listed.
+- `[power] sleep_mode = "sleep"` (default) or `"sleep-then-hibernate"`: where `CanSuspendThenHibernate` says `yes`,
+  idle, lid, power key, battery and the shell's Sleep use `SuspendThenHibernate`. The compositor tells the shell in
+  `zohara-sleep-mode` in the runtime folder. The delay is systemd's `HibernateDelaySec`. The lock screen's own Sleep
+  button still only suspends.
+- `[power] power_button = "hibernate"` hibernates, or suspends where the machine cannot.
+- VM test `compositor/vm/tests/151-power-entries.py`: passes in the VM (2026-12-26). Not tested: a real hibernation or firmware
+  restart, the password dialog over a lock.
+
+## Battery and light (D126)
+
+```toml
+[power]
+battery_saver_percent = 20      # 0 (never) or 1 to 50
+battery_saver_brightness = 70   # percent of the level before, 30 to 100
+dim_on_battery = 0              # percent taken off when the charger goes, 0 (off) to 60
+keyboard_light_off_after = 0    # 0: only with the screens; 5 to 3600 seconds
+
+[notices]
+charger = true                  # the "Charger connected, 57%" and "On battery, 57%" cards
+```
+
+- The compositor reads the supplies once a second (`power_events.rs`, real screen only). The first reading is where it
+  starts; a new state must hold two readings. A charger that came or went during a sleep is acted on the same, with no
+  card.
+- At the saver level on battery, once: `zohara-shell --notice saver on N` (power mode to power-saver through
+  `powerprofilesctl`, light to N percent of what it was, a card). The charger coming puts back the light and the mode, only
+  where they are still what was set. The mode from before is kept in `~/.local/state/zohara/saver-mode`, so a shell that
+  restarts still puts it back when the charger next comes; the light from before is forgotten by a restart. A machine
+  that was charged while off keeps power-saver until the charger next comes. Without power-profiles-daemon only the
+  light changes. These are on by default. The kept mode is unit tested only.
+- A leaf stands beside the battery in the status button while the power mode is power saver, however it was chosen
+  (a D-Bus property watch on `org.freedesktop.UPower.PowerProfiles`, no polling).
+- The keyboard light goes out with the screens, or after its own time without a key, movement or touch (a playing video
+  does not count), and returns unless something else set it meanwhile. The real light is written through logind's
+  `SetBrightness`; `ZOHARA_LEDS_DIR` names a stand-in. A compositor that ends while the light is out leaves it out.
+- The backlight follows an even curve: `raw = floor + (max - floor) * (percent / 100)^2`, floor 1% of max. The percent
+  shown therefore differs from before (half the raw range reads about 71%). Keyboard lights stay linear.
+- VM test `compositor/vm/tests/152-battery-light.py`: passes in the VM (2026-12-26), and so do tests 42 and 43 with their new
+  raw values. Not tested: real ACPI and USB-C supplies, a real panel, a real keyboard light.
+
+## Volume above 100% and network details (D127)
+
+- Quick settings, Sound page: "Allow volume above 100%". The setting is the file `$XDG_STATE_HOME/zohara/volume-boost`
+  (absent: the cap is 100%). With it the slider, the volume keys and a scroll on the status button reach 150% for the
+  output only (`wpctl -l 1.5`); microphones and single programs stay at 100%. Over 100% the slider and the key's card say
+  "Above 100% can damage speakers or your hearing". Switching it off lowers a level above 100 back to 100. A level another
+  program set above 100% is now shown as it is (the slider goes to 150 while it is so).
+- Network page: under the Wi-Fi network in use the signal, band and channel, security, link speed, IP address and router;
+  a "Cable" section at the foot of the page with the speed (`/sys/class/net/*/speed`), address and router. Read only
+  while the page is up. The main page says "No internet" or "Sign-in page needed" as `nmcli networking connectivity`
+  says (NetworkManager's last check; no new check is made).
+- The battery charge limit of the plan is NOT built: it needs a root helper and a separate security review.
+- VM test `compositor/vm/tests/153-quick-details.py`: passes in the VM (2026-12-26). Not tested: real speakers, real radios.
