@@ -51,6 +51,7 @@ fn all_apps_starts_at_the_top_with_the_keyboard_on_back() {
     let seen = Rc::clone(&events);
     let menu = build_start_menu(
         &LauncherConfig {
+            rank_by_use: false,
             style: "grid".to_owned(),
             width: 520,
             recommended: true,

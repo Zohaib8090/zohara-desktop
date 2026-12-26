@@ -34,6 +34,7 @@ fn enter_copies_the_answer_to_what_is_in_the_box() {
     gtk4::init().unwrap();
     let menu = build_start_menu(
         &LauncherConfig {
+            rank_by_use: false,
             style: "grid".to_owned(),
             width: 520,
             recommended: true,
