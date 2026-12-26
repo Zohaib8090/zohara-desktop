@@ -183,6 +183,7 @@ impl State {
 
     /// The screen locks or another console takes over: held modifiers, waiting keys and a held button are let go.
     pub(crate) fn let_go_of_keys(&mut self) {
+        self.timed_keys.cancel();
         let feed = self.keys.reset();
         self.drop_keys(feed);
         let steps = self.mouse_keys.let_go();
