@@ -84,3 +84,5 @@ try:
     errs = sh("grep -i -E 'panic|CRITICAL' /tmp/wmtest/shell.log"); check("no panic", errs.strip() == '', errs)
 finally:
     sh(user + 'systemctl --user start plasma-plasmashell.service')
+    # the low battery switched the battery saver on, and no charger comes to switch it off again
+    sh('powerprofilesctl set balanced 2>/dev/null')

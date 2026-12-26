@@ -36,9 +36,10 @@ check("volume up takes the mute off", volume() == 'Volume: 0.60', volume())
 sh(RT + 'wpctl set-volume @DEFAULT_AUDIO_SINK@ 98%'); press('volumeup', 'volumeup')
 check("never above 100%", volume() == 'Volume: 1.00', volume())
 press('brightnessup'); shot('424-light')
-check("brightness up", light() == '550' and 'osd brightness 55 0' in events(), (light(), events()[-4:]))
+# the light follows an even curve (D126): 500 of 1000 reads as 70%, and a step is 5 of those
+check("brightness up", light() == '567' and 'osd brightness 75 0' in events(), (light(), events()[-4:]))
 press('brightnessdown', 'brightnessdown')
-check("brightness down", light() == '450', light())
+check("brightness down", light() == '428', light())
 
 # the Lock entry of the power menu
 ctl = lambda c: (sh(f'echo "{c}" > /tmp/wmtest/ctl'), nap(1.5))
@@ -50,7 +51,7 @@ check("Lock locks the screen", 'power:lock' in events() and sh('pgrep -x zohara-
 before = volume(); press('volumedown')
 check("volume works on the lock screen", volume() == 'Volume: 0.95', (before, volume()))
 press('brightnessup')
-check("brightness too", light() == '500', light())
+check("brightness too", light() == '495', light())
 import os; typ(open(os.path.join(D, 'password')).read().strip()); key('ret'); nap(3); shot('428-unlocked')
 check("the password opens it again", sh('pgrep -x zohara-lock | wc -l').strip() == '0', sh('pgrep -a zohara-lock'))
 
