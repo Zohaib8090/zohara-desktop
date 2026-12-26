@@ -718,6 +718,16 @@ impl NotificationsUi {
     }
 }
 
+/// Whether the list closes: it had the keyboard, has it no longer, and nothing of its own holds it.
+fn light_dismiss(had: bool, active: bool, own_popover: bool) -> bool {
+    had && !active && !own_popover
+}
+
+fn has_open_popover(widget: &gtk4::Widget) -> bool {
+    widget.downcast_ref::<gtk4::Popover>().is_some_and(gtk4::prelude::WidgetExt::is_visible)
+        || std::iter::successors(widget.first_child(), gtk4::prelude::WidgetExt::next_sibling).any(|c| has_open_popover(&c))
+}
+
 fn layer_window(
     app: &Application,
     title: &str,
@@ -757,6 +767,8 @@ pub struct NotificationsUi {
     css: CssProvider,
     look: std::cell::RefCell<(LookConfig, NotificationSizes, Edge)>,
     open: Cell<bool>,
+    /// The list has had the keyboard since it was opened: only then does losing it close the list.
+    had_keyboard: Cell<bool>,
     queued: Cell<bool>,
     /// Popups last put on the screen, so each is reported once.
     reported: Cell<u32>,
@@ -842,6 +854,7 @@ impl NotificationsUi {
             css,
             look: std::cell::RefCell::new((look.clone(), *sizes, bar_edge)),
             open: Cell::new(false),
+            had_keyboard: Cell::new(false),
             queued: Cell::new(false),
             reported: Cell::new(0),
             on_event,
@@ -865,6 +878,27 @@ impl NotificationsUi {
             pressed: RefCell::default(),
             on_program: RefCell::default(),
         });
+
+        // the list closes when the keyboard leaves it: a click elsewhere
+        {
+            let weak = Rc::downgrade(&ui);
+            panel.connect_is_active_notify(move |panel| {
+                let Some(ui) = weak.upgrade() else { return };
+                if panel.is_active() {
+                    ui.had_keyboard.set(true);
+                } else if ui.had_keyboard.get() {
+                    let weak = weak.clone();
+                    // it may be away for a moment as something of the list's own opens
+                    glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                        let Some(ui) = weak.upgrade() else { return };
+                        let holds = has_open_popover(ui.panel.upcast_ref());
+                        if light_dismiss(ui.had_keyboard.get(), ui.panel.is_active(), holds) {
+                            ui.set_open(false);
+                        }
+                    });
+                }
+            });
+        }
 
         let keys = EventControllerKey::new();
         {
@@ -995,6 +1029,7 @@ impl NotificationsUi {
 
     pub fn set_open(self: &Rc<Self>, open: bool) {
         if self.open.replace(open) != open {
+            self.had_keyboard.set(false);
             // closed with a box or the settings open: that one is not held on the screen for ever
             if !open {
                 // the words stay in the list; the pop-ups' time runs again
@@ -1363,6 +1398,14 @@ impl NotificationsUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_list_closes_only_after_it_has_had_the_keyboard() {
+        assert!(!light_dismiss(false, false, false), "inactive before it was ever active");
+        assert!(!light_dismiss(true, true, false));
+        assert!(!light_dismiss(true, false, true), "its own menu has the keyboard");
+        assert!(light_dismiss(true, false, false));
+    }
 
     #[test]
     fn a_finger_that_rested_on_a_card_did_not_click_it() {
