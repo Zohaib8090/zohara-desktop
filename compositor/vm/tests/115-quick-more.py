@@ -97,12 +97,15 @@ try:
     reopen(); press('qs-net', wait=6)
     press('qs-join-0', wait=4); shot('1155-listed')
     check("the other network's saved connection does not count: the password is asked for", 'qs-net-password' in places(), sorted(places()))
-    typ('wrongpassword'); key('ret'); nap(30)
+    typ('wrongpassword'); key('ret')
+    # a refusal may take the whole 30 seconds the shell allows, and its cleaning up: until then the field takes no keys
+    check("the panel says so when the password is refused", wait_for(lambda: 'qs-net-password' not in places(), 60, 1), sorted(places()))
     check("a wrong password does not join it", on_air() != 'yes:ZoharaListed', on_air())
     check("and the saved connection of the same name is still there", other() == 'ZoharaOther', other())
     press('qs-join-0', wait=4); typ(PASSWORD[:5])
     press('qs-vpn-0', wait=8); press('qs-vpn-0', wait=8)
-    press('qs-net-password', wait=1); key('end'); typ(PASSWORD[5:]); key('ret'); nap(25)
+    press('qs-net-password', wait=1); key('end'); typ(PASSWORD[5:]); key('ret')
+    wait_for(lambda: on_air() == 'yes:ZoharaListed', 50, 2)
     check("a password typed across a redraw joins the network", on_air() == 'yes:ZoharaListed', on_air())
 
     press('qs-vpn-0', wait=8)
@@ -172,6 +175,8 @@ try:
     check("the stay-awake tile holds the screens on", held() == 'on', held())
     press('qs-tile-stay-awake')
     check("and again lets them go", held() == 'off', held())
+    # an earlier test's low battery may have left the saver on, with no charger to switch it off
+    sh('powerprofilesctl set balanced'); reopen()
     press('qs-tile-battery-saver')
     check("battery saver sets the power mode to power-saver", sh('powerprofilesctl get').strip() == 'power-saver', sh('powerprofilesctl get'))
     press('qs-tile-battery-saver')
