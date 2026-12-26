@@ -52,6 +52,9 @@ const ICON: i32 = 20;
 const CARD_ICON: i32 = 48;
 /// How far the title's text and icon are from the cell's left edge, in points.
 const PAD: i32 = 6;
+/// The side of the sign that a window asked for attention, in points, and its colour.
+pub(super) const DOT: i32 = 8;
+pub(super) const DOT_COLOUR: Rgb = [255, 149, 0];
 /// The title's text size in points, before the text size setting.
 const TEXT: f32 = 13.0;
 /// The panel is never smaller than this share of its first size, however small the screen.
@@ -167,8 +170,9 @@ pub fn move_choice(len: usize, cols: usize, chosen: usize, key: SwitcherKey) -> 
 pub struct Key {
     grid: Grid,
     chosen: usize,
-    /// Per shown cell: its title, its badge's title (none where it has a program's icon) and whether it is minimised.
-    cells: Vec<(String, Option<String>, bool)>,
+    /// Per shown cell: its title, its badge's title (none where it has a program's icon), whether it is minimised and
+    /// whether it asked for attention.
+    cells: Vec<(String, Option<String>, bool, bool)>,
     light: bool,
     scale: i32,
     /// The text size, in thousandths.
@@ -257,7 +261,7 @@ fn paint(font: Option<&FontVec>, key: &Key) -> Vec<u8> {
         }
     }
     let px = TEXT * (key.text as f32 / 1000.0) * 1.2 * k as f32;
-    for (n, (title, mark, minimised)) in key.cells.iter().enumerate() {
+    for (n, (title, mark, minimised, asked)) in key.cells.iter().enumerate() {
         let index = grid.items().start + n;
         let Some(cell) = grid.cell_at(index) else { continue };
         let rel = cell.loc - grid.panel.loc;
@@ -285,10 +289,28 @@ fn paint(font: Option<&FontVec>, key: &Key) -> Vec<u8> {
             paint_badge(&mut pixels, w, font, mark, mark_at, side);
         }
         let text_x = x0 + (PAD + ICON + PAD) * k;
-        let shown = fitted(font, title, px, (x0 + cw - PAD * k - text_x) as f32);
-        text(&mut pixels, w, font, &shown, px, (text_x, x0 + cw - PAD * k), (y0, band), p.ink);
+        let mut end = x0 + cw - PAD * k;
+        if *asked {
+            let dot = cell_dot(cell, grid.title);
+            let (side, at) = ((dot.size.w * k), dot.loc - grid.panel.loc);
+            for y in 0..side {
+                for x in 0..side {
+                    let shape = rounded((x as f32 + 0.5, y as f32 + 0.5), (0.0, 0.0, side as f32, side as f32), side as f32 / 2.0);
+                    blend(&mut pixels, w, at.x * k + x, at.y * k + y, DOT_COLOUR, shape);
+                }
+            }
+            end = at.x * k - PAD * k;
+        }
+        let shown = fitted(font, title, px, (end - text_x) as f32);
+        text(&mut pixels, w, font, &shown, px, (text_x, end), (y0, band), p.ink);
     }
     pixels
+}
+
+/// Where the sign that a cell's window asked for attention is: at the right end of its title band.
+fn cell_dot(cell: Rect, title: i32) -> Rect {
+    let side = DOT.min(title.max(1));
+    Rect::new((cell.loc.x + cell.size.w - PAD - side, cell.loc.y + (title - side) / 2).into(), (side, side).into())
 }
 
 /// Paints the panel with its cells, and adds it to `out`: the programs' icons and the live pictures first, in front of
@@ -313,7 +335,7 @@ where
         .map(|(w, icon)| {
             let title = if hidden(w) { String::new() } else { title_of(w) };
             let mark = (icon.is_none() && !title.is_empty()).then(|| title.clone());
-            (title, mark, state.minimized.contains(w))
+            (title, mark, state.minimized.contains(w), state.protocols.attention.contains(w))
         })
         .collect();
     let key = Key { grid: grid.clone(), chosen: s.chosen, cells, light: state.frames.metrics.light, scale: k, text: (state.frames.text * 1000.0).round() as u32 };
@@ -374,6 +396,18 @@ mod tests {
 
     fn overlap(a: Rect, b: Rect) -> bool {
         a.loc.x < b.loc.x + b.size.w && b.loc.x < a.loc.x + a.size.w && a.loc.y < b.loc.y + b.size.h && b.loc.y < a.loc.y + a.size.h
+    }
+
+    #[test]
+    fn the_attention_sign_is_in_its_title_band_and_clear_of_the_titles_start_however_small_the_cells() {
+        for (w, h) in [(1280, 800), (320, 240), (200, 120)] {
+            let g = layout(screen(w, h), 12, 0);
+            let cell = g.cell_at(g.items().start).unwrap();
+            let dot = cell_dot(cell, g.title);
+            assert!(inside(cell, dot), "{w}x{h}: {dot:?} in {cell:?}");
+            assert!(dot.loc.y + dot.size.h <= cell.loc.y + g.title, "{w}x{h}: above the picture");
+            assert!(dot.loc.x >= cell.loc.x + PAD + ICON + PAD, "{w}x{h}: after the title's start");
+        }
     }
 
     #[test]

@@ -19,7 +19,9 @@ use smithay::{
         allocator::Fourcc,
         renderer::{
             ImportAll, ImportMem,
-            element::{Kind, memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement}},
+            element::{Id, Kind, memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement}, solid::SolidColorRenderElement},
+            utils::CommitCounter,
+            Color32F,
         },
     },
     desktop::Window,
@@ -188,6 +190,14 @@ pub struct Switcher {
     /// The window the choice rests on is shown: `self.peek` is set to it, and it is let go when the choice moves.
     peeking: bool,
     pub(super) grid_picture: GridKept,
+    /// One for each row's attention sign, kept so that a still panel is not drawn again.
+    dots: [Id; ROWS],
+}
+
+/// Whether a key is one the switcher that stays open takes for itself. With Super it is a shortcut (Super+Left snaps),
+/// which closes the panel and acts.
+pub fn own_of_staying(raw: u32, shift: bool, logo: bool) -> bool {
+    !logo && SwitcherKey::of(raw, shift).is_some()
 }
 
 /// Which window the panel shows as chosen after the chosen one (at `chosen`, of `len`) has been closed: the one before
@@ -202,6 +212,11 @@ pub fn chosen_after_close(len: usize, chosen: usize) -> usize {
 /// The windows, in order, whose program is `program`.
 pub fn of_program<W: Clone, P: PartialEq>(list: &[(W, P)], program: &P) -> Vec<W> {
     list.iter().filter(|(_, p)| p == program).map(|(w, _)| w.clone()).collect()
+}
+
+/// Whether the panel opens: with a key that holds it and something to switch between, or one that stays with any window.
+fn opens(windows: usize, held: bool, sticky: bool) -> bool {
+    if sticky { windows >= 1 } else { held && windows >= 2 }
 }
 
 /// The window one step on from `chosen`, going round at the ends.
@@ -306,6 +321,11 @@ impl Switcher {
         self.held.is_some_and(|h| h.is(raw))
     }
 
+    /// Whether no key holds it open and it is not snap assist: it stays until a window is chosen or it is given up.
+    pub fn stays(&self) -> bool {
+        self.held.is_none() && self.snap.is_none()
+    }
+
     /// The zone snap assist offers, when this is snap assist.
     pub fn snap_offer(&self) -> Option<Snap> {
         self.snap
@@ -316,16 +336,26 @@ impl State {
     /// Alt+Tab or Super+Tab. With two or more windows and a held key the panel comes up after `QUICK` (letting go sooner
     /// switches without it). Otherwise this is the plain switch to the next window.
     pub fn open_switcher(&mut self, held: Option<Held>, backward: bool) {
-        self.open_switcher_of(held, backward, false);
+        self.open_switcher_of(held, backward, false, false);
     }
 
     /// Alt+`: the same panel, with only the windows of the program in use. With one window of it there is nothing to
     /// switch to, and the key does nothing.
     pub fn open_program_switcher(&mut self, held: Option<Held>, backward: bool) {
-        self.open_switcher_of(held, backward, true);
+        self.open_switcher_of(held, backward, true, false);
     }
 
-    fn open_switcher_of(&mut self, held: Option<Held>, backward: bool, one_program: bool) {
+    /// Ctrl+Alt+Tab: the panel at once, open until a window is chosen or it is given up, also with one window.
+    pub fn open_sticky_switcher(&mut self) {
+        // not over a screen layout being asked about, nor while a part of the screen is being chosen: they have the keys
+        if self.displays.is_some() || self.choosing() {
+            return;
+        }
+        self.close_layouts();
+        self.open_switcher_of(None, false, false, true);
+    }
+
+    fn open_switcher_of(&mut self, held: Option<Held>, backward: bool, one_program: bool, sticky: bool) {
         if self.switcher.is_some() {
             return;
         }
@@ -344,7 +374,10 @@ impl State {
             .filter_map(|o| self.space.output_geometry(o))
             .find(|g| g.to_f64().contains(self.pointer_location))
             .or_else(|| self.space.outputs().find_map(|o| self.space.output_geometry(o)));
-        let (Some(held), Some(screen), true) = (held, screen, list.len() >= 2 && !self.lock.locked) else {
+        let (true, Some(screen)) = (opens(list.len(), held.is_some(), sticky) && !self.lock.locked, screen) else {
+            if sticky {
+                return;
+            }
             match list.last() {
                 // no key held: straight to the program's window left alone longest
                 Some(last) if one_program => {
@@ -364,27 +397,32 @@ impl State {
         let thumbnails = self.config.windows.switcher == SwitcherLook::Thumbnails;
         self.switcher = Some(Switcher {
             id,
-            held: Some(held),
+            held,
             snap: None,
             focus: None,
             windows: list,
             chosen,
-            shown: false,
+            shown: sticky,
             screen,
             picture: RefCell::default(),
             thumbnails,
             rest: Rest::default(),
             peeking: false,
             grid_picture: GridKept::default(),
+            dots: std::array::from_fn(|_| Id::new()),
         });
-        let added = self.handle.insert_source(Timer::from_duration(QUICK), move |_, _, state| {
-            if let Some(s) = state.switcher.as_mut().filter(|s| s.id == id) {
-                s.shown = true;
+        if sticky {
+            eprintln!("switcher: open until chosen, {len} windows");
+        } else {
+            let added = self.handle.insert_source(Timer::from_duration(QUICK), move |_, _, state| {
+                if let Some(s) = state.switcher.as_mut().filter(|s| s.id == id) {
+                    s.shown = true;
+                }
+                TimeoutAction::Drop
+            });
+            if let Err(e) = added {
+                eprintln!("zohara-session: the window switcher will not show its panel: {e}");
             }
-            TimeoutAction::Drop
-        });
-        if let Err(e) = added {
-            eprintln!("zohara-session: the window switcher will not show its panel: {e}");
         }
         self.arm_peek();
         self.pointer_back();
@@ -526,6 +564,7 @@ impl State {
             rest: Rest::default(),
             peeking: false,
             grid_picture: GridKept::default(),
+            dots: std::array::from_fn(|_| Id::new()),
         });
         self.pointer_back();
     }
@@ -559,6 +598,12 @@ impl State {
     /// that came forward): its keys would otherwise be taken from whoever has it now.
     pub fn check_switcher(&mut self) {
         let focus = self.seat.get_keyboard().and_then(|k| k.current_focus());
+        let Some(s) = self.switcher.as_ref() else { return };
+        // one that stays does not outlast its screen, nor take the keys from the password dialog
+        if s.stays() && (self.admin_dialog().is_some() || !self.space.outputs().any(|o| self.space.output_geometry(o) == Some(s.screen))) {
+            self.close_switcher();
+            return;
+        }
         let Some(s) = self.switcher.as_mut() else { return };
         if s.snap.is_some() && s.focus != focus {
             self.close_switcher();
@@ -661,7 +706,26 @@ where
     let labels = s.windows[range.clone()].iter().map(|w| if hidden(w) { String::new() } else { title_of(w) }).collect();
     // a program's icon, the same as in the overview; none for a window kept out of captures
     let icons = s.windows[range.clone()].iter().map(|w| if hidden(w) { None } else { icon_of(w).map(|icon| (w.clone(), icon)) }).collect();
+    // pushed first: in front of the panel
+    for (row, window) in s.windows[range.clone()].iter().enumerate() {
+        if screen.area.overlaps(area) && state.protocols.attention.contains(window) {
+            let mut at = row_dot(area, state.frames.metrics.menu.row, row);
+            at.loc -= screen.area.loc;
+            let geometry = at.to_f64().to_physical(screen.scale).to_i32_round();
+            let [r, g, b] = switcher_grid::DOT_COLOUR.map(|c| f32::from(c) / 255.0);
+            let id = s.dots[row].clone();
+            out.push(Elements::Solid(SolidColorRenderElement::new(id, geometry, CommitCounter::default(), Color32F::new(r, g, b, 1.0), Kind::Unspecified)));
+        }
+    }
     draw_rows(renderer, state, screen, out, area, labels, icons, Some(s.chosen - range.start), &s.picture);
+}
+
+/// Where the sign that a row's window asked for attention is: at the right end of the row.
+fn row_dot(area: Rectangle<i32, Logical>, row: i32, index: usize) -> Rectangle<i32, Logical> {
+    let side = switcher_grid::DOT;
+    let x = area.loc.x + area.size.w - EDGE - side - 4;
+    let y = area.loc.y + EDGE + row * index as i32 + (row - side) / 2;
+    Rectangle::new((x, y).into(), (side, side).into())
 }
 
 /// Paints a panel of rows in `area`, the chosen one lit, and adds it to `out`. The picture is kept in `kept` until its
@@ -744,6 +808,35 @@ mod tests {
     fn delete_closes_and_is_not_a_typed_key() {
         assert_eq!(SwitcherKey::of(xkb::KEY_Delete, false), Some(SwitcherKey::Close));
         assert_eq!(SwitcherKey::of(xkb::KEY_KP_Delete, false), Some(SwitcherKey::Close));
+    }
+
+    #[test]
+    fn a_panel_that_stays_opens_with_one_window_and_a_held_one_needs_two() {
+        assert!(opens(1, false, true) && opens(3, false, true));
+        assert!(!opens(0, false, true));
+        assert!(!opens(1, true, false) && !opens(3, false, false));
+        assert!(opens(2, true, false));
+        assert_eq!(step(1, 0, SwitcherKey::Next), 0, "one window: the choice stays on it");
+    }
+
+    #[test]
+    fn a_shortcut_with_super_is_not_a_key_of_the_panel_that_stays() {
+        assert!(own_of_staying(xkb::KEY_Left, false, false) && own_of_staying(xkb::KEY_Tab, true, false));
+        assert!(!own_of_staying(xkb::KEY_Left, false, true), "Super+Left snaps");
+        assert!(!own_of_staying(xkb::KEY_Return, false, true));
+        assert!(!own_of_staying(xkb::KEY_l, false, false));
+    }
+
+    #[test]
+    fn a_rows_attention_sign_is_inside_its_row() {
+        let metrics = MenuMetrics::from(&ui_sizes::WindowMenuSizes::default());
+        let area = panel(Rectangle::new((0, 0).into(), (1280, 800).into()), metrics, 3);
+        for i in 0..3 {
+            let dot = row_dot(area, metrics.row, i);
+            let top = area.loc.y + EDGE + metrics.row * i as i32;
+            assert!(dot.loc.y >= top && dot.loc.y + dot.size.h <= top + metrics.row);
+            assert!(dot.loc.x > area.loc.x + area.size.w / 2 && dot.loc.x + dot.size.w <= area.loc.x + area.size.w - EDGE);
+        }
     }
 
     #[test]
