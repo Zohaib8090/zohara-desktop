@@ -44,6 +44,7 @@ impl PointerGrab<State> for MoveSurfaceGrab {
         data.space
             .map_element(self.window.clone(), new_location.to_i32_round(), true);
         data.show_drop(&self.window, self.start_data.location, event.location, false);
+        data.edge_flip(&self.window, self.start_data.location, event.location, false);
         crate::frame::size_label::show_moving(data, &self.window);
         if data.shake.push(std::time::Instant::now(), event.location.x) {
             data.shake_window(&self.window);
@@ -173,5 +174,6 @@ impl PointerGrab<State> for MoveSurfaceGrab {
         data.layout_bar = None;
         data.size_label = None;
         data.shake.clear();
+        data.edge_watch.cancel();
     }
 }

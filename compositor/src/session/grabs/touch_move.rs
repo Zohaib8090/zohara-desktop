@@ -47,6 +47,7 @@ impl TouchGrab<State> for TouchMoveSurfaceGrab {
         let new_location = self.initial_window_location.to_f64() + delta;
         data.space.map_element(self.window.clone(), new_location.to_i32_round(), true);
         data.show_drop(&self.window, self.start_data.location, event.location, true);
+        data.edge_flip(&self.window, self.start_data.location, event.location, true);
         crate::frame::size_label::show_moving(data, &self.window);
     }
 
@@ -75,5 +76,6 @@ impl TouchGrab<State> for TouchMoveSurfaceGrab {
         data.snap_hint.set(None);
         data.layout_bar = None;
         data.size_label = None;
+        data.edge_watch.cancel();
     }
 }
