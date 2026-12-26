@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Test only: a stand-in for logind on a private bus, so that nothing ever really sleeps.
-fake_logind.py ADDRESS LOG FIFO. Lines written to FIFO: "sleep", "wake", "block WHAT" (BlockInhibited), "block".
-Logs: "inhibit" (the sleep delay), "what WHAT MODE" (any other Inhibit: the power key and lid blocks), "released TIME",
-"suspend", "poweroff". D-Bus is spoken by hand: only what these calls need."""
+fake_logind.py ADDRESS LOG FIFO. Lines written to FIFO: "sleep", "wake", "block WHAT" (BlockInhibited), "block", "can METHOD ANSWER"
+(what CanHibernate and the like answer; "na" until told). Logs: "inhibit" (the sleep delay), "what WHAT MODE" (any other Inhibit: the power key and lid blocks), "released TIME",
+"suspend", "poweroff", "hibernate",
+"suspendthenhibernate". D-Bus is spoken by hand: only what these calls need."""
 import array, os, select, socket, struct, sys, time
 
 address, log_path, fifo = sys.argv[1:4]
@@ -69,6 +70,7 @@ to_bus('Hello')
 to_bus('RequestName', 'su', pad(s_(NAME), 4) + struct.pack('<I', 0))
 
 blocked, held, buf = '', [], b''
+cans = {}
 
 def reply(to, sig='', body=b'', fds=()):
     send(2, [(5, 'u', to[0]), (6, 's', to[1])], sig, body, fds)
@@ -95,9 +97,14 @@ def call(number, fields, body):
         held.append(ours)
         what, _, _, mode = strings(body)[:4]
         log('inhibit' if what == 'sleep' else f'what {what} {mode}')
-    elif member in ('Suspend', 'PowerOff'):
+    elif member in ('Suspend', 'PowerOff', 'Hibernate', 'SuspendThenHibernate'):
         log(member.lower())
         reply(to)
+    elif member.startswith('Can'):
+        reply(to, 's', s_(cans.get(member, 'na')))
+    elif member == 'ListInhibitors':
+        # an empty array of structs: its length, then the padding to 8 that the first one would have had
+        reply(to, 'a(ssssuu)', struct.pack('<II', 0, 0))
     elif member == 'Get':
         reply(to, 'v', variant(blocked))
     else:
@@ -132,6 +139,9 @@ while True:
                     send(4, [(1, 'o', PATH), (2, 's', IFACE), (3, 's', 'PrepareForSleep')], 'b', struct.pack('<I', what == 'sleep'))
                 elif what == 'block':
                     blocked = arg
+                elif what == 'can':
+                    method, _, answer = arg.partition(' ')
+                    cans[method] = answer
                 log('did', line.decode())
         elif not ready.recv(16):
             held.remove(ready)
