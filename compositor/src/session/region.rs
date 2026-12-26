@@ -492,8 +492,9 @@ impl State {
         }
         // what a finger touches is chosen, not what the mouse pointer happens to be over
         self.pick_hover(at);
+        let within = self.config.double_click().unwrap_or(DOUBLE);
         let Some(pick) = self.pick.as_mut() else { return };
-        let double = pick.last.is_some_and(|(t, p)| t.elapsed() < DOUBLE && (p.x - at.x).abs() <= DOUBLE_REACH && (p.y - at.y).abs() <= DOUBLE_REACH);
+        let double = pick.last.is_some_and(|(t, p)| t.elapsed() < within && (p.x - at.x).abs() <= DOUBLE_REACH && (p.y - at.y).abs() <= DOUBLE_REACH);
         pick.last = Some((Instant::now(), at));
         let on_area = pick.source == Source::Area && pick.area.is_some_and(|a| grab_at(a, at).is_some());
         if double && (on_area || pick.source != Source::Area) {
