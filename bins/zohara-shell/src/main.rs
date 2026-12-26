@@ -24,6 +24,7 @@
 //!   --apps-dir <path>        Override .desktop directory.
 //!   --config-dir <path>      Override config directory (default: $XDG_CONFIG_HOME/zohara).
 
+mod battery;
 mod admin_agent;
 mod sign_out;
 mod sizes_entry;
@@ -144,6 +145,7 @@ fn fallback_preset() -> Preset {
             sizes: Default::default(),
         }],
         launcher: LauncherConfig {
+            rank_by_use: true,
             style: "grid".to_owned(),
             width: 520,
             recommended: true,
@@ -714,7 +716,7 @@ fn main() {
         // Launcher badges and the windows that asked for attention: the bar is told when either changes.
         {
             use shell_model::marks::TaskMarks;
-            use shell_services::control::{attention, attention_file};
+            use shell_services::control::{attention, attention_file, elsewhere, elsewhere_file};
             let marks = Rc::new(RefCell::new(TaskMarks::default()));
             let tell = {
                 let (mgr_m, marks) = (Rc::clone(&mgr), Rc::clone(&marks));
@@ -732,9 +734,21 @@ fn main() {
             };
             listed();
             let monitor = attention_file().and_then(|path| launcher_bus::watch_file(&path, listed));
+            let away = {
+                let (marks, tell) = (Rc::clone(&marks), Rc::clone(&tell));
+                move || {
+                    let now = elsewhere();
+                    if marks.borrow().elsewhere != now {
+                        marks.borrow_mut().elsewhere = now;
+                        tell();
+                    }
+                }
+            };
+            away();
+            let other_desktops = elsewhere_file().and_then(|path| launcher_bus::watch_file(&path, away));
             launcher_bus::watch(move |badges| {
                 // the watch of the file lives as long as this does
-                let _ = &monitor;
+                let _ = (&monitor, &other_desktops);
                 if marks.borrow().badges != badges {
                     marks.borrow_mut().badges = badges;
                     tell();
@@ -810,6 +824,8 @@ fn main() {
         }
 
         if !test_mode {
+            // for the power menu's Hibernate and firmware entries
+            shell_services::logind::ask_in_background();
             system::watch_battery();
         }
 
@@ -824,6 +840,7 @@ fn main() {
             let power_keys = Rc::clone(&power);
             let keyboard_keys = Rc::clone(&keyboard);
             let notices_keys = Rc::clone(&notices);
+            let bar_keys = Rc::clone(&mgr);
             let shots_keys = Rc::clone(&shots);
             // whose word a screenshot's report is
             let compositor = shell_parts::guard::compositor_pid();
@@ -927,8 +944,10 @@ fn main() {
                             // the battery card stays up (no timer) until the compositor takes it away
                             system::Notice::Critical(None) => osd.hide_battery(),
                             system::Notice::Critical(Some(_)) => osd.show_battery(notice.icon(), &notice.text()),
+                            system::Notice::Charger { quiet: true, .. } => {}
                             _ => osd.show_text(notice.icon(), &notice.text()),
                         }
+                        battery::act(&notice);
                         if let Some(log) = &log {
                             log(&notice.to_line());
                         }
@@ -965,6 +984,10 @@ fn main() {
                         if toggle == system::Toggle::ClosePickers {
                             shots_keys.stop_count();
                         }
+                        // anything else that opens takes the keyboard from the bar first
+                        if !matches!(toggle, system::Toggle::TaskbarKeys | system::Toggle::TrayKeys) && !typing {
+                            bar_keys.borrow().close_keys();
+                        }
                         match toggle {
                             system::Toggle::StartMenu => menu_keys.borrow().toggle(),
                             system::Toggle::QuickSettings => quick_keys.toggle(),
@@ -976,6 +999,8 @@ fn main() {
                             system::Toggle::ClosePickers => keyboard_keys.hide(),
                             system::Toggle::PowerMenu => power_keys.toggle(),
                             system::Toggle::Keyboard => keyboard_keys.toggle(),
+                            system::Toggle::TaskbarKeys => bar_keys.borrow().focus_keys(shell_surface::BarGroup::Tasks),
+                            system::Toggle::TrayKeys => bar_keys.borrow().focus_keys(shell_surface::BarGroup::Status),
                         }
                         continue;
                     }
@@ -985,7 +1010,9 @@ fn main() {
                     if level.kind == system::Kind::Desktop {
                         osd.show_text(level.icon(), &format!("Desktop {}", level.percent));
                     } else {
-                        osd.show_with_output(level.icon(), level.percent, level.output.as_deref());
+                        // above 100% the card warns, in place of the output's name
+                        let loud = (level.kind == system::Kind::Volume && level.percent > 100).then_some(shell_surface::LOUD);
+                        osd.show_with_output(level.icon(), level.percent, loud.or(level.output.as_deref()));
                     }
                     if let Some(log) = &log {
                         log(&level.to_line());

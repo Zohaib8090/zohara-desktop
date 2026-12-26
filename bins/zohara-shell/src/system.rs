@@ -87,7 +87,9 @@ impl Level {
         let output = (kind == Kind::Volume)
             .then(|| output_text(&rest))
             .filter(|t| !t.is_empty());
-        (percent <= 100).then_some(Self {
+        // only the output may be above 100 (when "Allow volume above 100%" is on)
+        let most = if kind == Kind::Volume { system::BOOSTED } else { 100 };
+        (percent <= most).then_some(Self {
             kind,
             percent,
             muted,
@@ -127,8 +129,10 @@ fn change(what: &str) -> Option<Level> {
     }
     let done = match what {
         // turning it up is wanting to hear it
-        "volume-up" => system::set_muted(SINK, false) && system::step_volume(SINK, true),
-        "volume-down" => system::step_volume(SINK, false),
+        "volume-up" => system::set_muted(SINK, false) && system::step_volume(SINK, true, system::STEP),
+        "volume-down" => system::step_volume(SINK, false, system::STEP),
+        "volume-up-fine" => system::set_muted(SINK, false) && system::step_volume(SINK, true, system::FINE_STEP),
+        "volume-down-fine" => system::step_volume(SINK, false, system::FINE_STEP),
         "volume-mute" => system::toggle_muted(SINK),
         "mic-mute" => system::toggle_muted(SOURCE),
         "kbd-light-up" | "kbd-light-down" | "kbd-light-toggle" => {
@@ -140,22 +144,29 @@ fn change(what: &str) -> Option<Level> {
                 output: None,
             });
         }
-        "brightness-up" | "brightness-down" => {
-            let up = what == "brightness-up";
+        "brightness-up" | "brightness-down" | "brightness-up-fine" | "brightness-down-fine" => {
+            let up = what.starts_with("brightness-up");
+            let fine = what.ends_with("-fine");
             // no backlight to change: the compositor dims the screens in software, and shows the step it made
             if !system::has_backlight() {
                 let now = shell_services::control::screen_dim_percent().unwrap_or(100);
-                let word = if up { "up" } else { "down" };
-                return shell_services::control::screen_dim(word).then(|| Level {
+                let (word, percent) = if fine {
+                    let next = shell_services::control::screen_dim_fine(now, up);
+                    (next.to_string(), next)
+                } else {
+                    let word = if up { "up" } else { "down" };
+                    (word.to_string(), shell_services::control::screen_dim_step(now, up))
+                };
+                return shell_services::control::screen_dim(&word).then_some(Level {
                     kind: Kind::Brightness,
-                    percent: shell_services::control::screen_dim_step(now, up),
+                    percent,
                     muted: false,
                     output: None,
                 });
             }
             return Some(Level {
                 kind: Kind::Brightness,
-                percent: system::step_brightness(up)?,
+                percent: system::step_brightness(up, if fine { system::FINE_STEP } else { system::STEP })?,
                 muted: false,
                 output: None,
             });
@@ -215,6 +226,8 @@ fn play(control: media::Control) -> Option<Notice> {
     if !media::control(&player, control) {
         return None;
     }
+    // the next media key is for this one again, when nothing plays
+    media::remember(&player);
     std::thread::sleep(PLAYER_PAUSE);
     Some(match media::track_of(&player) {
         Some(track) => Notice::Media {
@@ -319,6 +332,9 @@ pub enum Toggle {
     Keyboard,
     /// The accessibility page of quick settings (Super+Ctrl+A).
     Accessibility,
+    /// The keyboard on the bar's programs (Super+T) or on its status end (Super+B).
+    TaskbarKeys,
+    TrayKeys,
 }
 
 impl Toggle {
@@ -333,6 +349,8 @@ impl Toggle {
             "power-menu" => Self::PowerMenu,
             "keyboard" => Self::Keyboard,
             "accessibility" => Self::Accessibility,
+            "taskbar-keys" => Self::TaskbarKeys,
+            "tray-keys" => Self::TrayKeys,
             _ => return None,
         })
     }
@@ -348,6 +366,8 @@ impl Toggle {
             Self::PowerMenu => "power-menu",
             Self::Keyboard => "keyboard",
             Self::Accessibility => "accessibility",
+            Self::TaskbarKeys => "taskbar-keys",
+            Self::TrayKeys => "tray-keys",
         };
         format!("toggle {word}")
     }
@@ -406,6 +426,23 @@ pub enum Notice {
     /// The battery runs out: the card says what the computer will do and in how many seconds (`None` takes it away).
     /// The words are `sleep`, `hibernate` or `shutdown`.
     Critical(Option<(String, u32)>),
+    /// The charger came or went, at this battery level. `cut` is what to take off the light when it went; `quiet`:
+    /// no card (`[notices] charger = false`).
+    Charger { on: bool, percent: u8, cut: u8, quiet: bool },
+    /// The battery fell to the saver level: the light goes to `keep` percent of what it is.
+    Saver { keep: u8 },
+}
+
+/// The words after `charger` and `saver`: `on|off PERCENT CUT [quiet]`, and `on KEEP`.
+fn power_from(words: &[&str]) -> Option<Notice> {
+    let number = |word: &str, most: u8| word.parse::<u8>().ok().filter(|n| *n <= most);
+    match words {
+        ["saver", "on", keep] => Some(Notice::Saver { keep: number(keep, 100).filter(|k| *k >= 30)? }),
+        ["charger", state @ ("on" | "off"), percent, cut, rest @ ..] if matches!(rest, [] | ["quiet"]) => {
+            Some(Notice::Charger { on: *state == "on", percent: number(percent, 100)?, cut: number(cut, 60)?, quiet: !rest.is_empty() })
+        }
+        _ => None,
+    }
 }
 
 /// The words after `critical-battery`: `off`, or the action and its seconds (1 to 3600).
@@ -467,6 +504,9 @@ impl Notice {
         {
             return held_from(&rest.iter().map(String::as_str).collect::<Vec<_>>()).map(Self::Held);
         }
+        if words.first().is_some_and(|w| w == "charger" || w == "saver") {
+            return power_from(&words.iter().map(String::as_str).collect::<Vec<_>>());
+        }
         if let Some((first, rest)) = words.split_first()
             && first == "critical-battery"
         {
@@ -514,6 +554,11 @@ impl Notice {
             Self::TouchscreenRefused => "notice touchscreen refused".to_owned(),
             Self::RotationLock(on) => format!("notice rotation-lock {}", u8::from(*on)),
             Self::Media { state, title } => format!("notice media {} {title}", state.word()).trim_end().to_owned(),
+            Self::Charger { on, percent, cut, quiet } => {
+                let state = if *on { "on" } else { "off" };
+                format!("notice charger {state} {percent} {cut}{}", if *quiet { " quiet" } else { "" })
+            }
+            Self::Saver { keep } => format!("notice saver on {keep}"),
             Self::Critical(None) => "notice critical-battery off".to_owned(),
             Self::Critical(Some((action, secs))) => format!("notice critical-battery {action} {secs}"),
         }
@@ -528,6 +573,9 @@ impl Notice {
         }
         if let Some(name) = line.strip_prefix("notice desktop ") {
             return (!name.trim().is_empty()).then(|| Self::Desktop(name.trim().to_owned()));
+        }
+        if line.starts_with("notice charger ") || line.starts_with("notice saver ") {
+            return power_from(&line.split_whitespace().skip(1).collect::<Vec<_>>());
         }
         if let Some(rest) = line.strip_prefix("notice critical-battery ") {
             return critical_from(&rest.split_whitespace().collect::<Vec<_>>()).map(Self::Critical);
@@ -576,6 +624,9 @@ impl Notice {
             Self::Media { state: MediaState::Paused, .. } => "media-playback-pause-symbolic",
             Self::Media { state: MediaState::Stopped, .. } => "media-playback-stop-symbolic",
             Self::Critical(_) => "battery-caution-symbolic",
+            Self::Charger { on: true, .. } => "battery-good-charging-symbolic",
+            Self::Charger { on: false, .. } => "battery-good-symbolic",
+            Self::Saver { .. } => "power-profile-power-saver-symbolic",
             _ => "input-keyboard-symbolic",
         }
     }
@@ -613,6 +664,9 @@ impl Notice {
                 format!("Battery critical: the computer will {verb}\nin {secs} seconds. Plug in the charger.")
             }
             Self::Critical(None) => String::new(),
+            Self::Charger { on: true, percent, .. } => format!("Charger connected, {percent}%"),
+            Self::Charger { on: false, percent, .. } => format!("On battery, {percent}%"),
+            Self::Saver { .. } => "Battery low: saving power".to_owned(),
         }
     }
 }
@@ -639,13 +693,17 @@ pub fn listen() -> Option<UnixDatagram> {
     Some(socket)
 }
 
-/// The command behind one entry of the power menu.
-fn power_command(action: &str, session: Option<&str>) -> Option<Vec<String>> {
+/// The command behind one entry of the power menu. `over` goes ahead although programs block it (`logind` then asks
+/// for an administrator's password); `then_hibernate` makes a sleep turn into hibernation later.
+fn power_command(action: &str, session: Option<&str>, over: bool, then_hibernate: bool) -> Option<Vec<String>> {
     let words: &[&str] = match action {
-        "sleep" => &["systemctl", "suspend"],
-        "restart" => &["systemctl", "reboot"],
-        "shutdown" => &["systemctl", "poweroff"],
-        "lock" => &["zohara-lock"],
+        "sleep" if then_hibernate => &["suspend-then-hibernate"],
+        "sleep" => &["suspend"],
+        "hibernate" => &["hibernate"],
+        "restart" => &["reboot"],
+        "restart-firmware" => &["reboot", "--firmware-setup"],
+        "shutdown" => &["poweroff"],
+        "lock" => return Some(vec!["zohara-lock".into()]),
         "logout" => {
             let id = session.filter(|s| !s.is_empty())?;
             return Some(vec![
@@ -656,13 +714,15 @@ fn power_command(action: &str, session: Option<&str>) -> Option<Vec<String>> {
         }
         _ => return None,
     };
-    Some(words.iter().map(|w| (*w).to_owned()).collect())
+    let ignore = over.then_some("--check-inhibitors=no");
+    Some(std::iter::once("systemctl").chain(ignore).chain(words.iter().copied()).map(str::to_owned).collect())
 }
 
 /// Runs one entry of the power menu now (sign_out calls it once the programs have closed, or at once).
-pub fn run_power(action: &str) {
+pub fn run_power(action: &str, over: bool) {
     let session = std::env::var("XDG_SESSION_ID").ok();
-    match power_command(action, session.as_deref()) {
+    let then_hibernate = action == "sleep" && shell_services::control::sleep_then_hibernates();
+    match power_command(action, session.as_deref(), over, then_hibernate) {
         Some(words) => start(&words),
         None => eprintln!("zohara-shell: cannot do '{action}' here"),
     }
@@ -688,13 +748,18 @@ fn start(words: &[String]) {
 pub fn menu_event(event: &str) {
     if let Some(action) = event.strip_prefix("power:") {
         let session = std::env::var("XDG_SESSION_ID").ok();
-        // sign out, restart and shut down first ask the open programs to close (sign_out)
+        // all but lock look first for programs that block them; all but the sleeps ask the windows to close (sign_out)
         match shell_model::session_end::Action::from_word(action) {
-            Some(kind) if power_command(action, session.as_deref()).is_some() => crate::sign_out::request(kind),
-            _ => run_power(action),
+            Some(kind) if power_command(action, session.as_deref(), false, false).is_some() => crate::sign_out::request(kind),
+            _ => run_power(action, false),
         }
     } else if event == "settings:open" {
         start(&["zohara-settings".to_owned()]);
+    } else if let Some(page) = event.strip_prefix("settings:page:") {
+        // only the pages the shell itself offers
+        if shell_model::settings_pages::is_page(page) {
+            start(&["zohara-settings".to_owned(), "--page".to_owned(), page.to_owned()]);
+        }
     } else if event == "terminal:open" {
         // the same choice as the other terminal entries: ZOHARA_TERMINAL, else the first one installed
         let path = std::env::var_os("PATH");
@@ -707,6 +772,9 @@ pub fn menu_event(event: &str) {
         if let Ok(home) = std::env::var("HOME") {
             start(&["xdg-open".to_owned(), home]);
         }
+    } else if event == "power-menu:open" {
+        // the Start button's right click: as Super+X
+        toggle_key("power-menu");
     } else if event == "run:open" {
         start(&["zohara-shell".to_owned(), "--run".to_owned()]);
     } else if event == "tasks:open" {
@@ -730,6 +798,9 @@ mod tests {
         };
         assert_eq!(Level::from_line(&level.to_line()), Some(level));
         assert_eq!(Level::from_line("osd volume 200 0"), None);
+        assert_eq!(Level::from_line("osd volume 151 0"), None);
+        assert!(Level::from_line("osd volume 130 0").is_some());
+        assert_eq!(Level::from_line("osd brightness 130 0"), None);
         assert_eq!(Level::from_line("quit"), None);
     }
 
@@ -766,6 +837,21 @@ mod tests {
         assert_eq!(track_words("", "c"), "");
         assert_eq!(media_control("media-next"), Some(media::Control::Next));
         assert_eq!(media_control("volume-up"), None);
+    }
+
+    #[test]
+    fn the_charger_and_saver_notices_round_trip_and_junk_is_refused() {
+        let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<String>>();
+        for (args, text) in [("charger on 57 0", "Charger connected, 57%"), ("charger off 57 30 quiet", "On battery, 57%"), ("saver on 70", "Battery low: saving power")] {
+            let notice = Notice::from_args(&words(args)).expect(args);
+            assert_eq!(notice.text(), text);
+            assert_eq!(notice.to_line(), format!("notice {args}"));
+            assert_eq!(Notice::from_line(&notice.to_line()), Some(notice));
+        }
+        for bad in ["charger on 101 0", "charger off 5 61", "charger maybe 5 0", "charger on 5", "charger on 5 0 loud", "saver on 29", "saver on 101", "saver off", "saver on x"] {
+            assert_eq!(Notice::from_args(&words(bad)), None, "{bad}");
+            assert_eq!(Notice::from_line(&format!("notice {bad}")), None, "{bad}");
+        }
     }
 
     #[test]
@@ -807,16 +893,23 @@ mod tests {
 
     #[test]
     fn power_entries_have_their_commands() {
-        assert_eq!(
-            power_command("shutdown", None).unwrap(),
-            ["systemctl", "poweroff"]
-        );
-        assert_eq!(
-            power_command("logout", Some("3")).unwrap(),
-            ["loginctl", "terminate-session", "3"]
-        );
-        assert_eq!(power_command("logout", None), None);
-        assert_eq!(power_command("format-disk", Some("3")), None);
+        let of = |action, over, later| power_command(action, Some("3"), over, later).map(|w| w.join(" "));
+        for (action, plain, over) in [
+            ("sleep", "systemctl suspend", "systemctl --check-inhibitors=no suspend"),
+            ("hibernate", "systemctl hibernate", "systemctl --check-inhibitors=no hibernate"),
+            ("restart", "systemctl reboot", "systemctl --check-inhibitors=no reboot"),
+            ("restart-firmware", "systemctl reboot --firmware-setup", "systemctl --check-inhibitors=no reboot --firmware-setup"),
+            ("shutdown", "systemctl poweroff", "systemctl --check-inhibitors=no poweroff"),
+            ("lock", "zohara-lock", "zohara-lock"),
+            ("logout", "loginctl terminate-session 3", "loginctl terminate-session 3"),
+        ] {
+            assert_eq!(of(action, false, false).as_deref(), Some(plain));
+            assert_eq!(of(action, true, false).as_deref(), Some(over));
+        }
+        assert_eq!(of("sleep", false, true).as_deref(), Some("systemctl suspend-then-hibernate"));
+        assert_eq!(of("hibernate", false, true).as_deref(), Some("systemctl hibernate"));
+        assert_eq!(power_command("logout", None, false, false), None);
+        assert_eq!(of("format-disk", false, false), None);
     }
 
     #[test]
@@ -831,6 +924,8 @@ mod tests {
             Toggle::PowerMenu,
             Toggle::Keyboard,
             Toggle::Accessibility,
+            Toggle::TaskbarKeys,
+            Toggle::TrayKeys,
         ] {
             assert_eq!(Toggle::from_line(&toggle.to_line()), Some(toggle));
         }

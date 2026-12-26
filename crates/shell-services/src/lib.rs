@@ -1,11 +1,13 @@
 //! Desktop system services (apps, tray, notifications, audio, network, power).
 
+pub mod app_use;
 pub mod apps;
 pub mod child_env;
 pub mod control;
 pub mod focus;
 pub mod gpu;
 pub mod launcher;
+pub mod logind;
 pub mod media;
 pub mod network;
 pub mod privacy;

@@ -19,6 +19,7 @@ use shell_model::preset::{
 };
 
 use crate::apply_kwin_blur;
+use crate::bar_keys::{self, BarGroup, KeyMode};
 use shell_model::{SurfaceRect, WindowId, WindowInfo, WorkspaceId, WorkspaceInfo};
 use shell_parts::{PartContext, build_part_with_context, part_type_name};
 
@@ -95,6 +96,8 @@ pub struct SurfaceManager {
     held: Rc<Cell<bool>>,
     /// The size of all text, as a factor of the usual one.
     text: f64,
+    /// The bar that has the keyboard (Super+T, Super+B), while one has.
+    keys: RefCell<Option<Rc<KeyMode>>>,
 }
 
 impl SurfaceManager {
@@ -133,6 +136,7 @@ impl SurfaceManager {
             css_provider,
             on_event,
             on_launcher,
+            keys: RefCell::default(),
             active: Rc::new(RefCell::new(Vec::new())),
             hide_hooks: Rc::new(RefCell::new(Vec::new())),
             reveal_hooks: Rc::new(RefCell::new(Vec::new())),
@@ -310,6 +314,43 @@ impl SurfaceManager {
         }
     }
 
+    /// Gives the keyboard to the buttons of one end of the first bar that has such parts; a second time for the same
+    /// end gives it back.
+    pub fn focus_keys(&self, group: BarGroup) {
+        let running = self.keys.borrow_mut().take().filter(|k| !k.is_over());
+        if let Some(running) = running {
+            running.stop();
+            if running.group == group {
+                return;
+            }
+        }
+        // nothing behind the lock takes the keys
+        if shell_services::control::locked() {
+            return;
+        }
+        let win = self.active.borrow().iter().map(|s| s.bar_win.clone()).find(|win| {
+            win.child().is_some_and(|content| bar_keys::has_group(&content, group))
+        });
+        let Some(win) = win else { return };
+        self.reveal_all();
+        let (held, hooks) = (Rc::clone(&self.held), Rc::clone(&self.hide_hooks));
+        let let_go = Rc::new(move || {
+            held.set(false);
+            for hook in hooks.borrow().iter() {
+                hook();
+            }
+        });
+        *self.keys.borrow_mut() = Some(KeyMode::start(&win, group, self.on_event.clone(), let_go));
+    }
+
+    /// Takes the keyboard back from a bar: something else is opening.
+    pub fn close_keys(&self) {
+        let keys = self.keys.borrow_mut().take();
+        if let Some(keys) = keys {
+            keys.stop();
+        }
+    }
+
     /// Open (or close) the first `gtk4::Popover` under any widget with `css_class` across active bars.
     pub fn set_part_popup_visible(&self, css_class: &str, open: bool) -> bool {
         for surf in self.active.borrow().iter() {
@@ -326,6 +367,7 @@ impl SurfaceManager {
     }
 
     fn rebuild(&self) {
+        self.close_keys();
         // Drain existing surfaces into a local Vec and drop the RefMut before closing windows,
         // preventing RefCell re-entrancy panics if GTK signals fire synchronously.
         let old_surfaces: Vec<BarSurface> = {
@@ -503,6 +545,16 @@ fn bar_css(look: &LookConfig, bars: &[BarConfig]) -> String {
          popover.zohara-task-popover > contents, popover.zohara-task-popover > arrow {{ \
            background-color: rgb({r}, {g}, {b}); color: {text}; border-color: rgba(127, 127, 127, 0.35); }}"
     );
+    // where the keys are, while a bar has the keyboard
+    css.push_str(&format!(
+        " window.zohara-bar.keys button:focus {{ outline: 2px solid {}; outline-offset: -2px; }}",
+        look.accent
+    ));
+    // a task button's menu has the keys as soon as it opens, by mouse too: what Enter will press is always ringed
+    css.push_str(&format!(
+        " popover.zohara-task-menu button:focus {{ outline: 2px solid {}; outline-offset: -2px; }}",
+        look.accent
+    ));
     // the desktop shown; the colour is checked when the preset is read
     css.push_str(&format!(
         " window.zohara-bar .zohara-workspaces button.active {{ background: {}; color: #ffffff; }}",
@@ -969,6 +1021,23 @@ fn setup_autohide(
             *timer.borrow_mut() = Some(src);
         });
     }
+    // something dragged sends no pointer motion, only its own: the bar comes and goes the same way for it
+    let trig_drag = gtk4::DropControllerMotion::new();
+    {
+        let motion = trig_motion.downgrade();
+        trig_drag.connect_enter(move |_, x, y| {
+            if let Some(motion) = motion.upgrade() {
+                motion.emit_by_name::<()>("enter", &[&x, &y]);
+            }
+        });
+        let motion = trig_motion.downgrade();
+        trig_drag.connect_leave(move |_| {
+            if let Some(motion) = motion.upgrade() {
+                motion.emit_by_name::<()>("leave", &[]);
+            }
+        });
+    }
+    trig_box.add_controller(trig_drag);
     trig_box.add_controller(trig_motion);
 
     // Bar enter -> cancel hide; Bar leave -> schedule hide
@@ -1013,6 +1082,22 @@ fn setup_autohide(
             *timer.borrow_mut() = Some(src);
         });
     }
+    let bar_drag = gtk4::DropControllerMotion::new();
+    {
+        let motion = bar_motion.downgrade();
+        bar_drag.connect_enter(move |_, x, y| {
+            if let Some(motion) = motion.upgrade() {
+                motion.emit_by_name::<()>("enter", &[&x, &y]);
+            }
+        });
+        let motion = bar_motion.downgrade();
+        bar_drag.connect_leave(move |_| {
+            if let Some(motion) = motion.upgrade() {
+                motion.emit_by_name::<()>("leave", &[]);
+            }
+        });
+    }
+    bar_win.add_controller(bar_drag);
     bar_win.add_controller(bar_motion);
 
     let bar_for_hook = bar_win.clone();
@@ -1194,6 +1279,13 @@ visibility = "always"
             css.contains(".zohara-part-clock { font-size: 7.5pt; }"),
             "{css}"
         );
+    }
+
+    #[test]
+    fn the_task_menu_rings_what_enter_will_press() {
+        let p = preset();
+        let ring = format!("popover.zohara-task-menu button:focus {{ outline: 2px solid {};", p.look.accent);
+        assert!(bar_css(&p.look, &p.bar).contains(&ring));
     }
 
     #[test]

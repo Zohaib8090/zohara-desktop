@@ -3,11 +3,13 @@
 //! Each part is a plain GTK4 widget returned as `gtk4::Widget`, carrying the class `zohara-part-<kind>` so that its
 //! text and padding can be set on their own. The caller appends it to the bar's content `Box`.
 
+mod double_click;
 pub mod bluez_bus;
 pub mod icons;
 mod keyboard_layout;
 pub mod launch;
 pub mod launcher_bus;
+pub mod motion;
 pub mod start_menu;
 mod status;
 mod task_mark;
@@ -33,7 +35,7 @@ use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Image, Label, Orientation, Overlay, Spinner, Widget};
 use shell_adapter::{AppEntry, AppsService};
 use shell_model::preset::{Edge, PartSpec};
-use shell_model::marks::{TaskMarks, attention_for, badge_for};
+use shell_model::marks::{TaskMarks, attention_for, badge_for, drop_elsewhere};
 use shell_model::{AppId, SurfaceRect, WindowId, WindowInfo, WorkspaceId, WorkspaceInfo};
 use ui_sizes::BarSizes;
 
@@ -345,6 +347,16 @@ fn build_launcher_button(icon: Option<&str>, ctx: &PartContext) -> Widget {
     if let Some(cb) = ctx.on_launcher_click.clone() {
         btn.connect_clicked(move |_| cb());
     }
+    // a right click opens the Super+X menu
+    if let Some(emit) = ctx.on_event.clone() {
+        let right = gtk4::GestureClick::new();
+        right.set_button(3);
+        right.connect_pressed(move |gesture, _, _, _| {
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            emit("power-menu:open");
+        });
+        btn.add_controller(right);
+    }
     btn.upcast()
 }
 
@@ -573,7 +585,7 @@ fn in_box(w: &Widget, target: &GtkBox) -> bool {
 }
 
 /// A new group button: a click opens the list of its windows, and resting on it the card of their pictures (`thumbs`).
-fn make_group(ctx: &PartContext, thumbs: bool) -> Group {
+fn make_group(ctx: &PartContext, thumbs: bool, recent: &Rc<RefCell<Vec<WindowId>>>) -> Group {
     let content = GtkBox::new(Orientation::Horizontal, 4);
     let list = GtkBox::new(Orientation::Vertical, 2);
     list.add_css_class("zohara-task-list");
@@ -596,6 +608,9 @@ fn make_group(ctx: &PartContext, thumbs: bool) -> Group {
     let windows = Rc::new(RefCell::new(Vec::new()));
     let menu = task_menu::attach(&button, Rc::clone(&app), Rc::clone(&windows), ctx);
     let card = thumbs.then(|| thumbs::attach(&button, Rc::clone(&app), ctx)).flatten();
+    // the list is not opened during a drag (its grab would be refused): the window used last comes forward
+    let (recent, mine) = (Rc::clone(recent), Rc::clone(&windows));
+    raise_on_drag(&button, ctx, move || shell_model::taskbar::latest(&recent.borrow(), &mine.borrow()).cloned());
     Group {
         _menu: menu,
         _card: card,
@@ -609,6 +624,39 @@ fn make_group(ctx: &PartContext, thumbs: bool) -> Group {
         app,
         windows,
     }
+}
+
+/// How long something dragged must rest on a button before its window comes forward.
+const DRAG_REST: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A file or text held over a button brings its window forward, so that it can be dropped there. `pick` names the window
+/// when the time is up.
+fn raise_on_drag(button: &gtk4::Button, ctx: &PartContext, pick: impl Fn() -> Option<WindowId> + 'static) {
+    let Some(show) = ctx.on_window_click.clone() else {
+        return;
+    };
+    let waiting: Rc<Cell<Option<glib::SourceId>>> = Rc::default();
+    let pick = Rc::new(pick);
+    let drag = gtk4::DropControllerMotion::new();
+    let timer = Rc::clone(&waiting);
+    drag.connect_enter(move |_, _, _| {
+        if let Some(old) = timer.take() {
+            old.remove();
+        }
+        let (show, pick, done) = (Rc::clone(&show), Rc::clone(&pick), Rc::clone(&timer));
+        timer.set(Some(glib::timeout_add_local_once(DRAG_REST, move || {
+            done.set(None);
+            if let Some(window) = pick() {
+                show(window);
+            }
+        })));
+    });
+    drag.connect_leave(move |_| {
+        if let Some(old) = waiting.take() {
+            old.remove();
+        }
+    });
+    button.add_controller(drag);
 }
 
 /// Shows a group's icon, count and window list for its windows.
@@ -741,10 +789,17 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
     // the programs started here that no pin's button stands for: a button of their own at the end of the list
     let starts: RefCell<Vec<Starting>> = RefCell::default();
 
+    // the windows in the order their buttons stand (the wheel), and in the order they were used (a drag on a group)
+    let order: Rc<RefCell<Vec<WindowId>>> = Rc::default();
+    let recent: Rc<RefCell<Vec<WindowId>>> = Rc::default();
+    let (order_made, on_wheel) = (Rc::clone(&order), (Rc::clone(&windows_ref), ctx.on_window_click.clone()));
+
     let sync_box = move |target: &GtkBox| {
-        let current: Vec<WindowInfo> = windows_ref.borrow().clone();
+        let mut current: Vec<WindowInfo> = windows_ref.borrow().clone();
         let marks: TaskMarks = ctx.marks.as_ref().map(|m| m.borrow().clone()).unwrap_or_default();
+        // a program that waits for its window is answered by one on any desktop
         let waiting = launch::pending(&current);
+        drop_elsewhere(&mut current, &marks.elsewhere, |w| (!w.active).then(|| (w.app_id.as_ref().map_or("", |a| a.0.as_str()), w.title.as_str())));
         // the list stands in a scrolled window (with a viewport between), and that stands on the bar beside the
         // other parts; the room changes when they do or the bar does, with the same windows
         let room = target
@@ -771,6 +826,8 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
             return;
         }
         *last.borrow_mut() = Some(made);
+        let open: Vec<WindowId> = current.iter().map(|w| w.id.clone()).collect();
+        shell_model::taskbar::note_used(&mut recent.borrow_mut(), &open, current.iter().find(|w| w.active).map(|w| &w.id));
 
         let size = ctx.icon("tasks", ICON);
         let mut tasks = tasks.borrow_mut();
@@ -809,6 +866,8 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
                     let app = Rc::new(RefCell::new(String::new()));
                     let windows = Rc::new(RefCell::new(vec![w.id.clone()]));
                     let menu = task_menu::attach(&button, Rc::clone(&app), windows, &ctx);
+                    let mine = w.id.clone();
+                    raise_on_drag(&button, &ctx, move || Some(mine.clone()));
                     let card = thumbs.then(|| thumbs::attach(&button, Rc::clone(&app), &ctx)).flatten();
                     tasks.push(Task {
                         _menu: menu,
@@ -939,7 +998,9 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
             .zip(pin_buttons.iter().map(|b| b.clone().upcast()))
             .collect();
         let mut used: Vec<String> = Vec::new();
+        let mut placed_windows: Vec<(usize, Vec<WindowId>)> = Vec::new();
         for slot in &slots {
+            placed_windows.push((rank_of(slot.windows[0]), slot.windows.iter().map(|&i| current[i].id.clone()).collect()));
             if let [one] = slot.windows.as_slice() {
                 ranked.push((rank_of(*one), tasks[index[*one]].button.clone().upcast()));
                 continue;
@@ -949,7 +1010,7 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
             let at = match groups.iter().position(|(a, _)| *a == app) {
                 Some(at) => at,
                 None => {
-                    groups.push((app.clone(), make_group(&ctx, thumbs)));
+                    groups.push((app.clone(), make_group(&ctx, thumbs, &recent)));
                     groups.len() - 1
                 }
             };
@@ -968,6 +1029,8 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
         }
         // stable: the pinned programs first, in their order, then the rest in their windows' order
         ranked.sort_by_key(|(rank, _)| *rank);
+        placed_windows.sort_by_key(|(rank, _)| *rank);
+        *order_made.borrow_mut() = placed_windows.into_iter().flat_map(|(_, windows)| windows).collect();
         let shown: Vec<Widget> = ranked.into_iter().map(|(_, w)| w).collect();
 
         // buttons not shown leave the bar; the others stand in the plan's order
@@ -1010,6 +1073,38 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
         scroll.set_propagate_natural_width(true);
     }
     scroll.set_child(Some(&bx));
+    // the wheel goes to the next or the previous window; a list too long for the bar is scrolled as before
+    let wheel = gtk4::EventControllerScroll::new(
+        gtk4::EventControllerScrollFlags::VERTICAL | gtk4::EventControllerScrollFlags::DISCRETE,
+    );
+    wheel.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let list = scroll.downgrade();
+    wheel.connect_scroll(move |wheel, _, dy| {
+        // a menu or a card hanging from a button is on a surface of its own: its wheel is not the bar's
+        let elsewhere = wheel.current_event().and_then(|e| e.surface()).is_some_and(|on| {
+            wheel.widget().and_then(|w| w.native()).and_then(|n| n.surface()) != Some(on)
+        });
+        if elsewhere {
+            return glib::Propagation::Proceed;
+        }
+        let too_long = list.upgrade().is_some_and(|list| {
+            let along = if vertical { list.vadjustment() } else { list.hadjustment() };
+            along.upper() > along.page_size() + 0.5
+        });
+        let (windows, Some(show)) = &on_wheel else {
+            return glib::Propagation::Proceed;
+        };
+        if too_long || dy == 0.0 {
+            return glib::Propagation::Proceed;
+        }
+        let active = windows.borrow().iter().find(|w| w.active).map(|w| w.id.clone());
+        let next = shell_model::taskbar::next_window(&order.borrow(), active.as_ref(), dy > 0.0).cloned();
+        if let Some(next) = next.filter(|next| Some(next) != active.as_ref()) {
+            show(next);
+        }
+        glib::Propagation::Stop
+    });
+    scroll.add_controller(wheel);
     scroll.upcast()
 }
 

@@ -22,7 +22,9 @@ pub mod quick_tiles;
 pub mod quiet;
 pub mod removable;
 pub mod screenshot;
+pub mod search;
 pub mod session_end;
+pub mod settings_pages;
 pub mod taskbar;
 pub mod thumbs;
 pub mod tray;
@@ -337,6 +339,7 @@ mod tests {
                 sizes: Default::default(),
             }],
             launcher: LauncherConfig {
+                rank_by_use: true,
                 style: "grid-with-folders".into(),
                 width: 720,
                 recommended: true,
