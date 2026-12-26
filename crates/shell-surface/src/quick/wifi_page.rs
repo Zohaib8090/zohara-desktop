@@ -25,6 +25,15 @@ fn signal_icon(signal: u8) -> &'static str {
     }
 }
 
+/// Small lines under a connection. Set as text, never as markup.
+fn details_label(lines: &str) -> Label {
+    let label = Label::new(Some(lines));
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.add_css_class("dim-label");
+    label
+}
+
 impl QuickSettings {
     /// The network page: the Wi-Fi networks, a hidden one by name, the VPN connections and the hotspot.
     pub(super) fn draw_network(self: &Rc<Self>, sheet: &mut Sheet, now: &Now) {
@@ -57,6 +66,20 @@ impl QuickSettings {
 
         sheet.still("hotspot", "", || heading("Hotspot"));
         self.hotspot_parts(sheet, now);
+        // last, so that no row above moves when a cable is in
+        if !now.details.cable.is_empty() {
+            let lines = now.details.cable.join("\n");
+            sheet.still("cable-head", "", || heading("Cable"));
+            sheet.still("cable", &lines, || details_label(&lines));
+        }
+        // for the tests' event log only, when it changes
+        let told = format!("wifi {}; cable {}", now.details.wifi.join(", "), now.details.cable.join(", "));
+        sheet.still("details-told", &told, || {
+            self.event(&format!("quick:net-details {told}"));
+            let nothing = GtkBox::new(Orientation::Vertical, 0);
+            nothing.set_visible(false);
+            nothing
+        });
         self.note_part(sheet);
     }
 
@@ -116,10 +139,18 @@ impl QuickSettings {
             row.append(&Image::from_icon_name("system-lock-screen-symbolic"));
         }
         let ssid = net.name.clone();
+        // what is known of the connection, under the network in use on the network page
+        let details = details_label("");
+        details.set_visible(false);
+        let shown_under = details.clone();
+        let here = net.in_use;
         let update: Update = Box::new(move |now: &Now| {
             if let Some(net) = now.networks.iter().find(|n| n.name == ssid) {
                 strength.set_icon_name(Some(signal_icon(net.signal)));
             }
+            let lines = if here { now.details.wifi.join("\n") } else { String::new() };
+            shown_under.set_visible(!lines.is_empty());
+            shown_under.set_text(&lines);
         });
         if net.in_use && self.page.get() == super::Page::Network {
             let disconnect = Button::with_label("Disconnect");
@@ -148,9 +179,11 @@ impl QuickSettings {
             });
             row.append(&forget);
             holder.append(&row);
+            // above the details: the list is short where the panel is full, and a question below them is cut off
             if forgetting {
                 holder.append(&self.forget_network_question(&net.name));
             }
+            holder.append(&details);
             return (holder.upcast(), update);
         }
         let button = Button::new();
