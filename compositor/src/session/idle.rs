@@ -32,6 +32,10 @@ pub struct Idle {
     /// The process that asked through quick settings for the screens to stay on: held while it runs.
     held_by: Option<u32>,
     last_input: Instant,
+    /// The last key, movement or touch by a person: unlike `last_input`, a program keeping the screens on leaves it.
+    pub last_hand: Instant,
+    /// The keyboard light put out, to be put back (`kbd_light.rs`).
+    pub kbd_put: Option<crate::kbd_light::Put>,
     pub screens_off: bool,
     /// When the pointer last moved, was clicked or scrolled.
     pointer_seen: Instant,
@@ -64,6 +68,8 @@ impl Idle {
             inhibitors: HashSet::new(),
             held_by: None,
             last_input: Instant::now(),
+            last_hand: Instant::now(),
+            kbd_put: None,
             screens_off: false,
             pointer_seen: Instant::now(),
             pointer_hidden: false,
@@ -144,6 +150,7 @@ impl State {
     /// A key, movement or touch.
     pub fn someone_is_here(&mut self) {
         self.idle.last_input = Instant::now();
+        self.idle.last_hand = Instant::now();
         self.idle.locked_this_period = false;
         self.forget_idle_suspend();
         let seat = self.seat.clone();
@@ -156,6 +163,7 @@ impl State {
             self.announce_power();
         }
         self.wake_program_offs();
+        self.kbd_light_back();
     }
 
     /// Keeps the screens on for `sender` while it runs, or lets them go dark again.
@@ -248,6 +256,8 @@ impl State {
             state.lock_left_dark();
             state.idle_suspend();
             state.critical_battery();
+            state.power_events();
+            state.sync_kbd_light();
             state.sync_blocks();
             state.hide_still_pointer();
             TimeoutAction::ToDuration(LOOK)

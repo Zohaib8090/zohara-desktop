@@ -48,6 +48,8 @@ enum Event {
     Block(&'static str, Option<OwnedFd>),
     /// `CanHibernate` answered "yes".
     CanHibernate,
+    /// `CanSuspendThenHibernate` answered "yes".
+    CanSuspendThenHibernate,
 }
 
 #[derive(Default)]
@@ -72,11 +74,24 @@ pub struct Sleep {
     refused: Vec<&'static str>,
     /// The battery that runs out: the card and the action (`critical.rs`).
     pub critical: Machine,
+    /// The charger and the saver level, as last read (`power_events.rs`).
+    pub power_watch: crate::power_events::PowerWatch,
     /// When the computer last woke from a sleep.
     woke_at: Option<Instant>,
     /// `logind` says it can hibernate: the battery card names what will really happen.
     pub can_hibernate: bool,
+    /// `logind` says it can suspend and hibernate later.
+    can_suspend_then_hibernate: bool,
+    /// What the shell was last told a sleep is (`zohara-sleep-mode`).
+    pub mode_written: Option<&'static str>,
     events: Option<Sender<Event>>,
+}
+
+impl Sleep {
+    /// The system bus, once `logind` answered.
+    pub fn connection(&self) -> Option<Connection> {
+        self.connection.clone()
+    }
 }
 
 /// The seconds without input after which to suspend (0: never).
@@ -95,6 +110,11 @@ pub fn lid_suspends(wanted: bool, plugged: &[(String, bool)], test: Option<&str>
     let lit_others = plugged.iter().filter(|(name, lit)| *lit && !screens::is_panel(name, test)).count();
     let has_panel = plugged.iter().any(|(name, _)| screens::is_panel(name, test));
     wanted && lit_others <= usize::from(!has_panel)
+}
+
+/// The method of `logind` a sleep asks for.
+pub fn sleep_method(then_hibernate: bool, can: bool) -> &'static str {
+    if then_hibernate && can { "SuspendThenHibernate" } else { "Suspend" }
 }
 
 /// Whether `logind`'s list of blocked things ("sleep:idle:...") holds back an idle suspend.
@@ -172,6 +192,9 @@ fn listen(connection: Connection, events: Sender<Event>) -> zbus::Result<()> {
     if manager.call::<_, _, String>("CanHibernate", &()).is_ok_and(|can| can == "yes") {
         let _ = events.send(Event::CanHibernate);
     }
+    if manager.call::<_, _, String>("CanSuspendThenHibernate", &()).is_ok_and(|can| can == "yes") {
+        let _ = events.send(Event::CanSuspendThenHibernate);
+    }
     for signal in signals {
         let Ok(before) = signal.body().deserialize::<bool>() else { continue };
         if events.send(Event::Sleeping(before)).is_err() {
@@ -214,6 +237,7 @@ impl State {
                 self.sleep.forced = false;
                 self.sleep.asked = None;
                 self.sleep.critical.woke();
+                self.sleep.power_watch.woke();
                 self.sleep.woke_at = Some(Instant::now());
                 // the screens come back, and the idle time starts again
                 self.someone_is_here();
@@ -230,6 +254,7 @@ impl State {
                 self.sleep.refused.push(what);
             }
             Event::CanHibernate => self.sleep.can_hibernate = true,
+            Event::CanSuspendThenHibernate => self.sleep.can_suspend_then_hibernate = true,
         }
     }
 
@@ -350,7 +375,12 @@ impl State {
 
     /// Asks `logind` to suspend. `when_idle`: nobody asked for it, so whatever holds back idle actions counts.
     pub(crate) fn suspend(&mut self, when_idle: bool) {
-        self.logind_call("Suspend", when_idle);
+        self.logind_call(self.sleep_call(), when_idle);
+    }
+
+    /// What a sleep is now: `[power] sleep_mode`, where the machine can.
+    pub(crate) fn sleep_call(&self) -> &'static str {
+        sleep_method(self.config.power.then_hibernates(), self.sleep.can_suspend_then_hibernate)
     }
 
     /// Asks `logind` to power the machine off (the power button's "shutdown").
@@ -553,6 +583,14 @@ mod tests {
     }
 
     #[test]
+    fn a_sleep_turns_into_hibernation_only_when_chosen_and_possible() {
+        assert_eq!(sleep_method(true, true), "SuspendThenHibernate");
+        for (chosen, can) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(sleep_method(chosen, can), "Suspend");
+        }
+    }
+
+    #[test]
     fn only_idle_and_sleep_blocks_count() {
         assert!(blocked("shutdown:idle"));
         assert!(blocked("sleep"));
@@ -602,6 +640,15 @@ mod tests {
             fn power_off(&self, interactive: bool) {
                 self.1.send(format!("poweroff {interactive}")).unwrap();
             }
+            fn suspend_then_hibernate(&self, interactive: bool) {
+                self.1.send(format!("suspend-then-hibernate {interactive}")).unwrap();
+            }
+            fn can_hibernate(&self) -> &'static str {
+                "na"
+            }
+            fn can_suspend_then_hibernate(&self) -> &'static str {
+                "yes"
+            }
             #[zbus(property)]
             fn lid_closed(&self) -> bool {
                 true
@@ -649,6 +696,7 @@ mod tests {
         let Event::Inhibitor(fd) = next() else { panic!("no inhibitor") };
         let mut theirs = std::os::unix::net::UnixStream::from(held.recv_timeout(secs(5)).unwrap());
         let signal = |before: bool| logind.emit_signal(None::<&str>, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", &before).unwrap();
+        assert!(matches!(next(), Event::CanSuspendThenHibernate), "and nothing for a hibernation it cannot do");
         signal(true);
         assert!(matches!(next(), Event::Sleeping(true)));
         // letting go is seen at the other end
@@ -662,6 +710,7 @@ mod tests {
         assert!(!blocked(&proxy.get_property::<String>("BlockInhibited").unwrap()));
         assert!(proxy.get_property::<bool>("LidClosed").unwrap());
         proxy.call::<_, _, ()>("Suspend", &(false,)).unwrap();
+        proxy.call::<_, _, ()>(sleep_method(true, true), &(false,)).unwrap();
         // a block let go of is let go of at logind: no other copy of it stays open here (or in a program we start)
         let dropped = block(&proxy, LID_SWITCH).unwrap();
         let mut theirs = std::os::unix::net::UnixStream::from(held.recv_timeout(secs(5)).unwrap());
@@ -683,6 +732,7 @@ mod tests {
             }
         }
         assert!(seen.contains(&"suspend false".to_string()), "{seen:?}");
+        assert!(seen.contains(&"suspend-then-hibernate false".to_string()), "{seen:?}");
         assert!(seen.contains(&"inhibit handle-power-key block".to_string()), "{seen:?}");
         assert!(seen.contains(&"inhibit handle-lid-switch block".to_string()), "{seen:?}");
         assert!(seen.contains(&"poweroff false".to_string()), "{seen:?}");
