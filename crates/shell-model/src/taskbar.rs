@@ -37,6 +37,32 @@ pub fn nth(order: &[Program], n: usize) -> Option<&Program> {
     n.checked_sub(1).and_then(|at| order.get(at))
 }
 
+/// The window the wheel goes to from the one in use: the next one in the bar's order (`forward`) or the one before, round
+/// the ends. With none of them in use it starts at the first, or the last going back. None for an empty bar.
+pub fn next_window<'a, T: PartialEq>(order: &'a [T], active: Option<&T>, forward: bool) -> Option<&'a T> {
+    let n = order.len();
+    let at = match active.and_then(|a| order.iter().position(|w| w == a)) {
+        Some(at) if forward => (at + 1) % n,
+        Some(at) => (at + n - 1) % n,
+        None if forward => 0,
+        None => n.checked_sub(1)?,
+    };
+    order.get(at)
+}
+
+/// Puts the window in use at the front of the windows last used, and forgets those that are gone.
+pub fn note_used<T: PartialEq + Clone>(recent: &mut Vec<T>, open: &[T], active: Option<&T>) {
+    recent.retain(|w| open.contains(w) && Some(w) != active);
+    if let Some(active) = active {
+        recent.insert(0, active.clone());
+    }
+}
+
+/// Of one program's windows, the one used most lately; the first where none has been.
+pub fn latest<'a, T: PartialEq>(recent: &[T], windows: &'a [T]) -> Option<&'a T> {
+    recent.iter().find_map(|r| windows.iter().find(|w| *w == r)).or_else(|| windows.first())
+}
+
 /// The line the shell's control socket carries for the key number `n` (from 1): `taskbar 3`.
 pub fn line(n: u8) -> String {
     format!("taskbar {n}")
@@ -55,6 +81,33 @@ pub fn parse_line(line: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wheel_goes_round_the_windows_in_order() {
+        let order = [1, 2, 3];
+        assert_eq!(next_window(&order, Some(&1), true), Some(&2));
+        assert_eq!(next_window(&order, Some(&3), true), Some(&1));
+        assert_eq!(next_window(&order, Some(&1), false), Some(&3));
+        assert_eq!(next_window(&order, None, true), Some(&1));
+        assert_eq!(next_window(&order, Some(&9), false), Some(&3), "the one in use has no button");
+        assert_eq!(next_window(&[7], Some(&7), true), Some(&7));
+        assert_eq!(next_window::<i32>(&[], None, true), None);
+        assert_eq!(next_window::<i32>(&[], None, false), None);
+    }
+
+    #[test]
+    fn the_group_brings_the_window_used_last() {
+        let mut recent = Vec::new();
+        for active in [1, 3, 2] {
+            note_used(&mut recent, &[1, 2, 3], Some(&active));
+        }
+        assert_eq!(recent, [2, 3, 1]);
+        assert_eq!(latest(&recent, &[1, 3]), Some(&3));
+        note_used(&mut recent, &[1, 2], None);
+        assert_eq!(recent, [2, 1], "closed windows are forgotten");
+        assert_eq!(latest(&[], &[4, 5]), Some(&4));
+        assert_eq!(latest::<i32>(&recent, &[]), None);
+    }
 
     #[test]
     fn the_key_lines_are_read_for_one_to_nine_only() {
