@@ -27,15 +27,18 @@ use std::{
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg, sockopt::set_socket_passcred};
 
 use smithay::{
+    desktop::Window,
     reexports::calloop::{Interest, Mode, PostAction, generic::Generic},
     utils::IsAlive,
 };
 
-use crate::{access, shots, state::State, tablet, text_size, thumbs};
+use crate::{access, shots, state::State, tablet, text_size, thumbs, windows};
 
 /// Windows listed as asking for attention, and the longest program id or title written. The shell caps the same way
 /// (`shell_model::marks`).
 const MOST_ATTENTION: usize = 16;
+/// The most windows of other desktops named for the taskbar (`[windows] taskbar_this_desktop`).
+const MOST_ELSEWHERE: usize = 64;
 const MOST_NAME: usize = 256;
 
 /// How many requests are read in one go: a sender that never stops must not hold up the compositor.
@@ -87,10 +90,36 @@ pub enum Request {
     RotationLock(Option<bool>),
     /// The touch screen on or off for this session (`None`: the other way round).
     Touchscreen(Option<bool>),
+    /// Ends the program of the windows with this id, or of the one with this title too (the taskbar's End task). Our own
+    /// shell alone.
+    EndTask(String, Option<String>),
+}
+
+/// The longest program id and title an end-task request carries. A datagram cut off by the 256 byte buffer is longer
+/// than these allow, so it is refused.
+const MOST_TASK_APP: usize = 90;
+const MOST_TASK_TITLE: usize = 150;
+
+/// What follows `end-task `: the program's id, then perhaps a title.
+fn parse_end_task(rest: &str) -> Option<Request> {
+    if rest.chars().any(char::is_control) {
+        return None;
+    }
+    let (app, title) = match rest.split_once(' ') {
+        Some((app, title)) => (app, Some(title.trim())),
+        None => (rest, None),
+    };
+    let long = app.len() > MOST_TASK_APP || title.is_some_and(|t| t.len() > MOST_TASK_TITLE);
+    // an empty title is refused, not taken for none
+    (!app.is_empty() && !long && title != Some(""))
+        .then(|| Request::EndTask(app.to_owned(), title.map(str::to_owned)))
 }
 
 /// A request line, or None when it is not one.
 pub fn parse(line: &str) -> Option<Request> {
+    if let Some(rest) = line.strip_prefix("end-task ") {
+        return parse_end_task(rest);
+    }
     if let Some(rest) = line.trim_start().strip_prefix("peek ") {
         return thumbs::parse_peek(rest).map(Request::Peek);
     }
@@ -168,6 +197,11 @@ pub fn attention_text(windows: &[(String, String)]) -> String {
     windows.iter().take(MOST_ATTENTION).map(|(app, title)| format!("{}\t{}\n", clean(app), clean(title))).collect()
 }
 
+/// The windows of other desktops, which the taskbar leaves out: a line each as in [`attention_text`].
+pub fn elsewhere_text(windows: &[(String, String)]) -> String {
+    windows.iter().take(MOST_ELSEWHERE).map(|(app, title)| format!("{}\t{}\n", clean(app), clean(title))).collect()
+}
+
 fn clean(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MOST_NAME).collect()
 }
@@ -201,6 +235,9 @@ impl State {
                     Some(Request::Screenshot(_)) if !shots::may_ask(sender, state.shell.pid()) => {
                         eprintln!("control: a screenshot asked for by another program than our shell");
                     }
+                    Some(Request::EndTask(..)) if !shots::may_ask(sender, state.shell.pid()) => {
+                        eprintln!("control: ending a program asked for by another program than our shell");
+                    }
                     // who asks is part of it: it is held only while that process runs
                     Some(Request::StayAwake(on)) => state.stay_awake(on, sender),
                     Some(request) => state.control(request),
@@ -222,6 +259,12 @@ impl State {
             Request::ShowDesktop => {
                 if !self.lock.locked {
                     self.show_desktop();
+                }
+            }
+            // the sender was checked where the request was read
+            Request::EndTask(app, title) => {
+                if !self.lock.locked {
+                    self.end_task(&app, title.as_deref());
                 }
             }
             // the overview does nothing behind the lock, as Super+W does nothing there
@@ -270,12 +313,30 @@ impl State {
         }
     }
 
+    /// Called every round: the double-click time a person chose, for the shell to tell GTK (`zohara-double-click`).
+    pub fn sync_double_click_file(&mut self) {
+        let text = self.config.mouse.double_click_ms.map_or_else(|| "unset\n".into(), |ms| format!("{ms}\n"));
+        if self.double_click_written.as_deref() != Some(text.as_str()) {
+            self.write_file("zohara-double-click", &text);
+            self.double_click_written = Some(text);
+        }
+    }
+
     /// Called every round: the light chosen in software, for the shell's brightness to show (`zohara-screen-dim`).
     pub fn sync_dim_file(&mut self) {
         let now = self.idle.software_percent;
         if self.idle.dim_written != Some(now) {
             self.idle.dim_written = Some(now);
             self.write_file("zohara-screen-dim", &format!("{now}\n"));
+        }
+    }
+
+    /// Called every round: what a sleep is now, for the shell's own Sleep entry (`zohara-sleep-mode`).
+    pub fn sync_sleep_mode_file(&mut self) {
+        let now = if self.sleep_call() == "Suspend" { "suspend" } else { "suspend-then-hibernate" };
+        if self.sleep.mode_written != Some(now) {
+            self.sleep.mode_written = Some(now);
+            self.write_file("zohara-sleep-mode", &format!("{now}\n"));
         }
     }
 
@@ -391,6 +452,26 @@ impl State {
         }
     }
 
+    /// Called every round: with `[windows] taskbar_this_desktop`, the windows that are on other desktops, minimised ones
+    /// too, for the taskbar to leave out. Empty while the setting is off.
+    pub fn sync_elsewhere_file(&mut self) {
+        let text = if self.config.windows.taskbar_this_desktop {
+            let mut others: Vec<&Window> = Vec::new();
+            for w in self.parked.iter().chain(self.minimized.iter()) {
+                if w.alive() && !windows::is_sticky(w) && windows::desktop_of(w) != self.desktop && !others.contains(&w) {
+                    others.push(w);
+                }
+            }
+            elsewhere_text(&others.into_iter().filter_map(|w| self.app_and_title(w)).collect::<Vec<_>>())
+        } else {
+            String::new()
+        };
+        if self.elsewhere_written.as_deref() != Some(text.as_str()) {
+            self.write_file("zohara-elsewhere", &text);
+            self.elsewhere_written = Some(text);
+        }
+    }
+
     fn write_state(&self, name: &str, on: bool) {
         self.write_file(name, on_off(on));
     }
@@ -409,6 +490,27 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_windows_of_other_desktops_are_a_line_each_and_no_more_than_the_cap() {
+        let text = elsewhere_text(&[("a\tb".into(), "Mail\nNew".into()), (String::new(), String::new())]);
+        assert_eq!(text, "a b\tMail New\n\t\n");
+        let many: Vec<(String, String)> = (0..MOST_ELSEWHERE + 5).map(|n| (format!("a{n}"), String::new())).collect();
+        assert_eq!(elsewhere_text(&many).lines().count(), MOST_ELSEWHERE);
+        assert_eq!(elsewhere_text(&[]), "");
+    }
+
+    #[test]
+    fn end_task_requests_are_read_and_hostile_ones_refused() {
+        let task = |app: &str, title: Option<&str>| Some(Request::EndTask(app.to_owned(), title.map(str::to_owned)));
+        assert_eq!(parse("end-task foot"), task("foot", None));
+        assert_eq!(parse("end-task foot A title with spaces"), task("foot", Some("A title with spaces")));
+        let long_title = format!("end-task foot {}", "t".repeat(151));
+        let long_app = format!("end-task {}", "a".repeat(91));
+        for bad in ["end-task", "end-task ", "end-task  x", "end-task foot ", "end-task foot a\nb", "end-task foot\u{7}", &long_title, &long_app] {
+            assert_eq!(parse(bad), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn the_screen_dim_requests_are_read() {
