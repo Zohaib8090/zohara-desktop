@@ -7,6 +7,9 @@ mkdir -p out
 exec 9>"${XDG_RUNTIME_DIR:-/tmp}/zohara-desktop-build.lock"; flock 9
 case "$PWD" in */.worktrees/*) W=${PWD#*/.worktrees/}; SRC=/src/.worktrees/${W%%/*} ;; *) SRC=/src ;; esac
 podman start zd-build >/dev/null 2>&1 || true
+# the target folders are shared by every copy, and cargo goes by the files' times alone: without this, a crate another
+# copy built later than this one's sources were changed is taken as fresh, and its code ends up in this copy's programs
+podman exec -e SRC=$SRC zd-build bash -c 'find $SRC -name .worktrees -prune -o -name target -prune -o \( -name "*.rs" -o -name Cargo.toml \) -print0 | xargs -0 touch'
 podman exec -e SRC=$SRC zd-build bash -c 'cd $SRC/compositor && export CARGO_TARGET_DIR=/root/target
     nice cargo build -j 6 --release --features drm,nested --bin zohara-session 2>&1 | grep -E -A12 "^(error|warning)|Finished"; test "${PIPESTATUS[0]}" = 0'
 podman cp zd-build:/root/target/release/zohara-session out/zohara-session

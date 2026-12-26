@@ -76,12 +76,16 @@ def session(run, env=(), shell=False, keep_choices=False):
     # a text size that an earlier test chose would move everything this one clicks
     # the accessibility choices of an earlier test (sticky keys, a magnifier) would stay on; test 118 keeps them itself
     choices = '' if keep_choices else ' ~/.local/state/zohara/access.toml'
-    sh(f'rm -f ~/.local/state/zohara/text-size.toml{choices}; XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus '
-       'gsettings reset org.gnome.desktop.interface text-scaling-factor 2>/dev/null; true')
+    bus = 'XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus'
+    sh(f'rm -f ~/.local/state/zohara/text-size.toml ~/.local/state/zohara/motion.shell{choices}; '
+       f'{bus} gsettings reset org.gnome.desktop.interface text-scaling-factor 2>/dev/null; '
+       f'{bus} gsettings reset org.gnome.desktop.interface enable-animations 2>/dev/null; true')
     if not _prepared:
         prepare()
         _prepared = True
     flags = ''
+    # GSK_RENDERER: a GTK program the compositor starts itself (Super+R) inherits the software driver override above,
+    # and GTK's GL renderer crashes with it
     if shell:
         # made before the compositor starts, so the shell finds them whatever order the programs start in
         sh('cd /tmp/wmtest && rm -f ctl && mkfifo ctl && rm -rf conf && mkdir -p conf && cp session.toml conf/desktop.toml')
@@ -91,7 +95,7 @@ def session(run, env=(), shell=False, keep_choices=False):
        "sudo systemd-run --unit=zt --collect -p User=tester -p PAMName=zohara-test -p TTYPath=/dev/tty3 -p TTYReset=yes "
        "-p TTYVHangup=yes -p TTYVTDisallocate=yes -p StandardInput=tty-fail -p StandardOutput=journal -p StandardError=journal "
        "-E XDG_SESSION_TYPE=wayland -E LIBSEAT_BACKEND=logind -E RUST_BACKTRACE=1 "
-       f"{'' if GPU else '-E MESA_LOADER_DRIVER_OVERRIDE=kms_swrast '}"
+       f"{'' if GPU else '-E MESA_LOADER_DRIVER_OVERRIDE=kms_swrast -E GSK_RENDERER=cairo '}"
        + ''.join(f"-E '{e}' " for e in env) +
        f"/usr/local/bin/zohara-session --drm{flags} --run '{run}' >/dev/null 2>&1; sleep 3; sudo chvt 3")
     if not wait_for(lambda: state('two') != {}, 40):
