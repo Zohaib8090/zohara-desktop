@@ -1,7 +1,7 @@
 //! The overview (Super+W, or a corner): the windows of this desktop, on each screen, shrink into a grid of live pictures,
 //! each with its title, and a strip above them shows the desktops by name. Choosing a picture (Return, Enter or a click)
 //! goes to that window; the arrows and Tab move the mark; Delete, the small cross or a middle click closes a window; a
-//! window dragged onto a desktop of the strip goes there; a click on a desktop goes there. Escape or Super+W again leaves
+//! window dragged onto a desktop of the strip goes there; a desktop dragged onto another takes its place; a click on a desktop goes there. Escape or Super+W again leaves
 //! everything as it was. Nothing is typed into a program while it is open, and it never opens on the lock screen.
 //!
 //! It takes no grab, like the window switcher: the keys and clicks are its own, and no program gets the pointer. The
@@ -536,6 +536,8 @@ enum Then {
     Choose(usize),
     Close(usize),
     Move(usize, usize),
+    /// A desktop dragged to the place of another.
+    MoveDesktop(usize, usize),
     /// A tap on a desktop: it goes there, unless a second tap makes a rename.
     Tap(usize),
     Add,
@@ -1323,6 +1325,7 @@ impl State {
             (BTN_LEFT, Aim::Tile(i), Aim::Tile(j)) if i == j && !press.moved => Then::Choose(i),
             (BTN_LEFT, Aim::Tile(i), Aim::Desktop(d)) if press.moved && d != self.desktop => Then::Move(i, d),
             (BTN_LEFT, Aim::Desktop(d), Aim::Desktop(e)) if d == e => Then::Tap(d),
+            (BTN_LEFT, Aim::Desktop(d), Aim::Desktop(e)) if press.moved => Then::MoveDesktop(d, e),
             (BTN_LEFT, Aim::Add, Aim::Add) => Then::Add,
             (BTN_LEFT, Aim::Remove(d), Aim::Remove(e)) if d == e => Then::Remove(d),
             (BTN_LEFT | BTN_MIDDLE, Aim::Nothing, Aim::Nothing) => Then::Leave,
@@ -1337,6 +1340,13 @@ impl State {
             Then::Close(i) => self.close_tile(i),
             Then::Move(i, d) => self.move_tile(i, d),
             Then::Tap(d) => self.tap_desktop(d),
+            Then::MoveDesktop(d, e) => {
+                // a tap still waiting was meant for the strip as it was
+                if let Some(o) = self.overview.as_mut() {
+                    o.pending = None;
+                }
+                self.move_desktop(d, e);
+            }
             Then::Add | Then::Remove(_) => {
                 // a tap still waiting was meant for the strip as it was
                 if let Some(o) = self.overview.as_mut() {
