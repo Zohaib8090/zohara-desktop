@@ -28,6 +28,23 @@ pub struct Badge {
 pub struct TaskMarks {
     pub badges: Vec<(String, Badge)>,
     pub attention: Vec<(String, String)>,
+    /// The windows of other desktops, which the task list leaves out (`[windows] taskbar_this_desktop`).
+    pub elsewhere: Vec<(String, String)>,
+}
+
+/// Most windows of other desktops kept.
+pub const MOST_ELSEWHERE: usize = 64;
+
+/// Takes out of `windows` one window for each (program id, title) listed as on another desktop. `name` gives a window's
+/// program id and title, or `None` for one that cannot be elsewhere (the window in use, which may have the same name as
+/// one that is). A line that matches nothing takes nothing.
+pub fn drop_elsewhere<T>(windows: &mut Vec<T>, list: &[(String, String)], name: impl Fn(&T) -> Option<(&str, &str)>) {
+    for (app, title) in list {
+        let found = windows.iter().position(|w| name(w).is_some_and(|(a, t)| a == app && shown_title(t) == *title));
+        if let Some(at) = found {
+            windows.remove(at);
+        }
+    }
 }
 
 /// The text of a count badge: `None` for nothing to show (zero or less), `99+` above 99.
@@ -114,6 +131,29 @@ mod tests {
     }
 
     #[test]
+    fn a_window_listed_elsewhere_takes_out_one_window_of_that_name_only() {
+        let windows = || vec![("foot", "sh"), ("foot", "sh"), ("", "none")];
+        let dropped = |list: &[(String, String)]| {
+            let mut w = windows();
+            drop_elsewhere(&mut w, list, |w| Some((w.0, w.1)));
+            w
+        };
+        let line = |a: &str, t: &str| (a.to_owned(), t.to_owned());
+        assert_eq!(dropped(&[]), windows(), "an empty list keeps all");
+        assert_eq!(dropped(&[line("foot", "sh")]), vec![("foot", "sh"), ("", "none")]);
+        assert_eq!(dropped(&[line("foot", "other"), line("x", "sh")]), windows(), "an unknown line drops nothing");
+        assert_eq!(dropped(&[line("", "none")]), vec![("foot", "sh"), ("foot", "sh")], "a window with no program id");
+        let long = "t".repeat(MOST_NAME + 40);
+        let mut w = vec![("a", long.as_str())];
+        drop_elsewhere(&mut w, &[line("a", &shown_title(&long))], |w| Some((w.0, w.1)));
+        assert!(w.is_empty(), "a long title matches as it is shown");
+        // two of one name, the first in use: the other one is the one elsewhere
+        let mut w = vec![("foot", true), ("foot", false)];
+        drop_elsewhere(&mut w, &[line("foot", "sh")], |w| (!w.1).then_some((w.0, "sh")));
+        assert_eq!(w, vec![("foot", true)]);
+    }
+
+    #[test]
     fn progress_is_a_fraction_and_not_a_nan() {
         assert_eq!(progress_of(f64::NAN), None);
         assert_eq!(progress_of(f64::INFINITY), None);
@@ -145,6 +185,7 @@ mod tests {
         let marks = TaskMarks {
             badges: vec![("thunderbird.desktop".into(), badge(Some(3), None, false))],
             attention: vec![],
+            ..Default::default()
         };
         assert_eq!(
             badge_for(&marks, "org.mozilla.thunderbird").and_then(|b| b.count),
@@ -158,6 +199,7 @@ mod tests {
         let marks = TaskMarks {
             badges: vec![],
             attention: vec![("firefox".into(), "Mail".into())],
+            ..Default::default()
         };
         assert!(attention_for(&marks, "firefox", "Mail"));
         assert!(
@@ -169,7 +211,7 @@ mod tests {
 
     #[test]
     fn a_title_with_a_line_break_matches_its_listed_form() {
-        let marks = TaskMarks { badges: vec![], attention: vec![("firefox".into(), shown_title("Mail\nNew "))] };
+        let marks = TaskMarks { badges: vec![], attention: vec![("firefox".into(), shown_title("Mail\nNew "))], ..Default::default() };
         assert!(attention_for(&marks, "firefox", "Mail\nNew "));
         assert!(!attention_for(&marks, "firefox", "Mail New"), "the spaces at the end are part of it");
     }
@@ -179,6 +221,7 @@ mod tests {
         let marks = TaskMarks {
             badges: vec![("firefox.desktop".into(), badge(None, None, true))],
             attention: vec![],
+            ..Default::default()
         };
         assert!(attention_for(&marks, "org.mozilla.firefox", "any"));
     }

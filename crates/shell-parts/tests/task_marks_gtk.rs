@@ -138,6 +138,7 @@ fn the_marks_show_on_the_right_button_and_say_what_changed() {
             },
         )],
         attention: vec![("other".into(), "Doc".into())],
+        ..Default::default()
     };
     pump(600);
     assert_eq!(
@@ -230,5 +231,19 @@ fn the_marks_show_on_the_right_button_and_say_what_changed() {
             "{word} not said after the marks went: {said:?}"
         );
     }
+
+    // a window listed as on another desktop has no button; with the list empty again it is back where it was
+    let buttons = |root: &gtk4::Widget| -> Vec<String> {
+        with_class(root, "zohara-task-btn")
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk4::Button>().and_then(|b| b.tooltip_text()).map(|t| t.to_string()))
+            .collect()
+    };
+    marks.borrow_mut().elsewhere = vec![("firefox".into(), "Mail".into())];
+    pump(600);
+    assert_eq!(buttons(&root), vec!["Doc".to_owned()]);
+    marks.borrow_mut().elsewhere = Vec::new();
+    pump(600);
+    assert_eq!(buttons(&root), vec!["Mail".to_owned(), "Doc".to_owned()], "in the windows' order");
     win.destroy();
 }
