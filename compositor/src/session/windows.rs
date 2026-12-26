@@ -118,8 +118,8 @@ impl Side {
 }
 
 /// How close to the edge of a screen a window must be dropped: a finger cannot be as exact as a pointer.
-const EDGE_POINTER: f64 = 2.0;
-const EDGE_FINGER: f64 = 24.0;
+pub(crate) const EDGE_POINTER: f64 = 2.0;
+pub(crate) const EDGE_FINGER: f64 = 24.0;
 /// Dropped at a side edge this close to the top or bottom, the window takes a quarter.
 const CORNER: f64 = 80.0;
 /// A window moved less than this was not meant to go anywhere.
@@ -635,7 +635,7 @@ pub fn stretch_area(inner: Rectangle<i32, Logical>, now: Rectangle<i32, Logical>
 }
 
 /// The program's app id, as its toplevel gave it (not checked).
-fn app_id_of(surface: &WlSurface) -> Option<String> {
+pub(crate) fn app_id_of(surface: &WlSurface) -> Option<String> {
     smithay::wayland::compositor::with_states(surface, |s| {
         s.data_map.get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>().and_then(|d| d.lock().ok()?.app_id.clone())
     })
@@ -1499,11 +1499,15 @@ impl State {
         if let Some(geo) = wanted.and_then(|o| self.space.output_geometry(&o)) {
             self.space.relocate_element(window, geo.loc);
         }
-        self.fit_to_screen(window);
+        let area = self.fit_to_screen(window);
+        if let Some(area) = area {
+            self.morph_away(window, now, area);
+        }
         self.focus_window(window);
     }
 
     pub fn unfullscreen(&mut self, window: &Window) {
+        let now = self.current_rect(window);
         let (was, restore) = {
             let mut p = placement(window);
             if p.mode != Mode::Fullscreen {
@@ -1515,9 +1519,17 @@ impl State {
             }
         };
         match was {
-            Some(Mode::Normal) => self.go_back(window, restore),
+            Some(Mode::Normal) => {
+                self.go_back(window, restore);
+                if let Some(to) = restore.filter(|r| r.size.w > 0 && r.size.h > 0 && self.shown(window)) {
+                    let at = self.space.element_location(window).unwrap_or(to.loc);
+                    self.morph_away(window, now, Rectangle::new(at, to.size));
+                }
+            }
             Some(_) => {
-                self.fit_to_screen(window);
+                if let Some(area) = self.fit_to_screen(window) {
+                    self.morph_away(window, now, area);
+                }
             }
             None => {
                 self.answer_later(window);
