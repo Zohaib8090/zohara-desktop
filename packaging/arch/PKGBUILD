@@ -7,7 +7,7 @@ pkgdesc="Zohara's own desktop session (experimental), next to Plasma"
 arch=('x86_64')
 url='https://github.com/Zohaib8090/zohara'
 license=('AGPL-3.0-or-later' 'MIT')
-depends=('glibc' 'libgcc' 'libglvnd' 'libinput' 'libxkbcommon' 'mesa' 'pam' 'seatd' 'systemd-libs'
+depends=('glibc' 'libgcc' 'libglvnd' 'libinput>=1.28' 'libxkbcommon' 'mesa' 'pam' 'seatd' 'systemd-libs'
     # the bar and the start menu
     'gtk4' 'gtk4-layer-shell'
     # a terminal to start programs from, and the password prompt that leads back to Plasma
