@@ -159,6 +159,24 @@ impl Canvas<'_> {
         }
     }
 
+    /// The shape of an eye: what two circles, one above and one below, have in common. `half_w` and `half_h` are its half
+    /// width and half height around `middle`.
+    fn almond(&mut self, middle: (f32, f32), half_w: f32, half_h: f32, colour: Colour) {
+        if half_h <= 0.0 {
+            return;
+        }
+        let radius = (half_w * half_w + half_h * half_h) / (2.0 * half_h);
+        let off = radius - half_h;
+        for py in (middle.1 - half_h).floor() as i32..(middle.1 + half_h).ceil() as i32 {
+            for px in (middle.0 - half_w).floor() as i32..(middle.0 + half_w).ceil() as i32 {
+                let (dx, dy) = (px as f32 + 0.5 - middle.0, py as f32 + 0.5 - middle.1);
+                // the circle farther from this point decides
+                let outside = (dx * dx + (dy.abs() + off) * (dy.abs() + off)).sqrt() - radius;
+                self.blend(px, py, colour, (0.5 - outside).clamp(0.0, 1.0));
+            }
+        }
+    }
+
     /// One line in its place, cut to the place's width.
     fn placed(&mut self, font: &FontVec, place: Place, text: &str, size: f32, colour: Colour) {
         let text = fitted(font, text, size, place.width);
@@ -270,13 +288,15 @@ fn field_and_dots(canvas: &mut Canvas<'_>, font: Option<&FontVec>, field: &Rect,
     }
 }
 
-/// The eye: an almond with its iris and pupil, lit while the characters show.
+/// The eye: an almond with pointed corners, its iris and pupil, lit while the characters show.
 fn eye_icon(canvas: &mut Canvas<'_>, eye: &Rect, shown: bool) {
     let side = eye.w;
     let almond = if shown { ACCENT } else { SOFT };
-    canvas.rounded(eye.x + side * 0.16, eye.y + side * 0.32, side * 0.68, side * 0.36, side * 0.18, almond, 1.0);
-    canvas.rounded(eye.x + side * 0.36, eye.y + side * 0.36, side * 0.28, side * 0.28, side * 0.14, [18, 22, 36], 1.0);
-    canvas.rounded(eye.x + side * 0.44, eye.y + side * 0.44, side * 0.12, side * 0.12, side * 0.06, WHITE, 1.0);
+    let middle = (eye.x + side / 2.0, eye.y + side / 2.0);
+    canvas.almond(middle, side * 0.42, side * 0.25, almond);
+    let mut disc = |r: f32, colour| canvas.rounded(middle.0 - r, middle.1 - r, r * 2.0, r * 2.0, r, colour, 1.0);
+    disc(side * 0.16, [18, 22, 36]);
+    disc(side * 0.07, almond);
 }
 
 /// The longest end of `text` for which `fits` holds, borrowed from `text`.
