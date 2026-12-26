@@ -158,7 +158,7 @@ fn volume_on_scroll(picture: &Image) {
                 while waiting.get() != 0 {
                     let up = waiting.get() > 0;
                     waiting.set(waiting.get() - if up { 1 } else { -1 });
-                    let _ = gio::spawn_blocking(move || system::step_volume(SINK, up)).await;
+                    let _ = gio::spawn_blocking(move || system::step_volume(SINK, up, system::STEP)).await;
                 }
                 busy.set(false);
             });
@@ -233,6 +233,9 @@ pub(crate) fn build(shown: Shown, ctx: &PartContext) -> Widget {
     let percent = Label::new(None);
     percent.set_visible(false);
     content.append(&percent);
+    if shown.battery {
+        saver_leaf(&picture(false), ctx.on_event.clone());
+    }
     vpn.set_icon_name(Some("network-vpn-symbolic"));
     airplane.set_from_gicon(&gio::ThemedIcon::from_names(&[
         "airplane-mode-symbolic",
@@ -344,6 +347,45 @@ pub(crate) fn build(shown: Shown, ctx: &PartContext) -> Widget {
         }
     });
     button.upcast()
+}
+
+/// The leaf beside the battery while the power mode is power saver, chosen by hand or not. power-profiles-daemon says
+/// when the mode changes, so nothing is asked over and over; without it there is no leaf.
+fn saver_leaf(leaf: &Image, log: Option<Rc<dyn Fn(&str)>>) {
+    leaf.set_from_gicon(&gio::ThemedIcon::from_names(&["power-profile-power-saver-symbolic", "battery-profile-powersave-symbolic"]));
+    let weak = leaf.downgrade();
+    let show = move |proxy: &gio::DBusProxy| {
+        let Some(leaf) = weak.upgrade() else { return };
+        let on = proxy.cached_property("ActiveProfile").and_then(|v| v.get::<String>()).as_deref() == Some("power-saver");
+        if on != leaf.is_visible() {
+            leaf.set_visible(on);
+            if let Some(log) = &log {
+                log(if on { "status:leaf on" } else { "status:leaf off" });
+            }
+        }
+    };
+    let weak = leaf.downgrade();
+    gio::DBusProxy::for_bus(
+        gio::BusType::System,
+        gio::DBusProxyFlags::NONE,
+        None,
+        "org.freedesktop.UPower.PowerProfiles",
+        "/org/freedesktop/UPower/PowerProfiles",
+        "org.freedesktop.UPower.PowerProfiles",
+        None::<&gio::Cancellable>,
+        move |made| {
+            let (Ok(proxy), Some(leaf)) = (made, weak.upgrade()) else { return };
+            show(&proxy);
+            proxy.connect_local("g-properties-changed", false, move |values| {
+                if let Some(proxy) = values.first().and_then(|v| v.get::<gio::DBusProxy>().ok()) {
+                    show(&proxy);
+                }
+                None
+            });
+            // the proxy lives as long as the picture
+            leaf.connect_destroy(move |_| drop(proxy.clone()));
+        },
+    );
 }
 
 /// Shows the sign of each kind of use that is held now, and says in the tooltip which programs use it.

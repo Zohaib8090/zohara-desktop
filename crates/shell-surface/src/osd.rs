@@ -17,6 +17,11 @@ const SHOWN_FOR: Duration = Duration::from_millis(1500);
 /// How far above the bottom edge it stands (clear of the bar).
 const ABOVE_BOTTOM: i32 = 80;
 
+/// How wide the line under the bar may be: a device's long name is cut with dots, the warning is shown whole (-1).
+fn detail_chars(output: Option<&str>) -> i32 {
+    if output == Some(crate::LOUD) { -1 } else { 24 }
+}
+
 pub struct Osd {
     win: ApplicationWindow,
     icon: Image,
@@ -112,6 +117,7 @@ impl Osd {
         self.number.set_width_chars(4);
         self.bar.set_visible(true);
         self.held.set(false);
+        self.detail.set_max_width_chars(detail_chars(output));
         // set as text, never as markup: the name comes from a device
         self.detail.set_text(output.unwrap_or_default());
         self.detail.set_visible(output.is_some_and(|o| !o.is_empty()));
@@ -209,6 +215,13 @@ impl Osd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_warning_is_never_cut() {
+        assert_eq!(detail_chars(Some(crate::LOUD)), -1);
+        assert_eq!(detail_chars(Some("Built-in Audio, Speakers")), 24);
+        assert_eq!(detail_chars(None), 24);
+    }
 
     // one test function: GTK is used from one thread only
     #[test]

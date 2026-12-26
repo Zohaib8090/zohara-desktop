@@ -16,6 +16,8 @@ pub const SINK: &str = "@DEFAULT_AUDIO_SINK@";
 pub const SOURCE: &str = "@DEFAULT_AUDIO_SOURCE@";
 /// One step of a key, in percent.
 pub const STEP: u32 = 5;
+/// The step with Shift, in percent.
+pub const FINE_STEP: u32 = 1;
 /// The longest a program of the settings may run (nmcli's own wait is 20 seconds): a stuck one must not hold the panel.
 pub(crate) const LIMIT: Duration = Duration::from_secs(30);
 
@@ -110,25 +112,64 @@ fn parse_volume(text: &str) -> Option<(u8, bool)> {
         .next()?
         .parse()
         .ok()?;
-    let percent = (value * 100.0).round().clamp(0.0, 100.0) as u8;
+    let percent = (value * 100.0).round().clamp(0.0, f64::from(BOOSTED)) as u8;
     Some((percent, text.contains("[MUTED]")))
 }
 
 /// The level and whether it is muted.
 pub fn volume(id: &str) -> Option<(u8, bool)> {
-    parse_volume(&output("wpctl", &["get-volume", id])?)
+    volume_of(id, &output("wpctl", &["get-volume", id])?)
+}
+
+/// Only the output is read above 100: a microphone with more gain than that shows as full, as it always did.
+fn volume_of(id: &str, text: &str) -> Option<(u8, bool)> {
+    let (percent, muted) = parse_volume(text)?;
+    Some((percent.min(volume_cap(id, true)), muted))
 }
 
 pub fn set_volume(id: &str, percent: u8) -> bool {
-    done(
-        "wpctl",
-        &["set-volume", id, &format!("{}%", percent.min(100))],
-    )
+    done("wpctl", &["set-volume", id, &format!("{}%", percent.min(volume_cap(id, volume_boost())))])
 }
 
-pub fn step_volume(id: &str, up: bool) -> bool {
-    let by = format!("{STEP}%{}", if up { '+' } else { '-' });
-    done("wpctl", &["set-volume", "-l", "1.0", id, &by])
+pub fn step_volume(id: &str, up: bool, step: u32) -> bool {
+    let args = step_args(id, up, step, volume_boost());
+    done("wpctl", &args.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn step_args(id: &str, up: bool, step: u32, boost: bool) -> [String; 5] {
+    let by = format!("{step}%{}", if up { '+' } else { '-' });
+    let limit = format!("{:.1}", f64::from(volume_cap(id, boost)) / 100.0);
+    ["set-volume".into(), "-l".into(), limit, id.into(), by]
+}
+
+/// The most the output's volume goes to with "Allow volume above 100%" on.
+pub const BOOSTED: u8 = 150;
+
+/// The most a level may be set to. Only the output can be boosted, never a microphone.
+fn volume_cap(id: &str, boost: bool) -> u8 {
+    if boost && id == SINK { BOOSTED } else { 100 }
+}
+
+/// Its being there allows the output above 100%. It outlasts a restart.
+fn boost_file() -> Option<PathBuf> {
+    Some(state_home()?.join("zohara/volume-boost"))
+}
+
+pub fn volume_boost() -> bool {
+    boost_file().is_some_and(|file| file.exists())
+}
+
+/// Switching it off brings a level above 100% back to 100%. False when the file could not be changed.
+pub fn set_volume_boost(on: bool) -> bool {
+    let Some(file) = boost_file() else { return false };
+    if on {
+        let made = file.parent().map_or(Ok(()), std::fs::create_dir_all);
+        return made.and_then(|()| std::fs::write(&file, b"")).is_ok();
+    }
+    if std::fs::remove_file(&file).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+        return false;
+    }
+    !volume(SINK).is_some_and(|(percent, _)| percent > 100) || set_volume(SINK, 100)
 }
 
 pub fn set_muted(id: &str, muted: bool) -> bool {
@@ -566,9 +607,27 @@ fn level_of(dir: &Path) -> Option<u8> {
     Some(percent_of(read_number(&dir.join("brightness"))?, max))
 }
 
+/// The raw level for a percent: an even curve (the square), so that each step looks alike, from `darkest` to `max`.
+fn raw_of(percent: u8, max: u32) -> u32 {
+    let floor = darkest(max).min(max);
+    let square = u64::from(percent.min(100)) * u64::from(percent.min(100));
+    floor + ((u64::from(max - floor) * square + 5_000) / 10_000) as u32
+}
+
+/// The percent for a raw level: `raw_of` turned round.
+fn percent_of_raw(raw: u32, max: u32) -> u8 {
+    let floor = darkest(max).min(max);
+    if raw >= max {
+        return 100;
+    }
+    (f64::from(raw.saturating_sub(floor)) / f64::from(max - floor)).sqrt().mul_add(100.0, 0.5) as u8
+}
+
 /// `None` where the screen's light cannot be changed (a desktop computer).
 pub fn brightness() -> Option<u8> {
-    level_of(&backlight()?.0)
+    let dir = backlight()?.0;
+    let max = read_number(&dir.join("max_brightness")).filter(|m| *m > 0)?;
+    Some(percent_of_raw(read_number(&dir.join("brightness"))?, max))
 }
 
 /// Whether a backlight can be changed here. Without one the light is set in software (`control::screen_dim`).
@@ -576,15 +635,17 @@ pub fn has_backlight() -> bool {
     backlight().is_some()
 }
 
-/// The next brightness: a step of the range, never fully dark (a black screen looks like a broken one).
-fn brightness_step(now: u32, max: u32, up: bool) -> u32 {
-    let step = (max * STEP / 100).max(1);
+/// The next brightness: a step along the curve, at least one raw unit, never fully dark (a black screen looks like a
+/// broken one).
+fn brightness_step(now: u32, max: u32, up: bool, percent: u32) -> u32 {
+    let at = percent_of_raw(now, max);
+    let step = percent.min(100) as u8;
     let next = if up {
-        now.saturating_add(step)
+        raw_of(at.saturating_add(step), max).max(now.saturating_add(1))
     } else {
-        now.saturating_sub(step)
+        raw_of(at.saturating_sub(step), max).min(now.saturating_sub(1))
     };
-    next.clamp(darkest(max), max)
+    next.clamp(darkest(max).min(max), max)
 }
 
 fn darkest(max: u32) -> u32 {
@@ -597,7 +658,7 @@ fn write_level(
     subsystem: &str,
     change: impl Fn(u32, u32) -> u32,
     lowest: impl Fn(u32) -> u32,
-) -> Option<u8> {
+) -> Option<(u32, u32)> {
     let (dir, real) = found?;
     let max = read_number(&dir.join("max_brightness")).filter(|m| *m > 0)?;
     let next = change(read_number(&dir.join("brightness"))?, max).clamp(lowest(max), max);
@@ -625,19 +686,20 @@ fn write_level(
     } else {
         std::fs::write(dir.join("brightness"), next.to_string()).ok()?;
     }
-    Some(percent_of(next, max))
+    Some((next, max))
 }
 
 fn write_brightness(change: impl Fn(u32, u32) -> u32) -> Option<u8> {
-    write_level(backlight(), "backlight", change, darkest)
+    let (next, max) = write_level(backlight(), "backlight", change, darkest)?;
+    Some(percent_of_raw(next, max))
 }
 
-pub fn step_brightness(up: bool) -> Option<u8> {
-    write_brightness(|now, max| brightness_step(now, max, up))
+pub fn step_brightness(up: bool, step: u32) -> Option<u8> {
+    write_brightness(|now, max| brightness_step(now, max, up, step))
 }
 
 pub fn set_brightness(percent: u8) -> Option<u8> {
-    write_brightness(|_, max| (u64::from(max) * u64::from(percent.min(100)) / 100) as u32)
+    write_brightness(|_, max| raw_of(percent, max))
 }
 
 /// A keyboard's backlight folder under `/sys/class/leds`: the names the drivers give them.
@@ -667,12 +729,13 @@ pub fn keyboard_light_level() -> Option<u8> {
 
 /// Off is allowed here: a keyboard light is often wanted dark.
 pub fn set_keyboard_light(percent: u8) -> Option<u8> {
-    write_level(
+    let (next, max) = write_level(
         keyboard_light(),
         "leds",
         |_, max| (u64::from(max) * u64::from(percent.min(100)) / 100) as u32,
         |_| 0,
-    )
+    )?;
+    Some(percent_of(next, max))
 }
 
 // ---------------------------------------------------------------------------
@@ -819,6 +882,106 @@ pub fn network() -> Network {
 pub fn vpn_active(text: &str) -> bool {
     text.lines()
         .any(|l| matches!(l.trim(), "vpn" | "wireguard"))
+}
+
+/// What the network page says under the connections in use, ready to show.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Details {
+    pub wifi: Vec<String>,
+    pub cable: Vec<String>,
+}
+
+/// Asked only while the network page is up.
+pub fn network_details() -> Details {
+    let devices = output("nmcli", &["-t", "-f", "DEVICE,TYPE,STATE", "device"]).unwrap_or_default();
+    let mut details = Details::default();
+    if let Some(device) = connected_device(&devices, "wifi") {
+        let list = output("nmcli", &["-t", "-f", "IN-USE,SIGNAL,FREQ,CHAN,RATE,SECURITY", "device", "wifi", "list", "--rescan", "no"]);
+        details.wifi = wifi_lines(&list.unwrap_or_default());
+        details.wifi.extend(address_lines(&addresses(&device)));
+    }
+    if let Some(device) = connected_device(&devices, "ethernet") {
+        // in Mbit/s; the file cannot be read, or says -1, where there is no speed to name
+        let speed = std::fs::read_to_string(format!("/sys/class/net/{device}/speed")).ok();
+        details.cable.extend(speed.and_then(|t| t.trim().parse::<u32>().ok()).map(|n| format!("Link speed {n} Mbit/s")));
+        details.cable.extend(address_lines(&addresses(&device)));
+    }
+    details
+}
+
+fn addresses(device: &str) -> String {
+    output("nmcli", &["-t", "-f", "IP4.ADDRESS,IP4.GATEWAY", "device", "show", device]).unwrap_or_default()
+}
+
+/// The first connected device of a kind, by a name that is safe to pass on and to look up in `/sys`.
+fn connected_device(text: &str, kind: &str) -> Option<String> {
+    text.lines().map(fields).find_map(|f| match f.as_slice() {
+        [device, is, state, ..] if is == kind && state.starts_with("connected") && word(device) && !device.contains(['/', '.']) => {
+            Some(device.clone())
+        }
+        _ => None,
+    })
+}
+
+/// Signal, band and channel, security and link speed of the network in use (`IN-USE,SIGNAL,FREQ,CHAN,RATE,SECURITY`).
+fn wifi_lines(list: &str) -> Vec<String> {
+    let Some(f) = list.lines().map(fields).find(|f| f.len() >= 6 && f[0] == "*") else {
+        return Vec::new();
+    };
+    let [signal, freq, channel, rate, security] = [1, 2, 3, 4, 5].map(|i| plain(&f[i], 32));
+    let mut lines = Vec::new();
+    if !signal.is_empty() {
+        lines.push(format!("Signal {signal}%"));
+    }
+    match (band(&freq), channel.is_empty()) {
+        (Some(band), false) => lines.push(format!("{band}, channel {channel}")),
+        (Some(band), true) => lines.push(band.to_owned()),
+        (None, false) => lines.push(format!("Channel {channel}")),
+        (None, true) => {}
+    }
+    lines.push(format!("Security: {}", if security.is_empty() { "none" } else { &security }));
+    if !rate.is_empty() {
+        lines.push(format!("Link speed {rate}"));
+    }
+    lines
+}
+
+/// The band of a frequency as `nmcli` writes it (`5785 MHz`).
+fn band(freq: &str) -> Option<&'static str> {
+    match freq.split_whitespace().next()?.parse::<u32>().ok()? {
+        2400..=2500 => Some("2.4 GHz"),
+        5150..=5924 => Some("5 GHz"),
+        5925..=7125 => Some("6 GHz"),
+        _ => None,
+    }
+}
+
+/// `IP4.ADDRESS[1]:192.168.1.5/24` and `IP4.GATEWAY:192.168.1.1`: the first address and the router.
+fn address_lines(text: &str) -> Vec<String> {
+    let value = |start: &str| {
+        text.lines()
+            .map(fields)
+            .find(|f| f.len() >= 2 && f[0].starts_with(start))
+            .map(|f| plain(&f[1], 48))
+            .filter(|v| !v.is_empty())
+    };
+    let ip = value("IP4.ADDRESS").map(|v| format!("IP address {v}"));
+    let router = value("IP4.GATEWAY").map(|v| format!("Router {v}"));
+    ip.into_iter().chain(router).collect()
+}
+
+/// What to say of `nmcli networking connectivity`; nothing when all is well or unknown.
+pub fn connectivity_words(text: &str) -> Option<&'static str> {
+    match text.trim() {
+        "none" | "limited" => Some("No internet"),
+        "portal" => Some("Sign-in page needed"),
+        _ => None,
+    }
+}
+
+/// What NetworkManager last found (no new check is made).
+pub fn connectivity() -> Option<&'static str> {
+    connectivity_words(&output("nmcli", &["networking", "connectivity"])?)
 }
 
 /// Each network once, the one in use first, then by strength.
@@ -1253,6 +1416,34 @@ pub fn cycle_power_mode() -> bool {
     next_mode(&now, &list).is_some_and(|next| done("powerprofilesctl", &["set", next]))
 }
 
+/// Where the power mode from before the automatic saver is kept, for a shell that restarts before the charger comes.
+fn saver_mode_file() -> Option<PathBuf> {
+    Some(state_home()?.join("zohara/saver-mode"))
+}
+
+/// The mode kept by `keep_saver_mode`, if any.
+pub fn kept_saver_mode() -> Option<String> {
+    let text = std::fs::read_to_string(saver_mode_file()?).ok()?;
+    Some(text.trim().to_owned()).filter(|mode| !mode.is_empty())
+}
+
+/// Keeps the mode to put back, or forgets it.
+pub fn keep_saver_mode(mode: Option<&str>) {
+    let Some(file) = saver_mode_file() else { return };
+    let done = match mode {
+        Some(mode) => file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, mode)),
+        None => std::fs::remove_file(&file).or_else(|e| if file.exists() { Err(e) } else { Ok(()) }),
+    };
+    if let Err(e) = done {
+        eprintln!("zohara-shell: the power mode to put back could not be kept: {e}");
+    }
+}
+
+/// Puts back the power mode the automatic saver changed.
+pub fn restore_power_mode(mode: &str) -> bool {
+    matches!(mode, "power-saver" | "balanced" | "performance") && done("powerprofilesctl", &["set", mode])
+}
+
 /// Sets the power mode to one of the two the battery saver tile uses. Any other name is refused.
 pub fn set_power_mode(mode: &str) -> bool {
     matches!(mode, "power-saver" | "balanced") && done("powerprofilesctl", &["set", mode])
@@ -1266,18 +1457,108 @@ mod tests {
     fn reads_what_wpctl_prints() {
         assert_eq!(parse_volume("Volume: 0.40\n"), Some((40, false)));
         assert_eq!(parse_volume("Volume: 0.55 [MUTED]\n"), Some((55, true)));
-        assert_eq!(parse_volume("Volume: 1.20"), Some((100, false)));
+        assert_eq!(parse_volume("Volume: 1.30"), Some((130, false)));
+        assert_eq!(parse_volume("Volume: 2.0"), Some((150, false)));
         assert_eq!(parse_volume("nonsense"), None);
     }
 
     #[test]
-    fn brightness_steps_and_never_goes_dark() {
-        assert_eq!(brightness_step(500, 1000, true), 550);
-        assert_eq!(brightness_step(500, 1000, false), 450);
-        assert_eq!(brightness_step(20, 1000, false), 10);
-        assert_eq!(brightness_step(990, 1000, true), 1000);
-        assert_eq!(brightness_step(1, 7, false), 1);
-        assert_eq!(brightness_step(1, 7, true), 2);
+    fn a_fine_step_is_one_percent_and_still_moves_a_coarse_panel() {
+        let at = |raw| percent_of_raw(raw, 1000);
+        assert_eq!(at(brightness_step(500, 1000, true, FINE_STEP)), at(500) + 1);
+        assert_eq!(at(brightness_step(500, 1000, false, FINE_STEP)), at(500) - 1);
+        assert_eq!(brightness_step(1000, 1000, true, FINE_STEP), 1000);
+        assert_eq!(brightness_step(10, 1000, false, FINE_STEP), 10, "never below the floor");
+        // eight levels: one percent is less than a level, so it moves by one
+        assert_eq!(brightness_step(3, 7, true, FINE_STEP), 4);
+        assert_eq!(brightness_step(3, 7, false, FINE_STEP), 2);
+        assert_eq!(brightness_step(0, 7, false, FINE_STEP), 1);
+    }
+
+    #[test]
+    fn a_microphone_above_100_reads_as_100() {
+        assert_eq!(volume_of(SOURCE, "Volume: 1.30 [MUTED]"), Some((100, true)));
+        assert_eq!(volume_of(SINK, "Volume: 1.30"), Some((130, false)));
+    }
+
+    #[test]
+    fn only_the_output_goes_above_100_and_only_when_allowed() {
+        let of = |id, up, boost| step_args(id, up, STEP, boost).join(" ");
+        assert_eq!(of(SINK, true, false), format!("set-volume -l 1.0 {SINK} 5%+"));
+        assert_eq!(of(SINK, true, true), format!("set-volume -l 1.5 {SINK} 5%+"));
+        assert_eq!(of(SINK, false, true), format!("set-volume -l 1.5 {SINK} 5%-"));
+        assert_eq!(of(SOURCE, true, true), format!("set-volume -l 1.0 {SOURCE} 5%+"));
+        assert_eq!((volume_cap(SINK, false), volume_cap(SINK, true), volume_cap(SOURCE, true)), (100, 150, 100));
+    }
+
+    #[test]
+    fn the_network_details_are_read_from_nmcli() {
+        let list = " :40:2412 MHz:1:54 Mbit/s:WPA2\n*:70:5785 MHz:157:1170 Mbit/s:WPA2 WPA3\n";
+        assert_eq!(wifi_lines(list), ["Signal 70%", "5 GHz, channel 157", "Security: WPA2 WPA3", "Link speed 1170 Mbit/s"]);
+        assert_eq!(wifi_lines("*:::::\n"), ["Security: none"]);
+        assert!(wifi_lines(" :40:2412 MHz:1:54 Mbit/s:WPA2\n").is_empty());
+        assert!(wifi_lines("").is_empty());
+        for (freq, name) in [("2412 MHz", Some("2.4 GHz")), ("5180 MHz", Some("5 GHz")), ("6135 MHz", Some("6 GHz")), ("900 MHz", None), ("", None)] {
+            assert_eq!(band(freq), name, "{freq}");
+        }
+        assert_eq!(
+            address_lines("IP4.ADDRESS[1]:10.0.0.5/24\nIP4.ADDRESS[2]:10.0.0.6/24\nIP4.GATEWAY:10.0.0.1\n"),
+            ["IP address 10.0.0.5/24", "Router 10.0.0.1"]
+        );
+        assert!(address_lines("IP4.GATEWAY:\n").is_empty());
+        let devices = "wlan0:wifi:connected\nenp1s0:ethernet:unavailable\neth1:ethernet:connected (externally)\n";
+        assert_eq!(connected_device(devices, "wifi").as_deref(), Some("wlan0"));
+        assert_eq!(connected_device(devices, "ethernet").as_deref(), Some("eth1"));
+        assert_eq!(connected_device("../x:wifi:connected\n-a:wifi:connected\n", "wifi"), None);
+        assert_eq!(connected_device("", "wifi"), None);
+        assert_eq!(connectivity_words("limited\n"), Some("No internet"));
+        assert_eq!(connectivity_words("portal"), Some("Sign-in page needed"));
+        assert_eq!((connectivity_words("full"), connectivity_words("unknown"), connectivity_words("")), (None, None, None));
+    }
+
+    #[test]
+    fn brightness_steps_along_the_curve_and_never_goes_dark() {
+        assert_eq!(brightness_step(500, 1000, true, STEP), 567);
+        assert_eq!(brightness_step(500, 1000, false, STEP), 428);
+        assert_eq!(brightness_step(10, 1000, false, STEP), 10);
+        assert_eq!(brightness_step(990, 1000, true, STEP), 1000);
+        assert_eq!(brightness_step(1, 7, false, STEP), 1);
+        assert_eq!(brightness_step(1, 7, true, STEP), 2);
+    }
+
+    #[test]
+    fn the_curve_goes_from_the_floor_to_the_top_and_back() {
+        for max in [1, 7, 100, 255, 96_000, u32::MAX] {
+            assert_eq!(raw_of(0, max), darkest(max).min(max));
+            assert_eq!(raw_of(100, max), max);
+            assert_eq!(raw_of(200, max), max);
+            let mut last = 0;
+            for percent in 0..=100 {
+                let raw = raw_of(percent, max);
+                assert!(raw >= last, "{max} {percent}");
+                assert_eq!(raw_of(percent_of_raw(raw, max), max), raw, "{max} {percent}");
+                last = raw;
+            }
+        }
+        assert_eq!(percent_of_raw(500, 1000), 70);
+        assert_eq!(percent_of_raw(0, 1000), 0, "below the floor");
+    }
+
+    #[test]
+    fn every_step_moves_until_the_end() {
+        for max in [7, 100, 255, 96_000] {
+            for (up, end, percent) in [(true, max, STEP), (false, darkest(max), STEP), (true, max, FINE_STEP), (false, darkest(max), FINE_STEP)] {
+                let mut raw = if up { darkest(max) } else { max };
+                let mut steps = 0;
+                while raw != end {
+                    let next = brightness_step(raw, max, up, percent);
+                    assert!(if up { next > raw } else { next < raw }, "{max} {raw} {up}");
+                    raw = next;
+                    steps += 1;
+                    assert!(steps <= 100);
+                }
+            }
+        }
     }
 
     #[test]

@@ -69,6 +69,12 @@ struct Now {
     bluetooth: Option<bool>,
     mode: Option<String>,
     volume: Option<(u8, bool)>,
+    /// "Allow volume above 100%" is on.
+    boost: bool,
+    /// "No internet" or "Sign-in page needed", while a network is connected.
+    connectivity: Option<&'static str>,
+    /// Read on the network page only.
+    details: system::Details,
     brightness: Option<u8>,
     /// The light set in software where there is no backlight to change: None when there is one or no compositor.
     dim: Option<u8>,
@@ -128,8 +134,12 @@ fn read(page: Page, reveal: bool) -> Now {
         None
     };
     let networks = nm::without_own_hotspot(networks, hotspot.as_ref());
+    let connected = network.wired || network.wifi.is_some();
     Now {
         read,
+        boost: system::volume_boost(),
+        connectivity: if page == Page::Main && connected { system::connectivity() } else { None },
+        details: if page == Page::Network { system::network_details() } else { Default::default() },
         network,
         networks,
         bluetooth: system::bluetooth(),
@@ -885,6 +895,9 @@ impl QuickSettings {
                 self.media_view.borrow_mut().take();
             }
         }
+        if let Some(words) = now.connectivity {
+            sheet.still("connectivity", words, || Label::new(Some(words)));
+        }
         // the network a password is typed for keeps the list up, also when the last scan did not see it
         if !now.networks.is_empty() || self.asking.borrow().is_some() {
             sheet.live("networks", "", || self.network_list());
@@ -903,8 +916,10 @@ impl QuickSettings {
             });
         }
 
-        if now.volume.is_some() {
-            sheet.live("volume", "", || self.volume_row());
+        if let Some((percent, _)) = now.volume {
+            // the slider goes to 150 when that is allowed, or while another program has set it above 100
+            let most = if now.boost || percent > 100 { system::BOOSTED } else { 100 };
+            sheet.live("volume", &most.to_string(), || self.volume_row(most));
         }
         // a choice only where there is one to make
         if now.outputs.len() > 1 {
@@ -987,7 +1002,7 @@ impl QuickSettings {
     }
 
     /// The volume: its mute button, its slider and the chevron to the sound page.
-    fn volume_row(self: &Rc<Self>) -> (gtk4::Widget, sheet::Update) {
+    fn volume_row(self: &Rc<Self>, most: u8) -> (gtk4::Widget, sheet::Update) {
         let mute = Button::new();
         let weak = Rc::downgrade(self);
         mute.connect_clicked(move |_| {
@@ -996,8 +1011,9 @@ impl QuickSettings {
                 this.then_refresh(|| system::toggle_muted(SINK), "Could not mute");
             }
         });
-        let level = slider(&mute, 0, |percent| {
-            system::set_volume(SINK, percent);
+        let span = Span { most: f64::from(most), ..PERCENT };
+        let level = level_slider(&mute, 0.0, span, |percent| {
+            system::set_volume(SINK, percent as u8);
         });
         // a chevron opens the page of programs and outputs
         let more = Button::from_icon_name("go-next-symbolic");
@@ -1011,8 +1027,16 @@ impl QuickSettings {
         });
         let row = level.row.clone();
         row.append(&more);
+        let card = GtkBox::new(Orientation::Vertical, 2);
+        card.append(&row);
+        let warning = Label::new(Some(crate::LOUD));
+        warning.set_wrap(true);
+        warning.set_xalign(0.0);
+        warning.set_visible(false);
+        card.append(&warning);
         let update: sheet::Update = Box::new(move |now: &Now| {
             if let Some((percent, muted)) = now.volume {
+                warning.set_visible(percent > 100);
                 mute.set_icon_name(if muted {
                     "audio-volume-muted-symbolic"
                 } else {
@@ -1022,7 +1046,7 @@ impl QuickSettings {
                 level.show(f64::from(percent), now.read);
             }
         });
-        (row.upcast(), update)
+        (card.upcast(), update)
     }
 
     /// The foot of the panel: the pages' buttons, the battery, the camera and Settings.
@@ -1353,6 +1377,7 @@ impl QuickSettings {
             sheet.live(&format!("program-{index}"), &key, || self.program_row(place, program, &now.outputs));
         }
 
+        sheet.still("boost", &now.boost.to_string(), || self.boost_row(now.boost));
         sheet.still("output", "", || heading("Output"));
         // each device with its ports under it
         for device in &now.outputs {
@@ -1367,6 +1392,28 @@ impl QuickSettings {
             }
         }
         self.note_part(sheet);
+    }
+
+    /// The switch that lets the output's volume go to 150%.
+    fn boost_row(self: &Rc<Self>, on: bool) -> GtkBox {
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        let label = Label::new(Some("Allow volume above 100%"));
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        row.append(&label);
+        let switch = gtk4::Switch::new();
+        switch.set_widget_name("qs-volume-boost");
+        // set before the handler is connected: showing the state is not a choice
+        switch.set_active(on);
+        let weak = Rc::downgrade(self);
+        switch.connect_active_notify(move |switch| {
+            let on = switch.is_active();
+            if let Some(this) = weak.upgrade() {
+                this.then_refresh(move || system::set_volume_boost(on), "Could not change the volume limit");
+            }
+        });
+        row.append(&switch);
+        row
     }
 
     /// One program that plays: its icon and name, its output (a choice when there is more than one), then its
