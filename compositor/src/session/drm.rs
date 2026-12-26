@@ -50,7 +50,8 @@ use smithay::{
     utils::{Buffer as BufferCoords, DeviceFd, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
     wayland::{dmabuf::DmabufFeedbackBuilder, image_copy_capture::CaptureFailureReason},
 };
-use smithay::reexports::input::{AccelProfile, ClickMethod, DeviceCapability, Led, SendEventsMode};
+use smithay::reexports::input::{AccelProfile, ClickMethod, DeviceCapability, Led, ScrollMethod, SendEventsMode};
+use input::{DragLockState, TapButtonMap, ThreeFingerDragState};
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 use zohara_shm_write::write_picture;
 
@@ -58,7 +59,7 @@ use smithay::desktop::Window;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::{
-    config::{Acceleration, Config, SecondaryClick},
+    config::{Acceleration, Config, DragLock, Pointing, ScrollBy, SecondaryClick, TapButtons, Trackpoint},
     output_management::HeadInfo,
     screen_memory,
     screens::{self, Head, ModeInfo, Place},
@@ -624,6 +625,9 @@ fn set_up_device(device: &mut smithay::reexports::input::Device, config: &Config
     }
     let touchpad = device.config_tap_finger_count() > 0;
     let wanted = if touchpad { &config.touchpad } else { &config.mouse };
+    let stick = !touchpad && is_pointing_stick(device.sysname());
+    let plan = pointer_plan(wanted, stick.then_some(&config.trackpoint), &offer(device));
+    apply(device, &plan);
     if touchpad {
         let _ = device.config_tap_set_enabled(wanted.tap);
         if device.config_dwt_is_available() {
@@ -646,17 +650,148 @@ fn set_up_device(device: &mut smithay::reexports::input::Device, config: &Config
         }
     }
     if device.config_scroll_has_natural_scroll() {
-        let _ = device.config_scroll_set_natural_scroll_enabled(wanted.natural_scroll);
+        let _ = device.config_scroll_set_natural_scroll_enabled(plan.natural_scroll);
     }
     if device.config_accel_is_available() {
-        if let Some(profile) = wanted_accel_profile(wanted.acceleration, &device.config_accel_profiles()) {
+        if let Some(profile) = wanted_accel_profile(plan.acceleration, &device.config_accel_profiles()) {
             let _ = device.config_accel_set_profile(profile);
         }
-        let _ = device.config_accel_set_speed(wanted.speed);
+        let _ = device.config_accel_set_speed(plan.speed);
     }
     if device.config_left_handed_is_available() {
         let _ = device.config_left_handed_set(wanted.left_handed);
     }
+}
+
+/// What a device offers, and what it does of its own, for the choices that are left out.
+#[derive(Debug, Clone, Default)]
+struct Offer {
+    tap_fingers: u32,
+    drag: bool,
+    drag_lock: Option<DragLockState>,
+    tap_buttons: Option<TapButtonMap>,
+    scroll_methods: Vec<ScrollMethod>,
+    scroll: Option<ScrollMethod>,
+    /// The device can ignore the touchpad while the stick is used, and whether it does by itself.
+    dwtp: Option<bool>,
+    middle: Option<bool>,
+    drag3_fingers: u32,
+    drag3: Option<ThreeFingerDragState>,
+}
+
+/// The values to apply. None: the device has no such choice and is left alone.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Plan {
+    drag: Option<bool>,
+    drag_lock: Option<DragLockState>,
+    tap_buttons: Option<TapButtonMap>,
+    scroll: Option<ScrollMethod>,
+    dwtp: Option<bool>,
+    middle: Option<bool>,
+    drag3: Option<ThreeFingerDragState>,
+    natural_scroll: bool,
+    speed: f64,
+    acceleration: Option<Acceleration>,
+}
+
+/// The settings for one device: `wanted` is [touchpad] for a touchpad and [mouse] otherwise, `stick` is [trackpoint] for
+/// a pointing stick. A choice left out is the device's own, so a removed key goes back; one the device lacks is skipped.
+fn pointer_plan(wanted: &Pointing, stick: Option<&Trackpoint>, offer: &Offer) -> Plan {
+    let tap = offer.tap_fingers > 0;
+    let scroll = match wanted.scroll_method {
+        Some(ScrollBy::TwoFinger) => Some(ScrollMethod::TwoFinger),
+        Some(ScrollBy::Edge) => Some(ScrollMethod::Edge),
+        Some(ScrollBy::None) => Some(ScrollMethod::NoScroll),
+        None => offer.scroll,
+    };
+    let drag_lock = match wanted.drag_lock {
+        Some(DragLock::Off) => Some(DragLockState::Disabled),
+        Some(DragLock::Timeout) => Some(DragLockState::EnabledTimeout),
+        Some(DragLock::Sticky) => Some(DragLockState::EnabledSticky),
+        None => offer.drag_lock,
+    };
+    let tap_buttons = match wanted.tap_buttons {
+        Some(TapButtons::LeftRightMiddle) => Some(TapButtonMap::LeftRightMiddle),
+        Some(TapButtons::LeftMiddleRight) => Some(TapButtonMap::LeftMiddleRight),
+        None => offer.tap_buttons,
+    };
+    Plan {
+        drag: tap.then(|| wanted.tap_drag.unwrap_or(offer.drag)),
+        drag_lock: drag_lock.filter(|_| tap),
+        tap_buttons: tap_buttons.filter(|_| tap),
+        // a mouse and a stick keep their button scrolling: [touchpad] is the only section with this key
+        scroll: scroll.filter(|method| tap && offer.scroll_methods.iter().chain([&ScrollMethod::NoScroll]).any(|m| m == method)),
+        dwtp: offer.dwtp.map(|own| wanted.disable_while_trackpointing.unwrap_or(own)),
+        middle: offer.middle.map(|own| stick.and_then(|s| s.middle_emulation).or(wanted.middle_emulation).unwrap_or(own)),
+        drag3: offer.drag3.filter(|_| offer.drag3_fingers >= 3).map(|own| if wanted.three_finger_drag { ThreeFingerDragState::EnabledThreeFinger } else { own }),
+        natural_scroll: stick.and_then(|s| s.natural_scroll).unwrap_or(wanted.natural_scroll),
+        speed: stick.and_then(|s| s.speed).unwrap_or(wanted.speed),
+        acceleration: stick.and_then(|s| s.acceleration).or(wanted.acceleration),
+    }
+}
+
+fn offer(device: &smithay::reexports::input::Device) -> Offer {
+    let tap_fingers = device.config_tap_finger_count();
+    let drag3_fingers = device.config_3fg_drag_get_finger_count();
+    Offer {
+        tap_fingers,
+        drag: tap_fingers > 0 && device.config_tap_default_drag_enabled(),
+        drag_lock: (tap_fingers > 0).then(|| device.config_tap_default_drag_lock_enabled()),
+        tap_buttons: device.config_tap_default_button_map(),
+        scroll_methods: device.config_scroll_methods(),
+        scroll: device.config_scroll_default_method(),
+        dwtp: device.config_dwtp_is_available().then(|| device.config_dwtp_default_enabled()),
+        middle: device.config_middle_emulation_is_available().then(|| device.config_middle_emulation_default_enabled()),
+        drag3_fingers,
+        drag3: (drag3_fingers >= 3).then(|| device.config_3fg_drag_get_default_enabled()),
+    }
+}
+
+/// The choices a device refuses are left as they are.
+fn apply(device: &mut smithay::reexports::input::Device, plan: &Plan) {
+    if let Some(on) = plan.drag {
+        let _ = device.config_tap_set_drag_enabled(on);
+    }
+    if let Some(lock) = plan.drag_lock {
+        let _ = device.config_tap_set_drag_lock_enabled(lock);
+    }
+    if let Some(map) = plan.tap_buttons {
+        let _ = device.config_tap_set_button_map(map);
+    }
+    if let Some(method) = plan.scroll {
+        let _ = device.config_scroll_set_method(method);
+    }
+    if let Some(on) = plan.dwtp {
+        let _ = device.config_dwtp_set_enabled(on);
+    }
+    if let Some(on) = plan.middle {
+        let _ = device.config_middle_emulation_set_enabled(on);
+    }
+    if let Some(state) = plan.drag3 {
+        let _ = device.config_3fg_drag_set_enabled(state);
+    }
+}
+
+/// Whether udev calls this event device a pointing stick (what libinput itself goes by). Button scrolling alone does not
+/// tell: a mouse with a middle button and no wheel has it too.
+fn is_pointing_stick(sysname: &str) -> bool {
+    stick_by_udev(Path::new("/sys/class/input"), Path::new("/run/udev/data"), sysname)
+}
+
+fn stick_by_udev(sys: &Path, udev: &Path, sysname: &str) -> bool {
+    let read = |path: std::path::PathBuf| {
+        use std::io::Read;
+        let mut text = String::new();
+        std::fs::File::open(path).ok()?.take(64 * 1024).read_to_string(&mut text).ok()?;
+        Some(text)
+    };
+    // "13:67"
+    let Some(dev) = read(sys.join(sysname).join("dev")) else { return false };
+    let dev = dev.trim();
+    if !dev.chars().all(|c| c.is_ascii_digit() || c == ':') {
+        return false;
+    }
+    read(udev.join(format!("c{dev}"))).is_some_and(|text| text.lines().any(|l| l == "E:ID_INPUT_POINTINGSTICK=1"))
 }
 
 /// The click method that gives the secondary click, if the touchpad has it.
@@ -1740,6 +1875,90 @@ mod tests {
             std::fs::write(dir.join("status"), format!("{status}\n")).unwrap();
         }
         root
+    }
+
+    fn a_touchpad() -> Offer {
+        Offer {
+            tap_fingers: 3,
+            drag: true,
+            drag_lock: Some(DragLockState::Disabled),
+            tap_buttons: Some(TapButtonMap::LeftRightMiddle),
+            scroll_methods: vec![ScrollMethod::TwoFinger, ScrollMethod::Edge],
+            scroll: Some(ScrollMethod::TwoFinger),
+            dwtp: Some(true),
+            middle: Some(false),
+            drag3_fingers: 3,
+            drag3: Some(ThreeFingerDragState::Disabled),
+        }
+    }
+
+    fn set(text: &str) -> Config {
+        Config::from_text(text).unwrap()
+    }
+
+    #[test]
+    fn a_choice_left_out_is_the_devices_own_so_a_removed_key_goes_back() {
+        let plan = pointer_plan(&set("").touchpad, None, &a_touchpad());
+        assert_eq!(plan.drag, Some(true));
+        assert_eq!(plan.drag_lock, Some(DragLockState::Disabled));
+        assert_eq!(plan.tap_buttons, Some(TapButtonMap::LeftRightMiddle));
+        assert_eq!(plan.scroll, Some(ScrollMethod::TwoFinger));
+        assert_eq!((plan.dwtp, plan.middle, plan.drag3), (Some(true), Some(false), Some(ThreeFingerDragState::Disabled)));
+    }
+
+    #[test]
+    fn a_written_choice_is_applied_and_one_the_device_lacks_is_skipped() {
+        let config = set("[touchpad]\ntap_drag = false\ndrag_lock = \"sticky\"\ntap_buttons = \"left-middle-right\"\nscroll_method = \"edge\"\ndisable_while_trackpointing = false\nmiddle_emulation = true\nthree_finger_drag = true\n");
+        let plan = pointer_plan(&config.touchpad, None, &a_touchpad());
+        assert_eq!(plan.drag, Some(false));
+        assert_eq!(plan.drag_lock, Some(DragLockState::EnabledSticky));
+        assert_eq!(plan.tap_buttons, Some(TapButtonMap::LeftMiddleRight));
+        assert_eq!(plan.scroll, Some(ScrollMethod::Edge));
+        assert_eq!((plan.dwtp, plan.middle, plan.drag3), (Some(false), Some(true), Some(ThreeFingerDragState::EnabledThreeFinger)));
+        let plain = Offer { tap_fingers: 2, scroll_methods: vec![ScrollMethod::TwoFinger], dwtp: None, middle: None, drag3_fingers: 0, drag3: None, ..a_touchpad() };
+        let plan = pointer_plan(&config.touchpad, None, &plain);
+        assert_eq!((plan.scroll, plan.dwtp, plan.middle, plan.drag3), (None, None, None, None));
+        // "none" is always there
+        let none = set("[touchpad]\nscroll_method = \"none\"\n");
+        assert_eq!(pointer_plan(&none.touchpad, None, &plain).scroll, Some(ScrollMethod::NoScroll));
+    }
+
+    #[test]
+    fn a_mouse_is_offered_no_tapping_and_keeps_its_way_of_scrolling() {
+        let mouse = Offer { scroll_methods: vec![ScrollMethod::OnButtonDown], scroll: Some(ScrollMethod::OnButtonDown), middle: Some(false), ..Offer::default() };
+        let plan = pointer_plan(&set("[mouse]\nmiddle_emulation = true\n").mouse, None, &mouse);
+        assert_eq!((plan.drag, plan.drag_lock, plan.tap_buttons, plan.scroll, plan.drag3), (None, None, None, None, None));
+        assert_eq!(plan.middle, Some(true));
+    }
+
+    #[test]
+    fn a_stick_takes_its_own_values_and_else_the_mouses() {
+        let config = set("[mouse]\nspeed = 0.5\nnatural_scroll = true\nmiddle_emulation = true\n");
+        let offer = Offer { middle: Some(false), ..Offer::default() };
+        let plan = pointer_plan(&config.mouse, Some(&config.trackpoint), &offer);
+        assert_eq!((plan.speed, plan.natural_scroll, plan.middle, plan.acceleration), (0.5, true, Some(true), None));
+        let config = set("[mouse]\nspeed = 0.5\nnatural_scroll = true\n[trackpoint]\nspeed = -0.5\nnatural_scroll = false\nacceleration = \"flat\"\nmiddle_emulation = true\n");
+        let plan = pointer_plan(&config.mouse, Some(&config.trackpoint), &offer);
+        assert_eq!((plan.speed, plan.natural_scroll, plan.middle, plan.acceleration), (-0.5, false, Some(true), Some(Acceleration::Flat)));
+        // the mouse beside it is not touched by [trackpoint]
+        assert_eq!(pointer_plan(&config.mouse, None, &offer).speed, 0.5);
+    }
+
+    #[test]
+    fn udev_says_which_device_is_a_pointing_stick() {
+        let root = std::env::temp_dir().join(format!("zohara-stick-{}", std::process::id()));
+        let (sys, udev) = (root.join("sys"), root.join("udev"));
+        std::fs::create_dir_all(sys.join("event3")).unwrap();
+        std::fs::create_dir_all(sys.join("event4")).unwrap();
+        std::fs::create_dir_all(&udev).unwrap();
+        std::fs::write(sys.join("event3/dev"), "13:67\n").unwrap();
+        std::fs::write(sys.join("event4/dev"), "13:68\n").unwrap();
+        std::fs::write(udev.join("c13:67"), "E:ID_INPUT=1\nE:ID_INPUT_POINTINGSTICK=1\n").unwrap();
+        std::fs::write(udev.join("c13:68"), "E:ID_INPUT=1\nE:ID_INPUT_MOUSE=1\n").unwrap();
+        assert!(stick_by_udev(&sys, &udev, "event3"));
+        assert!(!stick_by_udev(&sys, &udev, "event4"), "a mouse is not a stick");
+        assert!(!stick_by_udev(&sys, &udev, "event9"), "nothing to read");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
