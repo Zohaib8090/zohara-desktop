@@ -1,5 +1,6 @@
-//! Sign out, restart and shut down wait for the programs to close first (Lane D, D3). The rules are in
-//! `shell_model::session_end`; this is the GTK side. The windows are asked to close, a timer looks at them again while a
+//! Sign out, restart and shut down wait for the programs to close first (Lane D, D3), and every action but signing out
+//! waits for programs that block it at `logind` (the sleeps too). The rules are in `shell_model::session_end`; this is
+//! the GTK side. The windows are asked to close, a timer looks at them again while a
 //! request waits, and the card lists the ones still open. Nothing is killed here, and the shell never forces the action.
 //! The state is kept on the GTK thread, as the launch feedback keeps its own.
 
@@ -10,10 +11,13 @@ use std::time::{Duration, Instant};
 use gtk4::glib;
 use shell_model::session_end::{Action, SessionEnd, Step};
 use shell_model::{WindowId, WindowInfo};
+use shell_services::logind::{self, Blocker};
 use shell_surface::SessionEndCard;
 
 /// How often the windows are looked at while a request waits.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
+/// Looks between two questions to `logind` about the programs that still block the waiting action.
+const ASK_BLOCKERS_EVERY: u8 = 4;
 
 /// Reads the windows as they are now.
 pub type WindowList = Rc<dyn Fn() -> Vec<WindowInfo>>;
@@ -24,6 +28,7 @@ thread_local! {
     static STATE: RefCell<SessionEnd> = RefCell::new(SessionEnd::default());
     static HOOKS: RefCell<Option<(WindowList, Close, Rc<SessionEndCard>)>> = const { RefCell::new(None) };
     static TIMER: Cell<bool> = const { Cell::new(false) };
+    static ASKING: Cell<bool> = const { Cell::new(false) };
     static EPOCH: Instant = Instant::now();
 }
 
@@ -42,15 +47,61 @@ fn windows_now() -> Option<Vec<WindowInfo>> {
     HOOKS.with(|hooks| hooks.borrow().as_ref().map(|(windows, _, _)| windows()))
 }
 
-/// Asks for the action. It runs when no window is left open, after the wait the card is shown and the last window
-/// closes, or by "anyway".
+/// Asks for the action. `logind` is asked first, on a thread, which programs block it.
 pub fn request(action: Action) {
-    let Some(windows) = windows_now() else {
-        crate::system::run_power(action.word());
+    let Some(what) = action.blocked_by() else {
+        begin(action, Vec::new());
         return;
     };
-    let step = STATE.with(|state| state.borrow_mut().request(action, now_ms(), &windows));
+    std::thread::spawn(move || {
+        let blockers = logind::blockers(what).unwrap_or_default();
+        glib::idle_add_once(move || begin(action, blockers));
+    });
+}
+
+/// The action runs when no window is left open and nothing blocks it: after the wait the card is shown, and the last
+/// window closing, the last block going, or "anyway" ends it.
+fn begin(action: Action, blockers: Vec<Blocker>) {
+    for blocker in &blockers {
+        eprintln!("zohara-shell: {} is blocked by {}", action.word(), blocker.who);
+    }
+    let Some(windows) = windows_now() else {
+        crate::system::run_power(action.word(), false);
+        return;
+    };
+    let (step, up) = STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let step = state.request(action, now_ms(), &windows, lines(blockers));
+        (step, state.has_card())
+    });
+    // a new request may leave the old card behind
+    if !up {
+        card_hide();
+    }
     apply(step);
+}
+
+fn lines(blockers: Vec<Blocker>) -> Vec<String> {
+    blockers.into_iter().map(|b| format!("{}: {}", b.who, b.why)).collect()
+}
+
+/// While programs block the waiting action, asks now and then whether they still do.
+fn ask_blockers_again() {
+    let Some(action) = STATE.with(|state| state.borrow().blocked()) else { return };
+    let Some(what) = action.blocked_by() else { return };
+    if ASKING.replace(true) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let found = logind::blockers(what);
+        glib::idle_add_once(move || {
+            ASKING.set(false);
+            // no answer is not "nothing blocks"
+            if let Some(found) = found {
+                STATE.with(|state| state.borrow_mut().set_blockers(action, lines(found)));
+            }
+        });
+    });
 }
 
 /// The card's Go back, and Escape: the request is dropped, and nothing else happens.
@@ -63,8 +114,8 @@ pub fn go_back() {
 pub fn anyway() {
     let action = STATE.with(|state| state.borrow_mut().anyway());
     card_hide();
-    if let Some(action) = action {
-        crate::system::run_power(action.word());
+    if let Some((action, over)) = action {
+        crate::system::run_power(action.word(), over);
     }
 }
 
@@ -78,11 +129,16 @@ fn apply(step: Step) {
         }
         if let Some(shown) = &step.card {
             card.show(shown);
+            // read back from the card itself; only the heading and the blockers, as window titles stay out of the log
+            if !shown.blockers.is_empty() {
+                let said = card.lines().into_iter().take(1 + shown.blockers.len()).collect::<Vec<_>>();
+                eprintln!("zohara-shell: the card says: {}", said.join(" | "));
+            }
         }
     }
     if let Some(action) = step.run {
         card_hide();
-        crate::system::run_power(action.word());
+        crate::system::run_power(action.word(), false);
     }
     if STATE.with(|state| state.borrow().is_pending()) {
         ensure_timer();
@@ -103,10 +159,15 @@ fn ensure_timer() {
         return;
     }
     TIMER.with(|timer| timer.set(true));
-    glib::timeout_add_local(LOOK_EVERY, || {
+    let mut looks = 0u8;
+    glib::timeout_add_local(LOOK_EVERY, move || {
         if !STATE.with(|state| state.borrow().is_pending()) {
             TIMER.with(|timer| timer.set(false));
             return glib::ControlFlow::Break;
+        }
+        looks = (looks + 1) % ASK_BLOCKERS_EVERY;
+        if looks == 0 {
+            ask_blockers_again();
         }
         if let Some(windows) = windows_now() {
             let step = STATE.with(|state| state.borrow_mut().tick(now_ms(), &windows));

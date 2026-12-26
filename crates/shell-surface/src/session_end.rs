@@ -34,6 +34,14 @@ fn css(look: &LookConfig) -> String {
     )
 }
 
+/// The line above the programs that block the action.
+pub fn blocked_heading(count: usize) -> String {
+    match count {
+        1 => "A program asks to wait".to_owned(),
+        n => format!("{n} programs ask to wait"),
+    }
+}
+
 /// The first line of the card: how many windows are still open.
 pub fn heading(count: usize) -> String {
     match count {
@@ -123,11 +131,14 @@ impl SessionEndCard {
 
     /// Shows the card, or refreshes it while it is up: the programs still open, by title, and the action's name.
     pub fn show(&self, card: &Card) {
-        self.head.set_label(&heading(card.titles.len() + card.more));
+        let windows = card.titles.len() + card.more;
+        let blocked = !card.blockers.is_empty();
+        self.head.set_label(&if blocked { blocked_heading(card.blockers.len()) } else { heading(windows) });
         while let Some(child) = self.titles.first_child() {
             self.titles.remove(&child);
         }
-        for title in &card.titles {
+        let under = (blocked && windows > 0).then(|| heading(windows));
+        for title in card.blockers.iter().chain(&under).chain(&card.titles) {
             let line = Label::new(Some(title));
             line.set_xalign(0.0);
             line.set_ellipsize(pango::EllipsizeMode::End);
@@ -143,6 +154,17 @@ impl SessionEndCard {
         self.win.present();
         // Go back has the focus, so that Enter gives up rather than forces the action
         self.back.grab_focus();
+    }
+
+    /// What the card says now, read from its labels: the heading, then each line under it.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![self.head.label().to_string()];
+        let mut child = self.titles.first_child();
+        while let Some(line) = child {
+            child = line.next_sibling();
+            lines.extend(line.downcast_ref::<Label>().map(|l| l.label().to_string()));
+        }
+        lines
     }
 
     /// Hides the card. Nothing else happens: the request it showed is over or was dropped.
