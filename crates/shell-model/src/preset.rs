@@ -476,6 +476,14 @@ pub struct LauncherConfig {
     pub style: String,
     pub width: u16,
     pub recommended: bool,
+    /// Programs started often from the Start menu come first among equally good search results. False records nothing.
+    /// Written only when off, so that a saved preset stays readable where this key is not known.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub rank_by_use: bool,
+}
+
+fn is_true(on: &bool) -> bool {
+    *on
 }
 
 #[cfg(test)]

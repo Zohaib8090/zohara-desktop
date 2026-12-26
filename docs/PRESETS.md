@@ -86,6 +86,7 @@ show_date = true
 style = "grid-with-folders"   # a short name, like the animations; the shell ignores one it does not know
 width = 720                   # 320 .. 1600
 recommended = true
+rank_by_use = true            # the default: programs started often come first in search; false records nothing
 ```
 
 ## Sizes: every part on its own
