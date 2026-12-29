@@ -153,6 +153,8 @@ impl QuickSettings {
             shown_under.set_text(&lines);
         });
         if net.in_use && self.page.get() == super::Page::Network {
+            // on a line of their own: beside the name they left room for a few letters of it
+            let choices = GtkBox::new(Orientation::Horizontal, 8);
             let disconnect = Button::with_label("Disconnect");
             disconnect.set_widget_name("qs-net-disconnect");
             let weak = Rc::downgrade(self);
@@ -166,7 +168,7 @@ impl QuickSettings {
                     );
                 }
             });
-            row.append(&disconnect);
+            choices.append(&disconnect);
             let forget = Button::with_label("Forget");
             forget.set_widget_name("qs-net-forget");
             let weak = Rc::downgrade(self);
@@ -177,8 +179,9 @@ impl QuickSettings {
                     this.refresh();
                 }
             });
-            row.append(&forget);
+            choices.append(&forget);
             holder.append(&row);
+            holder.append(&choices);
             // above the details: the list is short where the panel is full, and a question below them is cut off
             if forgetting {
                 holder.append(&self.forget_network_question(&net.name));
