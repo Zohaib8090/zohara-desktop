@@ -197,6 +197,11 @@ launcher-button, tasks, pinned-apps, spacer, separator, clock, calendar, tray, q
 bar by themselves when a preset places none; `screen-share` and `recording` take no room while nothing is shared or
 recorded.
 
+`window-title` (`max_chars`, 40) is the title of the window in use, `search` (`placeholder`, "Search") opens the start menu, `calendar`
+(`show_week_numbers`) is the date and opens the month, `media` is what plays with pause and next and is not there while nothing does,
+`system-monitor` (`show_cpu`, `show_memory`) shows both in percent every two seconds. Still empty names on the bar: `pinned-apps`
+(`pinned` of `tasks` does it), `app-menu`, `dock-folder` and `weather`.
+
 ## Stages
 
 1. Settings pages with switches and sliders, and "Save as my preset".
