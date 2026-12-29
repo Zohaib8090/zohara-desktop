@@ -214,6 +214,10 @@ impl State {
         if self.idle.held() {
             return true;
         }
+        // a recording: nobody need touch anything while something is being recorded (the replay alone holds nothing)
+        if self.record.busy() {
+            return true;
+        }
         // a window rule's `idle_inhibit = "fullscreen"`
         let full = |w: &smithay::desktop::Window| windows::keeps_awake_fullscreen(w) && windows::mode(w) == windows::Mode::Fullscreen;
         if self.space.elements().any(full) {

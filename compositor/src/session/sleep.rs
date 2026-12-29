@@ -333,8 +333,14 @@ impl State {
         false
     }
 
+    /// Told of a sleep that has not ended yet.
+    pub fn sleeping(&self) -> bool {
+        self.sleep.sleeping
+    }
+
     fn before_sleep(&mut self) {
         self.sleep.sleeping = true;
+        self.record_end_all();
         self.sleep.forced = false;
         self.sleep.round += 1;
         let round = self.sleep.round;
