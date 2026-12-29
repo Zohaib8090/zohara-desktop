@@ -79,22 +79,31 @@ impl Picture {
     /// The picture covering a screen of `width` by `height` pixels, its middle kept, as blue, green, red, opaque. Each
     /// pixel is the average of the part of the picture it stands for.
     pub fn cover(&self, width: usize, height: usize) -> Vec<u8> {
-        let mut out = vec![0; width * height * 4];
         if width == 0 || height == 0 || self.width == 0 || self.height == 0 {
-            return out;
+            return vec![0; width * height * 4];
         }
         // how many picture pixels make one screen pixel
         let step = (self.width as f64 / width as f64).min(self.height as f64 / height as f64);
         let left = (self.width as f64 - step * width as f64) / 2.0;
         let top = (self.height as f64 - step * height as f64) / 2.0;
-        let span = |start: f64, limit: usize| {
+        self.taken((left, top), (step, step), (width, height))
+    }
+
+    /// `width` by `height` pixels made from the part of the picture that begins at `(left, top)`, with `step` pixels of
+    /// the picture, across and down, for each.
+    pub fn taken(&self, (left, top): (f64, f64), step: (f64, f64), (width, height): (usize, usize)) -> Vec<u8> {
+        let mut out = vec![0; width * height * 4];
+        if width == 0 || height == 0 || self.width == 0 || self.height == 0 {
+            return out;
+        }
+        let span = |start: f64, step: f64, limit: usize| {
             let from = (start.max(0.0) as usize).min(limit - 1);
             let to = ((start + step).ceil() as usize).clamp(from + 1, limit);
             from..to
         };
-        let columns: Vec<_> = (0..width).map(|x| span(left + x as f64 * step, self.width)).collect();
+        let columns: Vec<_> = (0..width).map(|x| span(left + x as f64 * step.0, step.0, self.width)).collect();
         for (y, row) in out.chunks_exact_mut(width * 4).enumerate() {
-            let rows = span(top + y as f64 * step, self.height);
+            let rows = span(top + y as f64 * step.1, step.1, self.height);
             for (pixel, across) in row.chunks_exact_mut(4).zip(&columns) {
                 let mut sum = [0u64; 3];
                 for sy in rows.clone() {
