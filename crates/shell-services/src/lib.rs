@@ -13,5 +13,6 @@ pub mod network;
 pub mod privacy;
 pub mod osk_shape;
 pub mod shot;
+pub mod start_pins;
 pub mod system;
 pub mod tiles;

@@ -12,9 +12,10 @@ use gtk4::{
 };
 use gtk4_layer_shell::{Edge as LayerEdge, Layer, LayerShell};
 use shell_adapter::AppsService;
+use shell_model::choices::BarWheel;
 use shell_model::marks::TaskMarks;
 use shell_model::preset::{
-    BarAlign, BarConfig, BarLength, BarScreen, BarVisibility, Edge, LookConfig, PART_NAMES, with_drive_button,
+    BarAlign, BarConfig, BarLength, BarScreen, BarVisibility, Edge, LookConfig, PART_NAMES, with_drive_button, with_record_sign, with_share_sign,
     with_task_view,
 };
 
@@ -76,6 +77,11 @@ pub struct SurfaceManager {
     on_desktop_click: Option<Rc<dyn Fn(WorkspaceId)>>,
     /// Optional window activation callback for Tasks parts.
     on_window_click: Option<Rc<dyn Fn(WindowId)>>,
+    /// Minimises a window whose task button is clicked while it is in use.
+    on_window_minimise: Option<Rc<dyn Fn(WindowId)>>,
+    /// Pins or unpins a program from a task button's menu, and what was changed that way since `bars` was read.
+    on_pin: Option<Rc<dyn Fn(&str, bool)>>,
+    pin_changes: Rc<RefCell<Vec<(String, bool)>>>,
     /// Optional close callback for the windows listed by a grouped task button.
     on_window_close: Option<Rc<dyn Fn(WindowId)>>,
     /// The window pictures for the task buttons' cards (`None`: no cards).
@@ -145,6 +151,9 @@ impl SurfaceManager {
             desktops: Rc::new(RefCell::new(Vec::new())),
             on_desktop_click: None,
             on_window_click: None,
+            on_window_minimise: None,
+            on_pin: None,
+            pin_changes: Rc::new(RefCell::new(Vec::new())),
             on_window_close: None,
             thumbs: None,
             on_window_button: None,
@@ -175,6 +184,8 @@ impl SurfaceManager {
     /// Replace all active bar surfaces from the current `bars` and `look`.
     pub fn update(&mut self, bars: Vec<BarConfig>, look: LookConfig) {
         self.bars = bars;
+        // the new list of pins has what was changed before
+        self.pin_changes.borrow_mut().clear();
         self.look = look;
         update_bar_css(&self.css_provider, &self.look, &self.bars);
         self.rebuild();
@@ -251,6 +262,21 @@ impl SurfaceManager {
     pub fn set_on_window_click(&mut self, cb: Option<Rc<dyn Fn(WindowId)>>) {
         self.on_window_click = cb;
         self.rebuild();
+    }
+
+    /// Set what minimises a window when its task button is clicked while it is in use. Bars made from now on have it.
+    pub fn set_on_window_minimise(&mut self, cb: Rc<dyn Fn(WindowId)>) {
+        self.on_window_minimise = Some(cb);
+    }
+
+    /// Set what pins and unpins programs. It says that it was done with `pin_changed`. Bars made from now on have it.
+    pub fn set_on_pin(&mut self, cb: Rc<dyn Fn(&str, bool)>) {
+        self.on_pin = Some(cb);
+    }
+
+    /// A program was pinned or unpinned: the bars show it without being made again.
+    pub fn pin_changed(&self, app: &str, pinned: bool) {
+        self.pin_changes.borrow_mut().push((app.to_owned(), pinned));
     }
 
     /// Set the callback invoked when a window is closed from a grouped task button's list.
@@ -398,6 +424,9 @@ impl SurfaceManager {
             windows: Some(Rc::clone(&self.windows)),
             marks: Some(Rc::clone(&self.task_marks)),
             on_window_click: self.on_window_click.clone(),
+            on_window_minimise: self.on_window_minimise.clone(),
+            on_pin: self.on_pin.clone(),
+            pin_changes: Some(Rc::clone(&self.pin_changes)),
             on_window_close: self.on_window_close.clone(),
             thumbs: self.thumbs.clone(),
             on_window_button: self.on_window_button.clone(),
@@ -413,7 +442,7 @@ impl SurfaceManager {
         };
 
         let mut new_active = Vec::new();
-        for cfg in &with_task_view(&with_drive_button(&self.bars)) {
+        for cfg in &with_task_view(&with_record_sign(&with_share_sign(&with_drive_button(&self.bars)))) {
             let cfg = &grown_bar(cfg, self.text);
             match cfg.screen {
                 BarScreen::Primary => {
@@ -857,6 +886,11 @@ fn spawn_bar(
         content.append(&widget);
     }
 
+    // before the parts: the scrolled list of the task buttons takes every wheel that reaches it
+    let volume = shell_parts::volume_wheel(|| shell_parts::choices::get().taskbar.wheel == BarWheel::Volume);
+    volume.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    content.add_controller(volume);
+
     let blur_enabled = look.glass.blur;
     let map_cb = on_event.clone();
     let map_id = cfg.id.clone();
@@ -900,6 +934,11 @@ fn spawn_bar(
         },
         reveal_fn,
     )
+}
+
+/// How long a hiding bar stays after the pointer left it.
+fn hide_after() -> Duration {
+    Duration::from_millis(shell_parts::choices::get().taskbar.hide_after_ms.into())
 }
 
 fn setup_autohide(
@@ -982,11 +1021,24 @@ fn setup_autohide(
                 src.remove();
             }
             if !rev.get() {
-                rev.set(true);
-                bar.set_visible(true);
-                bar.present();
-                if let Some(cb) = &cb {
-                    cb(&format!("bar:revealed:{id}"));
+                let (bar, rev, cb, id, waiting) = (bar.clone(), Rc::clone(&rev), cb.clone(), id.clone(), Rc::clone(&timer));
+                let reveal = move || {
+                    rev.set(true);
+                    bar.set_visible(true);
+                    bar.present();
+                    if let Some(cb) = &cb {
+                        cb(&format!("bar:revealed:{id}"));
+                    }
+                };
+                match shell_parts::choices::get().taskbar.show_after_ms {
+                    0 => reveal(),
+                    // leaving the edge before that takes the timer away
+                    ms => {
+                        *timer.borrow_mut() = Some(glib::timeout_add_local_once(Duration::from_millis(ms.into()), move || {
+                            *waiting.borrow_mut() = None;
+                            reveal();
+                        }));
+                    }
                 }
             }
         });
@@ -1007,7 +1059,7 @@ fn setup_autohide(
             let id2 = id.clone();
             let timer2 = Rc::clone(&timer);
             let held2 = Rc::clone(&held_trig);
-            let src = glib::timeout_add_local_once(Duration::from_millis(250), move || {
+            let src = glib::timeout_add_local_once(hide_after(), move || {
                 *timer2.borrow_mut() = None;
                 if rev2.get() && !held2.get() {
                     rev2.set(false);
@@ -1068,7 +1120,7 @@ fn setup_autohide(
             let id2 = id.clone();
             let timer2 = Rc::clone(&timer);
             let held2 = Rc::clone(&held_bar);
-            let src = glib::timeout_add_local_once(Duration::from_millis(250), move || {
+            let src = glib::timeout_add_local_once(hide_after(), move || {
                 *timer2.borrow_mut() = None;
                 if rev2.get() && !held2.get() {
                     rev2.set(false);
@@ -1286,6 +1338,14 @@ visibility = "always"
         let p = preset();
         let ring = format!("popover.zohara-task-menu button:focus {{ outline: 2px solid {};", p.look.accent);
         assert!(bar_css(&p.look, &p.bar).contains(&ring));
+    }
+
+    #[test]
+    fn the_long_pill_is_the_only_mark_of_the_window_in_use() {
+        let p = preset();
+        let css = bar_css(&p.look, &p.bar);
+        assert!(css.contains(".zohara-task-run {"), "{css}");
+        assert!(!css.contains("zohara-task-active"), "{css}");
     }
 
     #[test]

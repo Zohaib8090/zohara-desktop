@@ -5,6 +5,7 @@ pub mod bar;
 pub mod bar_keys;
 pub mod bar_menu;
 mod blur_ffi;
+mod card;
 pub mod clipboard;
 mod clipboard_watch;
 pub mod clock_card;
@@ -19,9 +20,13 @@ pub mod power;
 pub mod privacy_dot;
 pub mod quick;
 pub mod run;
+pub mod shortcuts;
+pub mod share;
+pub mod share_sign;
 pub mod shot_card;
 pub mod session_end;
 pub mod shot_edit;
+pub mod wallpaper;
 
 pub use bar::{BarSurface, SurfaceEventCallback, SurfaceManager};
 pub use bar_keys::BarGroup;
@@ -38,6 +43,9 @@ pub use quick::QuickSettings;
 pub use session_end::SessionEndCard;
 /// Said under a volume above 100%, on the card and in quick settings.
 pub const LOUD: &str = "Above 100% can damage speakers or your hearing";
+pub use shortcuts::ShortcutsPanel;
+pub use share::SharePicker;
+pub use share_sign::ShareSign;
 pub use shot_card::ShotCard;
 
 use gdk4_wayland::prelude::*;

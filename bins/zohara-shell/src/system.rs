@@ -335,6 +335,8 @@ pub enum Toggle {
     /// The keyboard on the bar's programs (Super+T) or on its status end (Super+B).
     TaskbarKeys,
     TrayKeys,
+    /// The list of the shortcuts.
+    Shortcuts,
 }
 
 impl Toggle {
@@ -351,6 +353,7 @@ impl Toggle {
             "accessibility" => Self::Accessibility,
             "taskbar-keys" => Self::TaskbarKeys,
             "tray-keys" => Self::TrayKeys,
+            "shortcuts" => Self::Shortcuts,
             _ => return None,
         })
     }
@@ -368,6 +371,7 @@ impl Toggle {
             Self::Accessibility => "accessibility",
             Self::TaskbarKeys => "taskbar-keys",
             Self::TrayKeys => "tray-keys",
+            Self::Shortcuts => "shortcuts",
         };
         format!("toggle {word}")
     }
@@ -926,6 +930,7 @@ mod tests {
             Toggle::Accessibility,
             Toggle::TaskbarKeys,
             Toggle::TrayKeys,
+            Toggle::Shortcuts,
         ] {
             assert_eq!(Toggle::from_line(&toggle.to_line()), Some(toggle));
         }

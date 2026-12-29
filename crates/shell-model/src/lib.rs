@@ -6,6 +6,7 @@ pub mod calc;
 pub mod calendar;
 pub mod colour_pick;
 pub mod lock_notes;
+pub mod choices;
 pub mod clipboard;
 pub mod emoji;
 pub mod focus;
@@ -20,11 +21,15 @@ pub mod preset;
 pub mod privacy;
 pub mod quick_tiles;
 pub mod quiet;
+pub mod record;
 pub mod removable;
 pub mod screenshot;
 pub mod search;
 pub mod session_end;
 pub mod settings_pages;
+pub mod settings_notice;
+pub mod shortcuts;
+pub mod share;
 pub mod taskbar;
 pub mod thumbs;
 pub mod tray;
@@ -347,6 +352,9 @@ mod tests {
             ui: Default::default(),
             gpu: Default::default(),
             sounds: Default::default(),
+            taskbar: Default::default(),
+            clock: Default::default(),
+            osd: Default::default(),
             notifications: Default::default(),
         };
 

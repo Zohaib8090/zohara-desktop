@@ -5,6 +5,7 @@
 
 mod double_click;
 pub mod bluez_bus;
+pub mod choices;
 pub mod icons;
 mod keyboard_layout;
 pub mod launch;
@@ -12,6 +13,7 @@ pub mod launcher_bus;
 pub mod motion;
 pub mod start_menu;
 mod status;
+pub use status::volume_wheel;
 mod task_mark;
 mod task_menu;
 mod task_plan;
@@ -25,6 +27,8 @@ pub mod polkit_bus;
 pub mod thumbs_bus;
 pub mod udisks_bus;
 mod drives;
+pub mod recording;
+pub mod sharing;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -34,8 +38,10 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Image, Label, Orientation, Overlay, Spinner, Widget};
 use shell_adapter::{AppEntry, AppsService};
+use shell_model::choices::{ActiveClick, BarWheel, TaskLabels};
 use shell_model::preset::{Edge, PartSpec};
 use shell_model::marks::{TaskMarks, attention_for, badge_for, drop_elsewhere};
+use shell_model::taskbar::{self, Click};
 use shell_model::{AppId, SurfaceRect, WindowId, WindowInfo, WorkspaceId, WorkspaceInfo};
 use ui_sizes::BarSizes;
 
@@ -56,6 +62,12 @@ pub struct PartContext {
     pub workspaces: Option<Rc<RefCell<Vec<WorkspaceInfo>>>>,
     pub on_workspace_click: Option<Rc<dyn Fn(WorkspaceId)>>,
     pub on_window_click: Option<Rc<dyn Fn(WindowId)>>,
+    /// Minimises a window: a click on the button of the window in use. `None`: such a click shows it again.
+    pub on_window_minimise: Option<Rc<dyn Fn(WindowId)>>,
+    /// Pins (`true`) or unpins a program on the taskbar, by its `.desktop` name. `None`: the menus have no such item.
+    pub on_pin: Option<Rc<dyn Fn(&str, bool)>>,
+    /// What was pinned and unpinned since the bar's own list of pins was read.
+    pub pin_changes: Option<Rc<RefCell<Vec<(String, bool)>>>>,
     /// Closes a window from its group's list in the task list.
     pub on_window_close: Option<Rc<dyn Fn(WindowId)>>,
     /// Told where a window's button is, when that changes: in points from the corner of the bar's window.
@@ -163,6 +175,8 @@ pub fn build_part_with_context(spec: &PartSpec, ctx: &PartContext) -> Widget {
         PartSpec::Island { .. } => build_island(ctx),
         PartSpec::Notifications { show_count } => build_notifications(*show_count, ctx),
         PartSpec::Drives => drives::build(ctx),
+        PartSpec::ScreenShare => sharing::build(ctx),
+        PartSpec::Recording => recording::build(ctx),
         PartSpec::TaskView => build_task_view(ctx),
         PartSpec::QuickSettings { .. } => status::build(status::Shown::all(), ctx),
         PartSpec::Volume { .. } => status::build(status::Shown::volume(), ctx),
@@ -244,11 +258,16 @@ fn build_clock(
         (false, true) => "%H:%M:%S",
         (false, false) => "%I:%M %p",
     };
+    // the person's own words for it win; what the clock library cannot read leaves the clock as it was
+    let text_now = move |now: &glib::DateTime| {
+        let own = choices::get().clock.whole(fmt).filter(|_| !vertical);
+        own.and_then(|own| now.format(&own).ok()).filter(|t| !t.trim().is_empty()).or_else(|| now.format(fmt).ok())
+    };
 
     // Set initial text immediately.
     let now = glib::DateTime::now_local()
         .unwrap_or_else(|_| glib::DateTime::from_unix_local(0).expect("epoch is valid"));
-    if let Ok(text) = now.format(fmt) {
+    if let Some(text) = text_now(&now) {
         label.set_text(&clock_text(&text, vertical));
     }
 
@@ -261,7 +280,7 @@ fn build_clock(
         };
         let now = glib::DateTime::now_local()
             .unwrap_or_else(|_| glib::DateTime::from_unix_local(0).expect("epoch is valid"));
-        if let Ok(text) = now.format(fmt) {
+        if let Some(text) = text_now(&now) {
             lbl.set_text(&clock_text(&text, vertical));
         }
         let tip = clock_tip(&zones, use_24h);
@@ -585,7 +604,7 @@ fn in_box(w: &Widget, target: &GtkBox) -> bool {
 }
 
 /// A new group button: a click opens the list of its windows, and resting on it the card of their pictures (`thumbs`).
-fn make_group(ctx: &PartContext, thumbs: bool, recent: &Rc<RefCell<Vec<WindowId>>>) -> Group {
+fn make_group(ctx: &PartContext, thumbs: bool, recent: &Rc<RefCell<Vec<WindowId>>>, pins: &Rc<RefCell<Vec<String>>>) -> Group {
     let content = GtkBox::new(Orientation::Horizontal, 4);
     let list = GtkBox::new(Orientation::Vertical, 2);
     list.add_css_class("zohara-task-list");
@@ -606,7 +625,7 @@ fn make_group(ctx: &PartContext, thumbs: bool, recent: &Rc<RefCell<Vec<WindowId>
     });
     let app = Rc::new(RefCell::new(String::new()));
     let windows = Rc::new(RefCell::new(Vec::new()));
-    let menu = task_menu::attach(&button, Rc::clone(&app), Rc::clone(&windows), ctx);
+    let menu = task_menu::attach(&button, Rc::clone(&app), Rc::clone(&windows), pins, ctx);
     let card = thumbs.then(|| thumbs::attach(&button, Rc::clone(&app), ctx)).flatten();
     // the list is not opened during a drag (its grab would be refused): the window used last comes forward
     let (recent, mine) = (Rc::clone(recent), Rc::clone(&windows));
@@ -758,8 +777,8 @@ fn tell_marks(ctx: &PartContext, told: Vec<String>) {
 }
 
 /// What the task list was last made from: the windows (id, title, app id, whether in use), the room there was for them,
-/// the marks, and the programs started here that wait for a window.
-type Made = (Vec<(String, String, String, bool)>, Option<i32>, TaskMarks, Vec<String>);
+/// the marks, the programs started here that wait for a window, and the pins changed since.
+type Made = (Vec<(String, String, String, bool)>, Option<i32>, TaskMarks, Vec<String>, Vec<(String, bool)>, TaskLabels);
 
 /// `group`: the windows of one program may share a button when the bar is too full (the preset's `group`).
 fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails: bool) -> Widget {
@@ -793,9 +812,12 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
     let order: Rc<RefCell<Vec<WindowId>>> = Rc::default();
     let recent: Rc<RefCell<Vec<WindowId>>> = Rc::default();
     let (order_made, on_wheel) = (Rc::clone(&order), (Rc::clone(&windows_ref), ctx.on_window_click.clone()));
+    // the pinned programs as they are now, for the buttons' menus
+    let pins_now: Rc<RefCell<Vec<String>>> = Rc::default();
 
     let sync_box = move |target: &GtkBox| {
         let mut current: Vec<WindowInfo> = windows_ref.borrow().clone();
+        let changes = ctx.pin_changes.as_ref().map(|c| c.borrow().clone()).unwrap_or_default();
         let marks: TaskMarks = ctx.marks.as_ref().map(|m| m.borrow().clone()).unwrap_or_default();
         // a program that waits for its window is answered by one on any desktop
         let waiting = launch::pending(&current);
@@ -806,6 +828,7 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
             .ancestor(gtk4::ScrolledWindow::static_type())
             .and_then(|part| room_beside(&part, vertical))
             .filter(|_| group);
+        let labels = choices::get().taskbar.labels;
         let made: Made = (
             current
                 .iter()
@@ -817,6 +840,8 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
             room,
             marks.clone(),
             waiting.iter().map(|p| p.app.clone()).collect(),
+            changes.clone(),
+            labels,
         );
         if last.borrow().as_ref() == Some(&made) {
             // the same buttons, which may have been laid out or moved since
@@ -860,12 +885,27 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
                     button.add_css_class("zohara-task-btn");
                     if let Some(ref click_cb) = ctx.on_window_click {
                         let cb = Rc::clone(click_cb);
+                        let minimise = ctx.on_window_minimise.clone();
+                        let windows = Rc::clone(&windows_ref);
                         let wid = w.id.clone();
-                        button.connect_clicked(move |_| cb(wid.clone()));
+                        button.connect_clicked(move |_| {
+                            let what = windows
+                                .borrow()
+                                .iter()
+                                .find(|w| w.id == wid)
+                                .map_or(Click::Show, |w| taskbar::click(w.active, w.minimized));
+                            if what == Click::Minimise && choices::get().taskbar.active_click == ActiveClick::Keep {
+                                return;
+                            }
+                            match &minimise {
+                                Some(minimise) if what == Click::Minimise => minimise(wid.clone()),
+                                _ => cb(wid.clone()),
+                            }
+                        });
                     }
                     let app = Rc::new(RefCell::new(String::new()));
                     let windows = Rc::new(RefCell::new(vec![w.id.clone()]));
-                    let menu = task_menu::attach(&button, Rc::clone(&app), windows, &ctx);
+                    let menu = task_menu::attach(&button, Rc::clone(&app), windows, &pins_now, &ctx);
                     let mine = w.id.clone();
                     raise_on_drag(&button, &ctx, move || Some(mine.clone()));
                     let card = thumbs.then(|| thumbs::attach(&button, Rc::clone(&app), &ctx)).flatten();
@@ -902,10 +942,15 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
                 }
                 task.shown.1 = picture;
             }
-            if task.shown.0 != title {
-                if let Some(name) = &task.name {
-                    name.set_text(&title);
+            if let Some(name) = &task.name {
+                let program = || icons::find(&known.borrow().apps, app_id).map(|a| one_line(&a.name)).filter(|n| !n.is_empty());
+                let words = if labels == TaskLabels::Program { program().unwrap_or_else(|| title.clone()) } else { title.clone() };
+                if name.text() != words {
+                    name.set_text(&words);
                 }
+                name.set_visible(labels != TaskLabels::None);
+            }
+            if task.shown.0 != title {
                 task.button.set_tooltip_text(Some(&title));
                 task.shown.0 = title;
                 if let Some(ref emit) = ctx.on_event {
@@ -920,18 +965,20 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
             .map(|w| w.app_id.as_ref().map_or("", |a| a.0.as_str()))
             .collect();
         // pins and windows are compared as programs, so a pin "firefox" is the window "org.mozilla.firefox"
-        for app in &pinned {
+        for app in pinned.iter().chain(changes.iter().map(|(app, _)| app)) {
             known.borrow_mut().look_for(app, &ctx);
         }
         let key = |app: &str| icons::program_key(&known.borrow().apps, app);
+        let pinned = taskbar::with_changes(&pinned, &changes, &|a, b| key(a) == key(b));
         let pin_keys = pinned_programs(&pinned.iter().map(|a| key(a)).collect::<Vec<_>>());
+        *pins_now.borrow_mut() = pin_keys.clone();
         let keys: Vec<String> = apps.iter().map(|a| key(a)).collect();
         // a pinned program that runs is shown by its windows' buttons; one that does not has a button to start it
         let (ranks, pin_buttons): (Vec<usize>, Vec<gtk4::Button>) = pin_keys
             .iter()
             .enumerate()
             .filter(|(_, app)| !keys.contains(app))
-            .map(|(rank, app)| (rank, pin_button(app, &ctx, &known, &pins, size)))
+            .map(|(rank, app)| (rank, pin_button(app, &ctx, &known, &pins, &pins_now, size)))
             .unzip();
         // a program started here shows a spinner until its window does: on its pin, or on a button of its own
         let mut waiting_keys: Vec<String> = Vec::new();
@@ -1010,7 +1057,7 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
             let at = match groups.iter().position(|(a, _)| *a == app) {
                 Some(at) => at,
                 None => {
-                    groups.push((app.clone(), make_group(&ctx, thumbs, &recent)));
+                    groups.push((app.clone(), make_group(&ctx, thumbs, &recent, &pins_now)));
                     groups.len() - 1
                 }
             };
@@ -1080,17 +1127,19 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
     wheel.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let list = scroll.downgrade();
     wheel.connect_scroll(move |wheel, _, dy| {
-        // a menu or a card hanging from a button is on a surface of its own: its wheel is not the bar's
-        let elsewhere = wheel.current_event().and_then(|e| e.surface()).is_some_and(|on| {
-            wheel.widget().and_then(|w| w.native()).and_then(|n| n.surface()) != Some(on)
-        });
-        if elsewhere {
+        if status::on_another_surface(wheel) {
             return glib::Propagation::Proceed;
         }
         let too_long = list.upgrade().is_some_and(|list| {
             let along = if vertical { list.vadjustment() } else { list.hadjustment() };
             along.upper() > along.page_size() + 0.5
         });
+        match choices::get().taskbar.wheel {
+            BarWheel::Windows => {}
+            // the bar's own wheel makes it the volume
+            BarWheel::Volume => return glib::Propagation::Proceed,
+            BarWheel::Nothing => return glib::Propagation::Stop,
+        }
         let (windows, Some(show)) = &on_wheel else {
             return glib::Propagation::Proceed;
         };
@@ -1136,6 +1185,7 @@ fn pin_button(
     ctx: &PartContext,
     known: &RefCell<Known>,
     pins: &RefCell<Vec<Pin>>,
+    pins_now: &Rc<RefCell<Vec<String>>>,
     size: i32,
 ) -> gtk4::Button {
     if let Some(pin) = pins.borrow().iter().find(|p| p.app == app) {
@@ -1169,6 +1219,7 @@ fn pin_button(
         &button,
         Rc::new(RefCell::new(app.to_owned())),
         Rc::new(RefCell::new(Vec::new())),
+        pins_now,
         ctx,
     );
     pins.borrow_mut().push(Pin {

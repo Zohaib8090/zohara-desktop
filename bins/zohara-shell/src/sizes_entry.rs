@@ -92,6 +92,10 @@ impl AppsService for WithSizes {
     fn set_gpu_preferences(&self, preferences: std::collections::BTreeMap<String, String>) {
         self.apps.set_gpu_preferences(preferences);
     }
+
+    fn suggested(&self) -> Vec<AppId> {
+        self.apps.suggested()
+    }
 }
 
 #[cfg(test)]
@@ -130,6 +134,10 @@ mod tests {
             self.0.lock().unwrap().push(AppId::from(format!("{}:{action}", id.0).as_str()));
             Ok(())
         }
+
+        fn suggested(&self) -> Vec<AppId> {
+            vec![AppId::from("zed")]
+        }
     }
 
     #[test]
@@ -142,6 +150,7 @@ mod tests {
         assert_eq!(apps.actions(&zed).len(), 1);
         apps.launch_action(&zed, "new").unwrap();
         assert_eq!(*launched.lock().unwrap(), [AppId::from("zed:new")]);
+        assert_eq!(apps.suggested(), [zed]);
     }
 
     #[test]
