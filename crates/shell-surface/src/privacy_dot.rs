@@ -105,7 +105,7 @@ impl PrivacyDot {
                     continue;
                 }
                 drop(this);
-                let Ok(found) = gio::spawn_blocking(shell_services::privacy::users).await else {
+                let Ok(found) = gio::spawn_blocking(shell_services::privacy::users_but_sharing).await else {
                     break;
                 };
                 let Some(this) = weak.upgrade() else {

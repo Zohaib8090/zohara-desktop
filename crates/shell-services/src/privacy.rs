@@ -5,7 +5,8 @@
 //! - Microphone: the recording streams of PipeWire's `pactl` (monitors of outputs left out).
 //! - Camera: the programs PipeWire feeds from a camera (`pw-link`), and the processes of this person holding a
 //!   `/dev/video` device open (another person's processes are not readable without root, so they are not seen).
-//! - Screen: the programs holding a picture session of the compositor, from `zohara-screen-readers`.
+//! - Screen: the programs holding a picture session of the compositor, from `zohara-screen-readers`, and those that
+//!   receive a shared screen or window (`pw-link`, while `zohara-sharing` says something is shared).
 
 use std::{fs, time::Duration};
 
@@ -52,12 +53,35 @@ fn holds_video(pid: i32) -> bool {
     fds.flatten().any(|fd| fs::read_link(fd.path()).is_ok_and(|link| is_video_device(&link.to_string_lossy())))
 }
 
+/// The programs that receive what is shared. Empty while nobody has taken the stream yet.
+pub fn receivers() -> Vec<String> {
+    output_within("pw-link", &["-l"], LIMIT).map(|text| shell_model::share::receivers(&text)).unwrap_or_default()
+}
+
 /// The programs reading the screen, as the compositor last wrote them.
-pub fn screen() -> Vec<String> {
+fn readers() -> Vec<String> {
     crate::control::screen_readers().map(|text| parse_screen_file(&text)).unwrap_or_default()
+}
+
+/// The programs reading the screen, and those a share goes to.
+pub fn screen() -> Vec<String> {
+    let mut found = readers();
+    if crate::control::sharing().any() {
+        let shared = receivers();
+        if shared.is_empty() {
+            found.push("Screen sharing".to_owned());
+        }
+        found.extend(shared);
+    }
+    shell_model::privacy::names(found)
 }
 
 /// Every sign at once.
 pub fn users() -> Users {
     Users { microphone: microphone(), camera: camera(), screen: screen() }
+}
+
+/// The same without screen sharing, for the small sign over everything: a share has a sign of its own there.
+pub fn users_but_sharing() -> Users {
+    Users { microphone: microphone(), camera: camera(), screen: readers() }
 }
