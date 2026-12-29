@@ -2911,3 +2911,10 @@ three fingers (`session/cube.rs`, `render/cube.rs`, VM test 202). Each desktop i
 shows it as a face; bars and notices stay flat in front. A turn takes twice as long as a slide. With animations off, or a window
 dragged to another desktop, it is as before. Not tested: two screens, a full-screen window, a real graphics card.
 
+
+## The overview's desktops and the taskbar's card
+
+The overview shows the desktops down the left, the windows beside them (`[desktops] overview_strip = "side"`, the
+default; `"top"` is the old layout). A window dragged to a desktop shrinks to the size of one (`overview::carried`).
+VM test 203. The taskbar's card has each window's title and cross above its picture, four cards to a row. A start button
+with no picture set shows the Zohara mark (`zohara_mark` in shell-parts).
