@@ -105,6 +105,10 @@ pub fn validate(preset: &Preset) -> Result<(), ValidationError> {
     if notices.quiet_from.is_some() != notices.quiet_to.is_some() {
         return Err(ValidationError("notifications.quiet_from and quiet_to go together".to_owned()));
     }
+    if !(1..=8).contains(&notices.most) {
+        return Err(ValidationError(format!("notifications.most is 1 to 8, not {}", notices.most)));
+    }
+    preset.taskbar.check().and_then(|()| preset.clock.check()).and_then(|()| preset.osd.check()).map_err(ValidationError)?;
 
     Ok(())
 }
@@ -423,6 +427,8 @@ fn validate_part(bar_id: &str, idx: usize, part: &PartSpec) -> Result<(), Valida
         | PartSpec::Notifications { .. }
         | PartSpec::Drives
         | PartSpec::TaskView
+        | PartSpec::ScreenShare
+        | PartSpec::Recording
         | PartSpec::Workspaces { .. }
         | PartSpec::WindowTitle { .. }
         | PartSpec::AppMenu
@@ -492,6 +498,7 @@ fn validate_asset_path(path: &str, field: &str) -> Result<(), ValidationError> {
 // Known top-level keys in a preset TOML.
 const KNOWN_TOP_LEVEL: &[&str] = &[
     "schema", "meta", "look", "windows", "bar", "launcher", "ui", "gpu", "sounds", "notifications",
+    "taskbar", "clock", "osd",
 ];
 
 fn check_no_unknown_keys(val: &toml::Value) -> Result<(), ValidationError> {

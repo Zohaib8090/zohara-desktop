@@ -22,11 +22,18 @@ pub struct Preset {
     #[serde(default, skip_serializing_if = "GpuConfig::is_empty")]
     pub gpu: GpuConfig,
     /// The sounds the shell plays.
-    #[serde(default, skip_serializing_if = "SoundConfig::is_default")]
+    #[serde(default)]
     pub sounds: SoundConfig,
     /// How notifications are shown.
-    #[serde(default, skip_serializing_if = "NoticeConfig::is_default")]
+    #[serde(default)]
     pub notifications: NoticeConfig,
+    // always written: the Settings app offers what it finds in the file the desktop comes with
+    #[serde(default)]
+    pub taskbar: crate::choices::TaskbarConfig,
+    #[serde(default)]
+    pub clock: crate::choices::ClockConfig,
+    #[serde(default)]
+    pub osd: crate::choices::OsdConfig,
 }
 
 /// `[notifications]`: how long a pop-up stays when its program does not say, and whether the text is left out while the
@@ -47,6 +54,18 @@ pub struct NoticeConfig {
     /// Do not disturb while the window in use is full screen.
     #[serde(default = "default_true")]
     pub quiet_fullscreen: bool,
+    /// Do not disturb while the screen, or a part of it, is shared: nothing pops up for those watching but what is
+    /// critical. Written only when off, so that a saved preset stays readable where this key is not known.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub quiet_sharing: bool,
+    #[serde(default)]
+    pub corner: crate::choices::NoticeCorner,
+    /// The most pop-ups on the screen at once.
+    #[serde(default = "default_most_popups")]
+    pub most: u8,
+}
+fn default_most_popups() -> u8 {
+    4
 }
 
 fn default_popup_seconds() -> u16 {
@@ -61,15 +80,14 @@ impl Default for NoticeConfig {
             quiet_from: None,
             quiet_to: None,
             quiet_fullscreen: true,
+            quiet_sharing: true,
+            corner: Default::default(),
+            most: default_most_popups(),
         }
     }
 }
 
 impl NoticeConfig {
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-
     pub fn schedule(&self) -> crate::quiet::Schedule {
         let time = |t: &Option<String>| t.as_deref().and_then(crate::quiet::parse_time);
         crate::quiet::Schedule { from: time(&self.quiet_from), to: time(&self.quiet_to) }
@@ -90,12 +108,6 @@ impl Default for SoundConfig {
         Self {
             notifications: true,
         }
-    }
-}
-
-impl SoundConfig {
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
     }
 }
 
@@ -320,6 +332,11 @@ pub enum PartSpec {
     Drives,
     /// The Task View button: toggles the window overview (Super+W). Put right after the start button.
     TaskView,
+    /// The sign that the screen is shared, with Stop: shown only while something is.
+    ScreenShare,
+    /// The sign that the screen is recorded, with the time and Stop (and instant replay's, with Save): shown only while
+    /// one of them runs.
+    Recording,
     Workspaces {
         #[serde(default = "default_true")]
         show_names: bool,
@@ -381,6 +398,8 @@ pub const PART_NAMES: &[&str] = &[
     "notifications",
     "drives",
     "task-view",
+    "screen-share",
+    "recording",
     "workspaces",
     "window-title",
     "app-menu",
@@ -414,6 +433,8 @@ impl PartSpec {
             Self::Notifications { .. } => "notifications",
             Self::Drives => "drives",
             Self::TaskView => "task-view",
+            Self::ScreenShare => "screen-share",
+            Self::Recording => "recording",
             Self::Workspaces { .. } => "workspaces",
             Self::WindowTitle { .. } => "window-title",
             Self::AppMenu => "app-menu",
@@ -443,6 +464,53 @@ pub fn with_drive_button(bars: &[BarConfig]) -> Vec<BarConfig> {
         }
     }
     bars
+}
+
+/// The bars as they are built: a preset that does not place the sharing sign itself gets it before the tray or the
+/// status button, on a bar that always stays when there is one, so that it can be seen. It takes no room while nothing
+/// is shared.
+pub fn with_share_sign(bars: &[BarConfig]) -> Vec<BarConfig> {
+    with_sign(bars, PartSpec::ScreenShare)
+}
+
+/// The same for the sign that the screen is recorded.
+pub fn with_record_sign(bars: &[BarConfig]) -> Vec<BarConfig> {
+    with_sign(bars, PartSpec::Recording)
+}
+
+fn with_sign(bars: &[BarConfig], sign: PartSpec) -> Vec<BarConfig> {
+    let mut bars = bars.to_vec();
+    if bars.iter().any(|b| b.part.contains(&sign)) {
+        return bars;
+    }
+    let status = |b: &BarConfig| b.part.iter().position(|p| matches!(p, PartSpec::Tray { .. } | PartSpec::QuickSettings { .. }));
+    let always = |b: &BarConfig| b.visibility == BarVisibility::Always;
+    let best = bars
+        .iter()
+        .position(|b| always(b) && status(b).is_some())
+        .or_else(|| bars.iter().position(always))
+        .or_else(|| bars.iter().position(|b| status(b).is_some()))
+        .or_else(|| (!bars.is_empty()).then_some(0));
+    if let Some(bar) = best.map(|i| &mut bars[i]) {
+        let at = status(bar).unwrap_or(bar.part.len());
+        bar.part.insert(at, sign);
+    }
+    bars
+}
+
+/// Whether the taskbar's own sharing sign can be counted on to be seen: it is on a bar that always stays and no window
+/// fills a screen. When not, a small sign of its own is shown over everything.
+pub fn share_sign_seen(bars: &[BarConfig], fullscreen: bool) -> bool {
+    !fullscreen && sign_stays(&with_share_sign(bars), &PartSpec::ScreenShare)
+}
+
+/// The same for the recording's sign.
+pub fn record_sign_seen(bars: &[BarConfig], fullscreen: bool) -> bool {
+    !fullscreen && sign_stays(&with_record_sign(bars), &PartSpec::Recording)
+}
+
+fn sign_stays(bars: &[BarConfig], sign: &PartSpec) -> bool {
+    bars.iter().any(|b| b.visibility == BarVisibility::Always && b.part.contains(sign))
 }
 
 /// The bars as they are built: a preset saved before the Task View button existed has none, so one is put right after
@@ -519,6 +587,38 @@ mod drive_button_tests {
         assert_eq!(with_drive_button(&none), none.to_vec());
         let plain = [bar(vec![PartSpec::AppMenu])];
         assert_eq!(with_drive_button(&plain), plain.to_vec());
+    }
+
+    #[test]
+    fn the_sharing_sign_stands_before_the_tray_on_a_bar_that_stays() {
+        let status = PartSpec::QuickSettings { compact: false };
+        let tray = PartSpec::Tray { max_visible: None };
+        let mut hiding = bar(vec![status.clone()]);
+        hiding.visibility = BarVisibility::AutoHide;
+        let built = with_share_sign(&[hiding.clone(), bar(vec![PartSpec::Spacer { flex: true }, tray.clone(), status.clone()])]);
+        assert_eq!(built[0], hiding);
+        assert_eq!(built[1].part, vec![PartSpec::Spacer { flex: true }, PartSpec::ScreenShare, tray, status.clone()]);
+        // no status on a bar that stays: it goes at its end; only a hiding bar: it goes there
+        assert_eq!(with_share_sign(&[hiding.clone(), bar(vec![PartSpec::AppMenu])])[1].part, vec![PartSpec::AppMenu, PartSpec::ScreenShare]);
+        assert_eq!(with_share_sign(std::slice::from_ref(&hiding))[0].part, vec![PartSpec::ScreenShare, status.clone()]);
+        // placed by the preset itself: left as it is
+        let own = [bar(vec![status, PartSpec::ScreenShare])];
+        assert_eq!(with_share_sign(&own), own.to_vec());
+        assert!(with_share_sign(&[]).is_empty());
+        let shown = [bar(vec![PartSpec::Spacer { flex: true }])];
+        assert!(share_sign_seen(&shown, false));
+        assert!(!share_sign_seen(&shown, true), "a window fills the screen");
+        assert!(!share_sign_seen(&[hiding], false));
+        assert!(!share_sign_seen(&[], false));
+    }
+
+    #[test]
+    fn the_recording_sign_stands_beside_the_sharing_one() {
+        let status = PartSpec::QuickSettings { compact: false };
+        let built = with_record_sign(&with_share_sign(&[bar(vec![PartSpec::AppMenu, status.clone()])]));
+        assert_eq!(built[0].part, vec![PartSpec::AppMenu, PartSpec::ScreenShare, PartSpec::Recording, status]);
+        assert_eq!(with_record_sign(&built), built, "once");
+        assert!(record_sign_seen(&built, false) && !record_sign_seen(&built, true));
     }
 
     #[test]
