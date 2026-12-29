@@ -2,7 +2,10 @@
 //! backlight to change. Both dims are one black cover over each screen, drawn in front of everything (and in front of
 //! the lock screen); a capture is never covered.
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU8, Ordering},
+    time::Duration,
+};
 
 use smithay::{
     backend::renderer::{
@@ -16,8 +19,20 @@ use smithay::{
 
 use crate::{render::screen_pixels, state::State};
 
-/// The black cover in the last seconds before the screens go off.
+/// The black cover in the last seconds before the screens go off, unless `[power] dim_strength` says otherwise.
 pub const IDLE_ALPHA: f32 = 0.5;
+/// How dark a dimmed window is, in percent of black over it, unless `[appearance] dim_strength` says otherwise.
+const WINDOW_PERCENT: u8 = 40;
+static WINDOW: AtomicU8 = AtomicU8::new(WINDOW_PERCENT);
+
+pub fn set_window_strength(strength: Option<f64>) {
+    WINDOW.store(strength.map_or(WINDOW_PERCENT, |s| (s * 100.0).round() as u8), Ordering::Relaxed);
+}
+
+/// Whole percents: pictures of dimmed buttons and corners are kept by it.
+pub fn window_percent() -> u8 {
+    WINDOW.load(Ordering::Relaxed)
+}
 /// The time that cover takes to come, when animations are on. It goes at once.
 const FADE: Duration = Duration::from_millis(200);
 /// The least light a person can choose in software, in percent. Never fully dark: a black screen looks broken.
@@ -117,6 +132,7 @@ pub fn cover(state: &State, output: &Output) -> Option<SolidColorRenderElement> 
     if idle > 0.0 && state.kept_awake() {
         idle = 0.0;
     }
+    idle *= p.dim_strength.map_or(1.0, |s| s as f32 / IDLE_ALPHA);
     let strength = alpha(idle, state.idle.software_percent);
     if strength <= 0.0 {
         return None;
@@ -138,6 +154,10 @@ impl State {
 
     /// Called once a second: locks once after the screens went off by idle time and nobody came back within the delay.
     pub fn lock_left_dark(&mut self) {
+        // in a window on another desktop that desktop does the locking
+        if !self.on_real_screen() {
+            return;
+        }
         let p = &self.config.power;
         let (off_after, dim_before, lock_delay) = (p.screen_off_after, p.dim_before_off, p.lock_delay);
         if !p.lock_when_idle || self.idle.shut_out() || !self.idle.screens_off || self.idle.locked_this_period || self.lock.locked {
