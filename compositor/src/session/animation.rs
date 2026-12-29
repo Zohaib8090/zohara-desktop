@@ -487,6 +487,7 @@ impl State {
     pub fn windows_moving(&self) -> bool {
         let length = duration();
         self.desktops_held()
+            || self.overview.as_ref().is_some_and(|o| o.shrinking())
             || self.cube.is_some_and(|turn| turn.progress(length).is_some())
             || self.leaving.iter().any(|l| l.look(length).is_some())
             || self.closed.iter().any(|c| c.now(length).is_some())
