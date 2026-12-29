@@ -41,14 +41,18 @@ def prepare():
     sh('cat > /tmp/zohara-session && sudo install -m755 /tmp/zohara-session /usr/local/bin/zohara-session', open(BINARY, 'rb').read())
     tar = subprocess.run(['tar', '-C', os.path.join(HERE, 'guest'), '-c', '.'], capture_output=True, check=True).stdout
     sh('rm -rf /tmp/wmtest; mkdir -p /tmp/wmtest && tar -C /tmp/wmtest -x', tar)
-    # the screenshot program of this machine, when it has one, so the VM needs no download
+    # the screenshot program of this machine, when it has one, so the VM needs no download; where the package has it, as the
+    # compositor takes it from nowhere else
     if os.path.exists('/usr/bin/grim'):
-        sh('cat > /tmp/grim && sudo install -m755 /tmp/grim /usr/local/bin/grim', open('/usr/bin/grim', 'rb').read())
+        sh('cat > /tmp/grim && sudo rm -f /usr/local/bin/grim; [ -e /usr/bin/grim ] || sudo install -m755 /tmp/grim /usr/bin/grim', open('/usr/bin/grim', 'rb').read())
     lock = os.path.join(HERE, 'out', 'zohara-lock')
     if os.path.exists(lock):
         sh('cat > /tmp/zohara-lock && sudo install -m755 /tmp/zohara-lock /usr/local/bin/zohara-lock', open(lock, 'rb').read())
         # package-test.sh takes the package's own away again, and without it the screen does not lock
         sh('sudo tee /etc/pam.d/zohara-lock >/dev/null', open(os.path.join(HERE, '../../packaging/zohara-lock.pam'), 'rb').read())
+    record = os.path.join(HERE, 'out', 'zohara-record')
+    if os.path.exists(record):
+        sh('cat > /tmp/zohara-record && sudo install -m755 /tmp/zohara-record /usr/local/bin/zohara-record', open(record, 'rb').read())
     shell = os.path.join(HERE, 'out', 'zohara-shell')
     if os.path.exists(shell):
         sh('cat > /tmp/wmtest/zohara-shell && chmod 755 /tmp/wmtest/zohara-shell', open(shell, 'rb').read())
@@ -68,29 +72,43 @@ _prepared = os.environ.get('ZVM_PREPARED') == '1'
 # the arguments the compositor gives its own shell (`--shell`, see shell_proc.rs) in the tests that take it
 SHELL_ARGS = '--config-dir /tmp/wmtest/conf --event-log /tmp/wmtest/events.log --apps-dir /tmp/wmtest/apps --ctl-fifo /tmp/wmtest/ctl'
 
-def session(run, env=(), shell=False, keep_choices=False):
+def session(run, env=(), shell=False, keep_choices=False, autostart=False, sharing=False):
     """A fresh compositor on console 3, running `run`; returns once its programs are on the screen. With `shell`, the
-    compositor starts zohara-shell itself (test 99 and 102), with the test's config and control pipe made here first."""
+    compositor starts zohara-shell itself (test 99 and 102), with the test's config and control pipe made here first.
+    With `autostart` it starts the programs of the usual autostart folders too (test 163)."""
     global _prepared
     sh('sudo systemctl stop zt 2>/dev/null')
     # a text size that an earlier test chose would move everything this one clicks
+    # pins and counts of the start menu from an earlier test would move what stands under them
     # the accessibility choices of an earlier test (sticky keys, a magnifier) would stay on; test 118 keeps them itself
-    choices = '' if keep_choices else ' ~/.local/state/zohara/access.toml'
+    choices = '' if keep_choices else ' ~/.local/state/zohara/access.toml ~/.local/state/zohara/wallpaper.toml'
     bus = 'XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus'
-    sh(f'rm -f ~/.local/state/zohara/text-size.toml ~/.local/state/zohara/motion.shell{choices}; '
+    sh(f'rm -f ~/.local/state/zohara/text-size.toml ~/.local/state/zohara/motion.shell ~/.local/state/zohara/start-pins.txt ~/.local/state/zohara/app-use.tsv{choices}; '
        f'{bus} gsettings reset org.gnome.desktop.interface text-scaling-factor 2>/dev/null; '
        f'{bus} gsettings reset org.gnome.desktop.interface enable-animations 2>/dev/null; true')
     if not _prepared:
         prepare()
         _prepared = True
-    flags = ''
+    flags = ' --autostart' if autostart else ''
     # GSK_RENDERER: a GTK program the compositor starts itself (Super+R) inherits the software driver override above,
     # and GTK's GL renderer crashes with it
     if shell:
         # made before the compositor starts, so the shell finds them whatever order the programs start in
         sh('cd /tmp/wmtest && rm -f ctl && mkfifo ctl && rm -rf conf && mkdir -p conf && cp session.toml conf/desktop.toml')
-        flags = ' --shell' + ''.join(f' --shell-arg {a}' for a in SHELL_ARGS.split())
+        flags += ' --shell' + ''.join(f' --shell-arg {a}' for a in SHELL_ARGS.split())
         env = list(env) + ['GSK_RENDERER=cairo', 'GDK_BACKEND=wayland', 'NO_AT_BRIDGE=1']
+    if sharing:
+        # what the package installs, and what zohara-session-start tells the services
+        for name, place in (('share-portal.conf', '/usr/share/zohara/'), ('zohara-portals.conf', '/usr/share/xdg-desktop-portal/'),
+                            ('zohara-session.target', '/usr/lib/systemd/user/')):
+            sh(f'sudo mkdir -p {place} && sudo tee {place}{name} >/dev/null', open(os.path.join(HERE, '../../packaging', name), 'rb').read())
+        flags += ' --sharing'
+        env = list(env) + ['XDG_CURRENT_DESKTOP=Zohara']
+        tell = ('export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; systemctl --user daemon-reload; '
+                'systemctl --user stop zohara-session.target xdg-desktop-portal; dbus-update-activation-environment --systemd '
+                'WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE; systemctl --user start zohara-session.target')
+        sh('cat > /tmp/wmtest/tell.sh', tell.encode())
+        flags += ' --run "sh /tmp/wmtest/tell.sh"'
     sh("sudo chvt 1; sleep 1; sudo systemctl reset-failed zt 2>/dev/null; rm -f /tmp/wmtest/*.log; "
        "sudo systemd-run --unit=zt --collect -p User=tester -p PAMName=zohara-test -p TTYPath=/dev/tty3 -p TTYReset=yes "
        "-p TTYVHangup=yes -p TTYVTDisallocate=yes -p StandardInput=tty-fail -p StandardOutput=journal -p StandardError=journal "

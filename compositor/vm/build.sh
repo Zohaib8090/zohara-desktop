@@ -18,6 +18,11 @@ podman exec -e SRC=$SRC zd-build bash -c 'cd $SRC/compositor && export CARGO_TAR
     nice cargo build -j 6 --release -p zohara-lock 2>&1 | grep -E -A12 "^(error|warning)|Finished"; test "${PIPESTATUS[0]}" = 0'
 podman cp zd-build:/root/target/release/zohara-lock out/zohara-lock
 
+# the recorder of screen recordings, started by the compositor
+podman exec -e SRC=$SRC zd-build bash -c 'cd $SRC/compositor && export CARGO_TARGET_DIR=/root/target
+    nice cargo build -j 6 --release -p zohara-record 2>&1 | grep -E -A12 "^(error|warning)|Finished"; test "${PIPESTATUS[0]}" = 0'
+podman cp zd-build:/root/target/release/zohara-record out/zohara-record
+
 # the desktop shell from this repository, to test it inside the compositor
 podman exec -e SRC=$SRC zd-build bash -c 'cd $SRC && export CARGO_TARGET_DIR=/root/target-shell
     nice cargo build -j 6 --release -p shell-surface -p zohara-shell --bin zohara-surface-runner --bin zohara-shell 2>&1 | grep -E -A12 "^error|Finished"; test "${PIPESTATUS[0]}" = 0'

@@ -7,9 +7,15 @@ pkg=$(ls out/zohara-compositor-[0-9]*.pkg.tar.zst | tail -1) || exit 1
 V=./vm.sh; fails=0
 check() { if [ "$1" = 0 ]; then echo "PASS $2"; else echo "FAIL $2 -> $3"; fails=$((fails + 1)); fi; }
 shot() { ZOHARA_VM_DIR="${ZVM_DIR:-$HOME/zohara-vm/touch-test}" python3 -B qmp.py shot "${ZVM_DIR:-$HOME/zohara-vm/touch-test}/wm/$1.png" >/dev/null; }
+# The session before is ended first, as signing out does: a Plasma that is cut off while it starts (the VM signs in to it at
+# boot) leaves its kwin behind, which keeps the graphics card, and then neither the login screen nor a session can start.
 login() { # login SESSION: automatic sign-in into that session, then wait
-    $V ssh "sudo sed -i 's/^Session=.*/Session=$1/' /etc/sddm.conf.d/zz-secfix-test.conf /etc/sddm.conf; sudo systemctl restart sddm"; sleep 20; }
-$V ssh 'sudo systemctl stop zt 2>/dev/null; sudo rm -f /usr/bin/zohara-shell /usr/bin/zohara-lock /usr/bin/zohara-session /usr/bin/zohara-session-start /usr/local/bin/zohara-session /usr/local/bin/zohara-session-start /usr/share/wayland-sessions/zohara.desktop; mkdir -p ~/.config/zohara; rm -f ~/.config/zohara/autostart ~/.config/zohara/compositor.toml ~/.config/zohara/desktop.toml'
+    $V ssh "sudo sed -i 's/^Session=.*/Session=$1/' /etc/sddm.conf.d/zz-secfix-test.conf /etc/sddm.conf; sudo systemctl stop sddm
+        systemctl --user stop graphical-session.target plasma-workspace.target plasma-kwin_wayland.service 2>/dev/null
+        for i in \$(seq 20); do pgrep -x 'kwin_wayland|plasmashell|zohara-session' >/dev/null || break; sleep 0.5; done
+        pgrep -a -x 'kwin_wayland|plasmashell|zohara-session' && echo 'the session before did not end'
+        sudo systemctl reset-failed sddm; sudo systemctl start sddm"; sleep 20; }
+$V ssh 'sudo systemctl stop zt 2>/dev/null; pacman -Qo /usr/bin/grim >/dev/null 2>&1 || sudo rm -f /usr/bin/grim; sudo rm -f /usr/bin/zohara-shell /usr/bin/zohara-lock /usr/bin/zohara-record /usr/bin/zohara-session /usr/bin/zohara-session-start /usr/local/bin/zohara-session /usr/local/bin/zohara-record /usr/local/bin/zohara-session-start /usr/share/wayland-sessions/zohara.desktop; mkdir -p ~/.config/zohara; rm -f ~/.config/zohara/autostart ~/.config/zohara/compositor.toml ~/.config/zohara/desktop.toml'
 cat "$pkg" | $V ssh 'cat > /tmp/zc.pkg.tar.zst'
 out=$($V ssh 'sudo pacman -U --noconfirm /tmp/zc.pkg.tar.zst 2>&1; echo "exit=$?"'); case "$out" in *exit=0*) r=0 ;; *) r=1 ;; esac; check $r "the package installs" "$out"
 out=$($V ssh 'pacman -Qlq zohara-compositor | grep -v "/$"'); case "$out" in */usr/share/wayland-sessions/zohara.desktop*) r=0 ;; *) r=1 ;; esac; check $r "it adds the login screen entry" "$out"
@@ -23,7 +29,7 @@ $V ssh 'sudo cp /usr/bin/zohara-session /tmp/zohara-session.real; sudo rm /usr/b
 login zohara; $V ssh 'for i in $(seq 60); do pgrep -x plasmashell >/dev/null && break; sleep 1; done; sleep 5'; shot 150b-fallback
 out=$($V ssh 'pgrep -a -x plasmashell | head -1; tail -2 ~/.local/state/zohara/session.log'); case "$out" in *plasmashell*"starting Plasma instead"*) r=0 ;; *) r=1 ;; esac; check $r "a session that fails as it starts gives Plasma instead" "$out"
 $V ssh 'sudo install -m755 /tmp/zohara-session.real /usr/bin/zohara-session'
-out=$($V ssh 'sudo pacman -R --noconfirm zohara-compositor 2>&1; echo "exit=$?"; ls /usr/bin/zohara-session* /usr/bin/zohara-shell /usr/bin/zohara-lock /usr/share/wayland-sessions/zohara.desktop 2>/dev/null'); case "$out" in *exit=0*) r=0 ;; *) r=1 ;; esac; check $r "the package is removed" "$out"
+out=$($V ssh 'sudo pacman -R --noconfirm zohara-compositor 2>&1; echo "exit=$?"; ls /usr/bin/zohara-session* /usr/bin/zohara-shell /usr/bin/zohara-lock /usr/bin/zohara-record /usr/share/wayland-sessions/zohara.desktop 2>/dev/null'); case "$out" in *exit=0*) r=0 ;; *) r=1 ;; esac; check $r "the package is removed" "$out"
 case "$out" in *"/usr/bin/zohara-"*) r=1 ;; *) r=0 ;; esac; check $r "leaving nothing of it behind" "$out"
 login plasma; sleep 15; shot 151-plasma-again
 out=$($V ssh 'pgrep -a -x plasmashell | head -1'); [ -n "$out" ]; check $? "Plasma still logs in" "no plasmashell"
