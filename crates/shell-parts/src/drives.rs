@@ -1,7 +1,7 @@
 //! The removable drives button: hidden while no USB stick or card is plugged in. A click opens a card with each drive's
-//! name, size and free room, with Open and Eject. A drive that comes in gets a notice with Open. A locked (LUKS) drive
-//! asks for its passphrase in the card (a password field, cleared after each use), never in the notice, which cannot
-//! take a passphrase. Nothing is mounted until a person presses Open.
+//! name, size and free room, with Open and Eject. A drive that comes in gets a notice with Open and Eject. A locked
+//! (LUKS) drive asks for its passphrase in the card (a password field, cleared after each use), never in the notice,
+//! which cannot take a passphrase. Nothing is mounted until a person presses Open.
 
 use std::time::Duration;
 
@@ -17,6 +17,8 @@ use crate::{ICON, PartContext, udisks_bus::{self, Row}};
 const EVERY: Duration = Duration::from_secs(2);
 /// The notice's action: the target is the block's path, checked before anything is mounted.
 const OPEN_ACTION: &str = "open-drive";
+/// The notice's other action: the target is the drive's path; only a drive that is on the card is touched.
+const EJECT_ACTION: &str = "eject-drive";
 
 /// Builds the button. It shows itself, with the card, only while a drive is there.
 pub fn build(ctx: &PartContext) -> Widget {
@@ -57,6 +59,7 @@ pub fn build(ctx: &PartContext) -> Widget {
     button.connect_destroy(move |_| gone.unparent());
 
     register_open_action();
+    register_eject_action();
 
     let weak = button.downgrade();
     let log = ctx.on_event.clone();
@@ -266,7 +269,46 @@ fn register_open_action() {
     app.add_action(&action);
 }
 
-/// The notice for a drive that came in. A locked drive gets no Open button: the card asks for its passphrase.
+/// Adds the notice's eject action to the shell, once. `udisks_bus::eject` refuses a drive that is not listed.
+fn register_eject_action() {
+    let Some(app) = gio::Application::default() else {
+        return;
+    };
+    if app.lookup_action(EJECT_ACTION).is_some() {
+        return;
+    }
+    let action = gio::SimpleAction::new(EJECT_ACTION, Some(glib::VariantTy::STRING));
+    action.connect_activate(|_, target| {
+        let Some(drive) = target.and_then(|t| t.str()).map(str::to_owned) else {
+            return;
+        };
+        if !udisks_bus::is_drive_path(&drive) {
+            return;
+        }
+        glib::spawn_future_local(async move {
+            let key = drive.clone();
+            match gio::spawn_blocking(move || udisks_bus::eject(&drive)).await {
+                Ok(Ok(())) => say(&format!("drive:{key}"), "Safe to remove", "The drive can be pulled out."),
+                Ok(Err(text)) => say("drive-eject", "Drive not ejected", text),
+                Err(_) => say("drive-eject", "Drive not ejected", "Do not unplug it yet."),
+            }
+        });
+    });
+    app.add_action(&action);
+}
+
+/// The notice's buttons: their words, the action and its target. A locked drive gets no Open button: the card asks for
+/// its passphrase.
+fn notice_buttons(entry: &Entry) -> Vec<(&'static str, &'static str, &str)> {
+    let mut buttons = Vec::new();
+    if !entry.encrypted {
+        buttons.push(("Open", OPEN_ACTION, entry.block.as_str()));
+    }
+    buttons.push(("Eject", EJECT_ACTION, entry.drive.as_str()));
+    buttons
+}
+
+/// The notice for a drive that came in.
 fn notice(row: &Row) {
     let Some(app) = gio::Application::default() else {
         return;
@@ -279,7 +321,28 @@ fn notice(row: &Row) {
         notification.set_body(Some(&format!("{name} · {size}. Locked: open it from the drive button.")));
     } else {
         notification.set_body(Some(&format!("{name} · {size}")));
-        notification.add_button_with_target_value("Open", &format!("app.{OPEN_ACTION}"), Some(&entry.block.as_str().to_variant()));
+    }
+    for (words, action, target) in notice_buttons(entry) {
+        notification.add_button_with_target_value(words, &format!("app.{action}"), Some(&target.to_variant()));
     }
     app.send_notification(Some(&format!("drive:{}", entry.drive)), &notification);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_drive_offers_open_and_eject_and_a_locked_one_eject_alone() {
+        let entry = |encrypted| Entry {
+            drive: "/d/stick".into(),
+            block: "/b/sdb1".into(),
+            name: "Stick".into(),
+            size: 1,
+            mounted: None,
+            encrypted,
+        };
+        assert_eq!(notice_buttons(&entry(false)), [("Open", OPEN_ACTION, "/b/sdb1"), ("Eject", EJECT_ACTION, "/d/stick")]);
+        assert_eq!(notice_buttons(&entry(true)), [("Eject", EJECT_ACTION, "/d/stick")]);
+    }
 }

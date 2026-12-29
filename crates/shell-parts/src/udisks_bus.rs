@@ -201,6 +201,12 @@ pub fn is_block_path(path: &str) -> bool {
         .is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
 }
 
+/// The same for a drive's path: the only kind a notice's Eject button may name.
+pub fn is_drive_path(path: &str) -> bool {
+    path.strip_prefix("/org/freedesktop/UDisks2/drives/")
+        .is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
 /// Where to show a mount point: as a `file` address that GIO makes from the path (no shell, no escaping needed).
 pub fn folder_uri(mount: &str) -> Option<String> {
     glib::filename_to_uri(mount, None).ok().map(|uri| uri.to_string())
@@ -255,6 +261,10 @@ mod tests {
         assert!(!is_block_path("/org/freedesktop/UDisks2/block_devices/"));
         assert!(!is_block_path("/org/freedesktop/UDisks2/block_devices/sdb1/../../x"));
         assert!(!is_block_path("/org/freedesktop/UDisks2/block_devices/a b"));
+        assert!(is_drive_path("/org/freedesktop/UDisks2/drives/Generic_Flash_1"));
+        assert!(!is_drive_path("/org/freedesktop/UDisks2/block_devices/sdb1"));
+        assert!(!is_drive_path("/org/freedesktop/UDisks2/drives/"));
+        assert!(!is_drive_path("/org/freedesktop/UDisks2/drives/a/.."));
     }
 
     #[test]
