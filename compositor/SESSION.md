@@ -2,7 +2,8 @@
 
 `zohara-session --drm` runs on the screen itself; `--nested` runs in a window on another desktop. The login screen entry is
 `packaging/zohara.desktop`, which starts `packaging/zohara-session-start`. That script starts the commands in
-`~/.config/zohara/autostart` (one per line), or else the shell and a terminal. If the compositor fails within 30 seconds of
+`~/.config/zohara/autostart` (one per line), or else the shell and a terminal; the programs of the usual autostart
+folders follow (see "Autostart folders"). If the compositor fails within 30 seconds of
 starting (or has no screen or terminal), the script starts Plasma instead, so nobody is left without a desktop.
 
 ## Shortcuts
@@ -33,6 +34,7 @@ starting (or has no screen or terminal), the script starts Plasma instead, so no
 | Super+Shift+N | Opens or closes the list of notifications (`zohara-shell --toggle notifications`); Super+N stays night light |
 | Super+V | Opens or closes the clipboard history (`zohara-shell --toggle clipboard`); a shortcut you can move with `clipboard` |
 | Super+period | Opens or closes the emoji picker (`zohara-shell --toggle emoji`); a shortcut you can move with `emoji` |
+| Super+/, Super+F1 | Opens or closes the list of the shortcuts, as they are now (`shortcuts` in `[shortcuts]`); see "Shortcut list" |
 | Super+P | Opens or closes the displays panel: This screen only, Mirror, Extend, Second screen only (see "Displays panel"); a shortcut you can move with `displays` |
 | Super+E | Your home folder, in the file manager |
 | Super+R | A box to type a command in (Enter runs it, Escape closes) |
@@ -59,11 +61,14 @@ starting (or has no screen or terminal), the script starts Plasma instead, so no
 | Touchpad key | The touchpad off or on until the session ends, with a notice (`touchpad-toggle`, `touchpad-on`, `touchpad-off`); nothing without a touchpad |
 | Brightness keys | Change the screen's light and show it (through `logind`), also on the lock screen |
 | Super+Shift+S | The chooser (see "The chooser" under Screenshots): a toolbar at the top of the screen. Drag an area and Enter or a double click saves that part; or a window or a whole screen under the pointer. Escape goes back; Cancel or another button gives up |
+| Super+Shift+R | Screen recording: the chooser opens for a video; while a recording runs, it stops it (`record`; see "Screen recording and instant replay") |
+| Super+Alt+R | The screen under the pointer is recorded at once, or the recording stops (`record-screen`) |
+| Super+Alt+G | Instant replay's last seconds are saved (`replay-save`; `replay-toggle` switches it, no key by default) |
 | Alt+F4, Super+Q | Close the window |
 | Alt+Space | The window menu (arrows, Enter, Escape) |
 | Super+Enter | Terminal |
-| Super+L | Starts the lock screen program (`zohara-lock`, or `swaylock` where that is not installed; `ZOHARA_LOCK` names another) |
-| Print Screen | Saves a picture to `Screenshots` in the pictures folder (`grim` must be installed), puts it on the clipboard (`wl-clipboard`) and shows a card with it; see "Screenshots". `ZOHARA_SCREENSHOT` names one program with its arguments instead (no shell); it alone gets the connection that may read the screen |
+| Super+L | Starts the lock screen program (`zohara-lock`, or `swaylock` where that is not installed; `ZOHARA_LOCK` names another: a whole path, or a name in `/usr/bin` or `/usr/local/bin`) |
+| Print Screen | Saves a picture to `Screenshots` in the pictures folder (`grim` must be installed), puts it on the clipboard (`wl-clipboard`) and shows a card with it; see "Screenshots". `ZOHARA_SCREENSHOT` names one program with its arguments instead (no shell; a whole path, or a name in `/usr/bin` or `/usr/local/bin`); it alone gets the connection that may read the screen |
 | Super+Shift+C | The colour picker: a round magnifier at the pointer; a click or Enter copies the colour, Escape gives up (`pick-colour`; see "Colour picker") |
 | Alt+Print | The window in use alone (`screenshot-window`): its content, without the title bar the desktop draws. Needs `grim` 1.5 or later |
 | Ctrl+Alt+F1 to F12 | Another console |
@@ -137,13 +142,14 @@ can be saved (full disk, no folder, no `grim`) the card says why, also with `car
   picture leave alone a file that has taken its name since.
 * Two pictures in the same second get two names (`... (2).png`); a name that is taken, also by a link, is never written
   to.
-* **Quick settings' camera button** (only in the shell the compositor started): Area, Now, In 3 s, In 10 s. A count is
-  on the screen while it waits. The request is `screenshot 0|3|10` on the control socket and is taken from that shell's
+* **Quick settings' camera button** (only in the shell the compositor started): Area, Now, In 3 s, In 10 s, and under
+  them Record, Replay on or off, and Save while the replay runs. A count is on the screen while it waits. The request is `screenshot 0|3|10` on the control socket and is taken from that shell's
   process alone, as the kernel names the sender: any program can write to the socket, and could read the picture.
   A hand-started shell's button starts the area pick at once, as before.
 * A window with `hide_from_capture` is dark in pictures of the screen or a part; Alt+Print on it takes nothing and says so.
 * **The chooser** (Super+Shift+S, and quick settings' Area): a toolbar of eight boxes at the top of the screen under the
-  pointer: Area, Window, Screen, Now, 3 s, 10 s, Pointer on/off, Cancel. The choice of source, delay and pointer stays
+  pointer: Area, Window, Screen, Now, 3 s, 10 s, Pointer on/off, Cancel; under it the switch Picture / Video (for Video see
+  "Screen recording and instant replay"). The choice of source, delay and pointer stays
   while it is open. Area: drag with the pointer or a finger; the area then has eight handles (drag one to change a side or
   corner, drag inside to move it; a press reaches a handle a few points outside its square too) and shows its size in
   the screen's pixels above it. A release keeps the area. Arrow keys move it by 10 points, Ctrl+arrow by 1 (a point is more than one pixel where the
@@ -310,11 +316,12 @@ Bluetooth, real battery or real screen light there.
   that matches is used. The keys:
   - `start` (`maximised`, `left`, `right`), or `size = [w, h]`, `position = [x, y]` (from the usable area's top left),
     `center = true`; a size alone centres. Never off the screen or bigger than it.
-  - `desktop` (1 to 16; a number past the last desktop goes to the last one), `screen` (a connector, or "make model serial"), `above`, `on_all_desktops` (wins over `desktop`).
+  - `desktop` (1 to 16; a number past the last desktop goes to the last one), `screen` (a connector, or "make model serial"), `above`, `below` (not together with `above` or `pip`), `on_all_desktops` (wins over `desktop`).
   - `opacity` (0.2 to 1; not while full screen), `pip = true` (opens small in a corner, see "Small windows"),
     `animation = false` (no arriving, leaving or stretching pictures),
-    `corner_radius` (0 to 24; only frames the compositor draws). `blur = false` and `shadow = false` are accepted and do
-    nothing: the compositor draws neither.
+    `corner_radius` (0 to 24; only frames the compositor draws). `shadow = false` leaves out the shadow of a frame
+    the compositor draws, `shadow = true` draws it also when the settings switch shadows off. `blur = false` is accepted
+    and does nothing: the compositor draws none.
   - `idle_inhibit = "fullscreen"`: the screen stays on while the window is full screen on the desktop shown.
   - `hide_from_capture = true`: screenshots, recordings and image-copy-capture show a plain dark area instead of the
     window, its title bar, menus, popups and dialogs, also while it closes, is minimised or is in the overview; the
@@ -360,7 +367,16 @@ corner_radius = 8              # 0 to 24 points; 0 is square. Maximised and snap
 animations = true
 snap_assist = true             # after a window is snapped to a half, the other windows are offered for the free half
 text_scale = 1.25              # 0.8 to 2 for all text; left out: 1 (see "One text size" below)
+shadow = true                  # framed windows throw a shadow
+shadow_size = 24               # how far it reaches, 0 to 64 points
+shadow_strength = 0.35         # how dark, 0 to 1
+shadow_colour = "#000000"
 ```
+
+The shadow (`render/shadow.rs`) lies a little below the window and only outside it, so nothing darkens a see-through
+window from behind. Maximised, snapped and full-screen windows have none. Programs that draw their own title bar draw
+their own shadow. A unit test draws it with OpenGL in software and compares every pixel; VM test 155
+(`vm/tests/155-window-shadow.py`) passes.
 
 Programs that draw their own title bar round their own corners. A closed window fades out where it was. Maximising and restoring stretch the old picture to the new place as it fades.
 
@@ -491,8 +507,8 @@ VM test 97 (`compositor/vm/tests/97-snap-layouts.py`) passes.
 
 A right click or a held finger on a title bar the compositor draws, or Alt+Space for the window in use (also one that
 draws its own title bar), opens a menu: minimise, maximise or restore, full screen or back, snap left, snap right,
-move, resize, keep above others, on all desktops, small in the corner, close (and "Full opacity" above Close while the
-window is seen through). Arrows and Enter work it; Escape, a click or tap elsewhere, any shortcut, or the window losing the keyboard
+move, resize, keep above others, keep below others, on all desktops, small in the corner, close (and "Full opacity" above
+Close while the window is seen through). Arrows and Enter work it; Escape, a click or tap elsewhere, any shortcut, or the window losing the keyboard
 closes it. It takes no grab: while it is open programs get no pointer and no keys except modifiers. A click elsewhere
 also counts as a normal click there. Sizes: `[ui.window_menu] width` (140 to 480, usually 200), `row` (20 to 64,
 usually 32), `text`, `radius` in `desktop.toml`.
@@ -509,9 +525,48 @@ user's programs, the session, the shell, `zohara-lock`, `swaylock` or init. The 
 
 **Move** and **Resize** hand the window to the arrow keys: a step each (16 pixels), one pixel with Ctrl; Enter, a click
 or a touch keeps the result, Escape puts it back. A maximised or snapped window is made normal first. A window **kept
-above** stays before the others until a full-screen window covers it. A window **on all desktops** follows you from one
-to the next. The four also take shortcuts in `compositor.toml` (`move-window`, `resize-window`, `keep-above`,
-`all-desktops`); none has one by default.
+above** stays before the others until a full-screen window covers it. A window **kept
+below** stays behind the others, also when it is clicked or in use; its dialogs come before it as usual, and while it is
+full screen it covers its screen. Above and below switch each other off. A window **on all desktops** follows you from one
+to the next. The five also take shortcuts in `compositor.toml` (`move-window`, `resize-window`, `keep-above`,
+`keep-below`, `all-desktops`); none has one by default. VM test 154 (`vm/tests/154-keep-below.py`) is written and has not
+been run.
+
+## Wallpaper
+
+`wallpaper_fit` is `fill` (covers the screen, the edges cut away), `fit` (all of it, a colour beside it), `stretch`,
+`center` (its own size) or `tile`. `[wallpapers."SCREEN"]` says it for one screen. A picture that cannot be used leaves
+the old one on that screen. One chosen by hand that cannot be read is also taken back (the choice before it stays, and the
+window says so); one that is gone at a later start is passed over for the next in line.
+
+"Change wallpaper" in the desktop's menu (see "Desktop menu and the lock screen's eye") (`zohara-shell --wallpaper`) chooses the picture, the placement and the screen by
+hand. The choice is kept in `~/.local/state/zohara/wallpaper.toml` until the wallpaper part of the settings file changes,
+which then wins; the settings file is never written. On the control socket: `wallpaper SCREEN|* FIT|- PATH` (`-`: as it
+is) and `wallpaper reset`. What each screen shows is in `$XDG_RUNTIME_DIR/zohara-wallpaper-$WAYLAND_DISPLAY`. VM tests 161, 162
+(its second screen needs `ZVM_GPUS=2`) and 166 pass.
+
+## Autostart folders
+
+`zohara-session --autostart` (given by `zohara-session-start`) starts the entries of `~/.config/autostart` and of `autostart`
+in each folder of `XDG_CONFIG_DIRS` (`/etc/xdg`), once, 3 seconds after the session's own programs. The person's file takes
+the place of the system's of the same name. `Hidden`, `X-GNOME-Autostart-enabled`, `OnlyShowIn`, `NotShowIn`, `TryExec`,
+`Path` and `Terminal` are read. Five entries of the system are left out though they name no
+desktop, because this one does the same itself or they set up Plasma (`NOT_HERE` in `autostart.rs`: `nm-applet`,
+`xapp-sn-watcher`, and Zohara's start button, privacy and desktop set-up helpers); the person's own file of that name is started. A program that is also in `~/.config/zohara/autostart` starts twice: keep it in one of them.
+VM test 163 passes.
+
+## Shortcut list
+
+Super+/ or Super+F1 shows every shortcut in groups, with the keys as the settings file has them now
+(`zohara-shell --toggle shortcuts`; the compositor writes `zohara-shortcuts-$WAYLAND_DISPLAY`). The box to find one has the
+keyboard; the arrows and Page Up and Page Down move the list under it. A new action with usual keys
+needs its line in `shortcut_sheet.rs`; a unit test names the one that is missing. VM test 164 passes.
+
+## Settings file notice
+
+When `compositor.toml` cannot be used, or entries were left out, or the shell's `desktop.toml` cannot be used, a
+notification says which file and why, with "Open the file". It goes by itself once the file is right. The compositor writes
+`zohara-settings-notice-$WAYLAND_DISPLAY`. VM test 165 passes.
 
 ## Screens
 
@@ -626,7 +681,7 @@ panel is named for tests by `ZOHARA_TEST_PANEL` (for example `Virtual-1` in the 
 ## Settings
 
 `~/.config/zohara/compositor.toml` is read at the start and again within a second of being changed. Everything in it is
-optional. A file with a mistake is reported in the log and the settings in use stay.
+optional. A file with a mistake is reported in the log and on the screen, and the settings in use stay (see "Settings file notice").
 
 ```toml
 [display]
@@ -634,6 +689,13 @@ scale = 1.25                   # 1 to 3 in steps of 0.25
 
 [appearance]
 wallpaper = "/home/me/Pictures/sea.jpg"   # PNG, JPEG or a Plasma wallpaper folder
+wallpaper_fit = "fill"         # or "fit", "stretch", "center", "tile"
+wallpaper_colour = "#102030"   # where the picture does not reach
+
+[wallpapers."HDMI-A-1"]        # for one screen, by connector or "Make Model Serial"; what is left out is as above
+picture = "/home/me/Pictures/hills.png"
+fit = "fit"
+colour = "#000000"
 
 [keyboard]
 layout = "us,pk"
@@ -709,7 +771,7 @@ terminal = "Super+T"
 close = ["Alt+F4", "Super+Q"]
 ```
 
-Actions: `pick-colour` (Super+Shift+C), `terminal`, `close`, `maximise`, `lower`, `minimise`, `fullscreen`, `next-window`, `next-program-window` (Alt+`), `screenshot`, `snap-left`, `snap-right`, `lock`, `window-menu`, `next-layout`, `volume-up`, `volume-down`, `volume-mute`, `mic-mute`, `brightness-up`, `brightness-down`, `quick-settings`, `notifications`, `clipboard`, `emoji`, `power-menu`, `last-desktop` (Super+BackSpace), `maximise-vertical` (Super+Alt+Up), `maximise-horizontal` (Super+Alt+Right), `snap-layouts` (Super+Z), `new-desktop` (Super+Ctrl+D), `close-desktop` (Super+Ctrl+F4), `sticky-switcher` (Ctrl+Alt+Tab).
+Actions: `pick-colour` (Super+Shift+C), `terminal`, `close`, `maximise`, `lower`, `minimise`, `fullscreen`, `next-window`, `next-program-window` (Alt+`), `screenshot`, `snap-left`, `snap-right`, `lock`, `window-menu`, `keep-above`, `keep-below`, `next-layout`, `volume-up`, `volume-down`, `volume-mute`, `mic-mute`, `brightness-up`, `brightness-down`, `quick-settings`, `notifications`, `clipboard`, `emoji`, `power-menu`, `last-desktop` (Super+BackSpace), `maximise-vertical` (Super+Alt+Up), `maximise-horizontal` (Super+Alt+Right), `snap-layouts` (Super+Z), `new-desktop` (Super+Ctrl+D), `close-desktop` (Super+Ctrl+F4), `sticky-switcher` (Ctrl+Alt+Tab), `shortcuts` (Super+/, Super+F1), `wallpaper` (no key of its own).
 Hiding the pointer is a `[mouse]` setting only (`touchpad` refuses it): `hide_after = 30` hides it after that many seconds
 without a movement (1 to 86400; 0, the default, never), `hide_while_typing = true` hides it while keys are pressed. It comes
 back at the first movement, click or scroll; a touch does not bring it back. Hiding only changes the drawing: the pointer
@@ -879,7 +941,7 @@ for these files is in `ZOHARA_LOCK_DISPLAY`.
   `full` adds title and artist (not while the keyboard is open, or where there is no room). Any program of yours can offer
   itself as a player, and anyone at the locked screen can press the buttons: `off` takes them away.
 * Not there: right-to-left text is not shaped or turned round (your line and titles in Urdu or Arabic read wrong), and
-  nothing shows the battery or network with a picture. VM test `119-lock-extras.py` is written and has not been run; the
+  nothing shows the battery or network with a picture. VM test `119-lock-extras.py` passes; the
   shake and the real MPRIS players are not covered by it.
 
 ## Lock screen, step 2
@@ -952,8 +1014,9 @@ the console keys is off. Any program may ask to lock, as on other compositors. I
 stay locked and black; the compositor starts the lock program again and only that one may take over (no other program
 can). If it cannot be started, Ctrl+Alt+Backspace ends the session. The lock program is `zohara-lock` (else
 `swaylock`), or what
-`ZOHARA_LOCK` names (one program with arguments; it cannot be set in the settings file). Going idle does not lock the
-screen by itself (it is locked before a sleep, see Suspend).
+`ZOHARA_LOCK` names (one program with arguments; it cannot be set in the settings file). The screen also locks
+by itself after the screens went off by idle time (see "Dimming, idle lock and software light") and before a sleep (see
+Suspend).
 
 ## zohara-lock
 
@@ -1054,12 +1117,150 @@ click outside closes it. With no search, the emoji used in this session come fir
 rest in table order. The table is built in (`shell-model/src/emoji.rs`, about 150 emoji with English names); GTK's own
 emoji chooser is not used because it keeps its recent list on disk. Nothing of the picker is written anywhere.
 
+## Screen sharing
+
+A call, a recorder or OBS asks to show the screen; a picker comes up, and the program gets what is chosen: a whole screen,
+**a part of one**, or one window (with small pictures of the windows). Nothing is chosen beforehand, Share works a moment
+after the picker shows, and Escape, Cancel, a click beside it or two minutes without an answer is a no. It asks every time.
+
+* **A part of the screen:** the picker closes and the screenshot chooser comes with "Share this area" and "Cancel". Drag,
+  adjust with the handles or arrow keys, press Enter. An orange frame just outside the part stays on the screen while it
+  is shared (it is not in the picture). A drawing over two screens is cut to the screen it is mostly on.
+* **The sign:** while anything is shared the taskbar says what ("Sharing screen", "Sharing part of screen", "Sharing a
+  window"), which program receives it (from PipeWire), and has **Stop**. Over a full-screen window, with another program's
+  surface over the taskbar, or with no bar that always shows, the same sign stands at the top of the screen, over every
+  other program's surface; it is not in the shared picture. It is put before the tray
+  or the status button by itself; a preset may place it (`screen-share` part).
+* **Stop** ends every share at once: the program gets one black picture and nothing after it, and the sharing program is
+  ended and started afresh. The program that was receiving is **not told** the share ended (the portal program cannot):
+  press its own stop button too.
+* **Notifications** stay quiet while a screen or a part of one is shared: only critical ones pop up, programs with priority
+  do not. Do not disturb switches itself on, and can be switched off by hand. `[notifications] quiet_sharing = false` in the
+  desktop settings turns this off. Sharing one window keeps nothing quiet.
+* **Path:** program, `xdg-desktop-portal` (D-Bus), `xdg-desktop-portal-wlr`, compositor (`ext-image-copy-capture`), and the
+  pictures go to the program through PipeWire. The compositor starts `xdg-desktop-portal-wlr` itself (`--sharing`, given by
+  `zohara-session-start` when the compositor starts the shell), on a connection of its own, with the settings in
+  `/usr/share/zohara/share-portal.conf`; the person's own settings file for it is not read. It is started again if it
+  stops.
+* **Who decides:** that program runs `zohara-session --choose-share`, which asks the compositor (`share-pick` on the control
+  socket, taken only from a chooser the portal program started); the shell shows the picker and answers (`share-answer`).
+  The answer is taken from the shell the compositor started alone, only for what was offered, and is good for one share
+  of the request it was asked in, within ten seconds. Only that shell may stop a share (`share-stop`). A program that asked
+  for windows only is offered no screen. A program that brings back the portal's "remember" token, or that talks to
+  `xdg-desktop-portal-wlr` directly and names a screen itself, gets the picker all the same and a black stream until the
+  yes. While the picker is up, no other program's surface lies over it.
+* **Whose request:** `xdg-desktop-portal-wlr` does not say which request a capture is for, and any program may call it.
+  So it is on the session bus through a relay in the compositor (`portal_relay.rs`): `SelectSources` and `Start` go to it
+  one at a time, the choice belongs to the `SelectSources` in hand and is taken only by the `Start` of the same session
+  from the same sender, and only the program that made a session may choose, start or close it. The programs it runs
+  (the chooser among them) come from `/usr/bin`, never from the person's PATH.
+* **What this does not stop:** every program of the person may read a running share's stream from PipeWire by itself
+  (as on other desktops), and may call the portal and get the picker at a moment of its choosing; the picker does not
+  say who asks. The sign names who receives (by the name the program gives PipeWire).
+* **What is sent:** at most 30 pictures a second, when something changed, and twice a second when nothing did. A share
+  waits while the screen is dark or another console is in front. **Behind the lock it is plain black** (not the lock screen:
+  a password shown with the eye would be in it). A window is shared alone, also when covered, minimised or on another
+  desktop. A share keeps the size it started with: a larger window is shown smaller, a smaller one in the middle with black
+  round it (share again for full sharpness). When the window closes or the screen goes, one black picture and no more.
+* Windows with `hide_from_capture` are not offered and are dark on a shared screen; the picker, the screenshot card, the
+  password dialog and the full-screen sharing sign are left out of it.
+* `zohara-session.target` is up while the session runs: the portal service (1.21 and later) starts only in a graphical
+  session, file dialogs of the portals included.
+* **Faults of `xdg-desktop-portal-wlr` 0.8.4 that shape the code** (`share.rs`, `sharer_capture.rs`, gotcha.md): it asks for
+  a new picture before the last is answered (the compositor speaks the capture protocol to it itself and forgets the older
+  request); it crashes when told a share ended, and now and then when a program closes its own share (other shares end with
+  it); it cannot change a stream's size safely.
+* **Chromium asks twice** for a window or a screen: once for its own preview and once after its "Share" button. Both are
+  answered in our picker.
+* Code: `compositor/src/session/share.rs`, `share_draw.rs`, `sharer_capture.rs`, `region.rs`; `shell-model/src/share.rs`,
+  `shell-surface/src/share.rs` (picker), `share_sign.rs`, `shell-parts/src/sharing.rs` (the sign).
+* Tests: unit tests in those files and `portal_relay.rs`; VM tests 180 to 187, 194 (whose share it is) and 195 (the signs
+  cannot be hidden or forged) (`compositor/vm/sharing.py`). They need `xdg-desktop-portal-wlr`,
+  `gst-plugin-pipewire`, `gst-python` and `chromium` in the VM.
+* Not there (recording to a file is its own thing, see the next section): pictures without a copy
+  through memory (dma-buf), several things in one share, the pointer as a picture of its own, remote control, sound.
+  Not tried: a real call service, OBS, Firefox, a graphics card, two screens, a turned or scaled screen, real hardware.
+
+## Screen recording and instant replay
+
+```toml
+[recording]
+folder = "~/Videos/Screen recordings" # as for screenshots ($XDG_VIDEOS_DIR may be used); left out: that one
+fps = 30                  # 30 or 60
+computer_sound = true     # what the computer plays
+microphone = false        # off unless chosen; the sign says when it is on
+pointer = true
+clicks = false            # a ring where each click or touch was
+countdown = 3             # 0 to 10 seconds
+encoder = "auto"          # "auto": the graphics card when a trial says it can; "software": the processor
+card = true               # the card after a recording
+replay = false            # instant replay
+replay_seconds = 30       # 10 to 120
+min_free_mb = 500         # 100 to 100000: with less free, a recording does not start, and a running one stops
+```
+
+* **Starting:** Super+Shift+R, or quick settings' camera button and Record, opens the screenshot chooser in **Video**:
+  Area, Window, Screen; Sound, Mic, Pointer, Clicks, 30 or 60 fps (each a switch); Cancel; and **Record**. Draw an area
+  and press Record or Enter, click a window, or click a screen. Super+Alt+R records the screen under the pointer at once
+  with the last choices. The toolbar's choices stay until the session ends, or `[recording]` is changed in the file.
+  A large count shows where the recording will be (not in the file); Escape gives it up.
+* **While it runs:** the taskbar shows a red sign with the time, a microphone picture when it is on, and **Stop**. The
+  same key stops it too. Over a full-screen window, or with no bar that always shows, the sign stands at the top of the
+  screen and is not in the recording; also when another program's surface lies over the taskbar. The screens do not go dark
+  and nothing suspends by idle time.
+* **Afterwards:** a card with the first picture, **Open**, **Show in folder** and **Delete** (to the trash), and the same
+  in the notification list. Do not disturb and a full-screen window keep the card away (not the list entry).
+* **The file:** `Videos/Screen recordings/Screen recording YYYY-MM-DD HH-MM-SS.mp4`, H.264 (yuv420p, even sides) and AAC.
+  It is written as a fragmented MP4, which plays also when it is cut off (a crash, a full disk, the power); at a proper
+  end it is rewritten with its index at the front when there is room. An area's odd side loses one row; a window's gains
+  a black one. A recording keeps the size it began with: a window that grows is shown smaller.
+* **What is never in it:** windows with `hide_from_capture` (dark, and they cannot be chosen), the password dialog, the
+  screenshot and recording cards, the sharing picker, the sign over a full screen, the count, and the lock screen.
+* **What ends it**, each with a file that plays: Stop or the key, the lock (so also before a sleep), another console in
+  front, the recorded window closing or being hidden from captures, the recorded screen going or changing its size or
+  scale, the disk filling, the recorder or ffmpeg dying, and the end of the session.
+* **Instant replay** (off unless chosen: `replay`, or quick settings): the last `replay_seconds` of the screen the pointer
+  was on are always kept, in pieces of a second in memory (`$XDG_RUNTIME_DIR`), with a sign on the taskbar (**Save**,
+  **Off**). Super+Alt+G or Save makes a file `Replay YYYY-MM-DD HH-MM-SS.mp4` (it takes about two seconds, and may be a
+  second longer than set). The lock and another console throw the pieces away; it starts again, empty, afterwards. A
+  recording can run beside it. If it fails (no ffmpeg, its memory folder full), it says why once and stays off until it
+  is switched on again or `[recording]` changes. It records what `[recording]` says, not what the last toolbar chose (a
+  microphone switched on for one recording stays off in it). Note that the settings file, which every program of the
+  person can write, can switch it on, and that the pieces in the runtime folder can be read by them; its sign shows it.
+* **Who decides:** only the person. The keys, the chooser, and the shell the compositor started (`record-pick`,
+  `record-stop`, `replay-save`, `replay on|off` on the control socket, taken from that shell's process alone). No program
+  can ask for a recording; the shell takes the word of a finished one from the compositor alone. What is shared and
+  recorded reaches the compositor's shell on a private line (a socket pair, `shell_proc.rs`), which no other program can
+  write to; its requests go back on the same line. When the shell cannot be kept running, every share and recording ends
+  and none starts.
+* **How it is made:** the compositor draws the pictures as for a screen share and gives them over a pipe to
+  `zohara-record` (`compositor/record`), which feeds them at a steady rate to **ffmpeg**, a program of its own with its
+  arguments one by one (no shell). `zohara-record` is taken from `/usr/bin` (or `/usr/local/bin`), ffmpeg and pactl from
+  `/usr/bin`: never from the PATH. The graphics card encodes (VA-API, then NVENC) only when a trial of a few pictures
+  works; else libx264, on half the processor's threads at a lower priority, and a picture over 1920x1200 is made smaller
+  (60 a second only for a small picture or eight threads). A picture the encoder cannot take is dropped: the desktop never
+  waits. Sounds come from PipeWire's PulseAudio side (`@DEFAULT_MONITOR@`, `@DEFAULT_SOURCE@`; with no microphone, the
+  usual source is a speaker's monitor and is not used).
+* **Needs:** `ffmpeg` and `pipewire-pulse` (in the package's dependencies); for the graphics card, its VA driver.
+* Code: `compositor/record/`, `compositor/src/session/record.rs`, `share_draw.rs`, `region.rs`, `render/count.rs`;
+  `shell-model/src/record.rs`, `shell-parts/src/recording.rs` (the sign, a `recording` part of the bar),
+  `shell-surface/src/shot_card.rs`, `share_sign.rs`, `quick.rs`.
+* Tests: unit tests in those files; VM tests 188 to 193 and 196 (`compositor/vm/recording.py`): they check the files with ffprobe
+  and by decoding pictures and sound.
+* Not tried: a graphics card's encoder (VA-API, NVENC), real hardware, a real microphone, two screens or a turned one, a
+  screen being unplugged, a long recording, how far picture and sound are apart, the Settings app (there is no page: the
+  file only).
+
 ## For programs and bars
 
 * Copy and paste, middle-click paste, drag and drop and clipboard tools work.
 * Programs set the pointer shape; the theme comes from `XCURSOR_THEME` (the login script takes it from Plasma's setting).
 * Games can lock or confine the pointer; this ends when the keyboard moves to another program.
-* Only the screenshot command (the keys above and the shell's delayed picture) may read the screen. `ZOHARA_ALLOW_CAPTURE=1` opens it to every program. The shell alone may read a window's picture for its taskbar thumbnails (see "Taskbar thumbnails").
+* The programs the desktop gives the screen, the keyboard or the lock to (grim, the screenshot script's tools, the
+  portal program, the recorder and ffmpeg, the lock program, the shell) are run from the system's folders, never found
+  through the PATH, which often starts with a folder any program of the person can write to. The same holds for a bare
+  name in `ZOHARA_SCREENSHOT`, `ZOHARA_LOCK`, `ZOHARA_INPUT_METHOD` and `ZOHARA_SCREEN_PROGRAM`.
+* Only the screenshot command (the keys above and the shell's delayed picture) may read the screen, and a program the person shares it with (see "Screen sharing"). `ZOHARA_ALLOW_CAPTURE=1` opens it to every program. The shell alone may read a window's picture for its taskbar thumbnails (see "Taskbar thumbnails").
 * Bars get the list of windows (`wlr-foreign-toplevel-management`, `ext-foreign-toplevel-list`). As on other
   compositors with these protocols, every program may use them and the clipboard tools' protocols.
 * Small protocols (Smithay's own modules): `xdg-foreign` v2 (a portal dialog is placed over its parent),
@@ -1121,6 +1322,19 @@ The look and the preset's sizes are the same as the rest of the menu. The keyboa
 Enter) is not tested. The shell's control pipe takes `all-apps` too. VM test 73
 (`compositor/vm/tests/73-all-apps.py`) passes; its button positions were measured in GTK under
 Xvfb, not in the VM.
+
+## Start menu: pins and Recommended
+
+* **Pins** are kept in `~/.local/state/zohara/start-pins.txt`, one program id on a line in the order they were pinned,
+  which is also the order on the menu. They outlast the shell and a change of preset. A program that is not installed keeps
+  its line. A file that cannot be read is left alone. Code: `crates/shell-services/src/start_pins.rs` (tested).
+* **Recommended** is one row (as many programs as the menu has columns, 4 usually): the programs started from the menu
+  most and lately, then those added to the computer last, without the ones pinned above. It reads the record that also
+  orders the search (`app-use.tsv`, see "Start menu search"): a program's count, halved for every week since it was last
+  started (`app_use::ranked`, tested). With `rank_by_use = false` nothing is recorded and only the newly added stand
+  there; "Forget what I use" empties it the same way. Starts from the taskbar, a key, a terminal or the Run box are not
+  recorded. `recommended = false` in the preset takes the row away. Recent documents are not shown.
+* VM tests 156 (pins) and 159 (Recommended) pass.
 
 ## Notification sounds
 
@@ -1234,7 +1448,8 @@ VM test 111 (`compositor/vm/tests/111-notifications-more.py`) is written and has
 * A typing slip still finds a program: from four letters one slip (a letter added, left out, changed, or two swapped),
   from eight letters two. Such finds come after every exact match.
 * Among equally good matches the program started more often from the menu comes first, so what Enter starts can change.
-  The record is `~/.local/state/zohara/app-use.tsv` (an id and a count; never what was typed; readable by you only).
+  The record is `~/.local/state/zohara/app-use.tsv` (an id, a count and when it was last started; never what was typed;
+  readable by you only; a record without the times is read as before).
   "Forget what I use" under the results removes it. `rank_by_use = false` under `[launcher]` in `desktop.toml` keeps the
   order by name and records nothing.
 * `wifi`, `sound`, `display` and the like also list a "Settings: ..." row that opens that page (when `zohara-settings`
@@ -1271,10 +1486,12 @@ its id, whatever the case, or by the last part of a dotted id; a program with no
 (the labels and the new-instance rule are tested), the actions in `crates/shell-services/src/apps.rs` (tested), and
 `AppsService::actions` / `launch_action` in `crates/shell-adapter`.
 
-Not in the menu: Pin or Unpin (a change of the preset goes through the preset's apply, which also changes the sizes and
-the undo history: a decision for the owner, not done here) and Force quit (the shell cannot tell a window has stopped
-answering; only the compositor's window menu knows, see "Force quit" above). VM test 78 (`compositor/vm/tests/78-taskbar-menu.py`)
-passes.
+"Pin to taskbar" or "Unpin from taskbar" stands under New window, see "Pinned programs on the taskbar". With our compositor End task stands below
+Close (see "Taskbar by mouse"). Not in the menu:
+Force quit (the shell cannot tell a window has stopped answering; only the compositor's window menu knows, see "Force
+quit" above). VM test 78 (`compositor/vm/tests/78-taskbar-menu.py`) passed before the pin item was added; it clicks no
+item. Until 25 December 2026 the real shell showed no actions of the program in this menu: `WithSizes`
+(`bins/zohara-shell/src/sizes_entry.rs`) did not pass them on. It does now (tested).
 
 ## Pinned programs on the taskbar
 
@@ -1285,7 +1502,23 @@ to a window like a `.desktop` file is, so `firefox` is the window `org.mozilla.f
 menu"), with New window and no Close. Code: `build_task_list` and `pin_button` in `crates/shell-parts/src/lib.rs`.
 The Dock part is still a prototype and is not used for this. Test: `crates/shell-parts/tests/pinned_gtk.rs` (GTK, under
 Xvfb: run with `GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none xvfb-run cargo test -p shell-parts --test pinned_gtk -- --ignored`,
-passed in the container). Pinning and unpinning from the menu are NOT done (see "Taskbar menu").
+passed in the container).
+
+Pin and Unpin in a button's menu write the `pinned` list of every Tasks part in `~/.config/zohara/desktop.toml` and
+nothing else in the file: comments, order and sizes stay (`preset::edit::pin`, tested). It is not a preset "apply": no
+entry in the undo history, and loading another preset brings that preset's own pins. With no file yet the built-in preset
+is written first, as the window of sizes does. A file that is not valid is left alone and the reason goes to the shell's
+error output. The bars show the change at once, without being made again (`taskbar::with_changes`, tested). Only a
+program with a `.desktop` file can be pinned; one that is pinned can always be unpinned. The shell logs
+`taskbar:pinned:<id>` and `taskbar:unpinned:<id>`. Not done: dragging to pin or to change the order, and pinning to the
+taskbar from the start menu. VM test 157 passes.
+
+## A click on the window in use
+
+A click on the taskbar button of the window in use (the one with the long pill, see "Taskbar: running marks") minimises
+it, and the next click brings it back (`taskbar::click`, tested; `shell-parts/tests/task_pin_gtk.rs`). A row of a
+group's list, a picture of the card and Super+Alt+N only ever show the window. VM test 158 passes. Tests 50 and 53
+began with a click on the button of the window in use; they now go by way of the other window, and pass.
 
 ## Super+Alt+1 to 9: the taskbar's programs
 
@@ -1506,6 +1739,24 @@ This stops the easy ways, not a determined program of the same person.
   container (a timed first commit, 30 fifo commits, a timed frame, a destroyed subsurface with a timed commit), and
   part of VM test 101. The release at a page flip is in `drm.rs` and has only unit tests.
 * Not tested: any real program with fifo or commit timing (Vulkan programs, mpv), frame times on a real screen.
+* **Frame timing** (`wp-presentation-time` version 2, Smithay): a program asks when its picture was shown. The requests of
+  the surfaces in a picture travel with it to the screen and are answered at the page flip with the card's own time and
+  count (`vsync`, `hw_clock`, `hw_completion`; also `zero_copy` when the program's own buffer was on the screen). A card
+  that gives no time (some virtual ones) is answered with the time of the event and `vsync` only. When nothing changed on
+  the screen there is no flip: the answer is the time now, the last count and no flags. A window across two screens is
+  answered by the one with most of it, a mirrored window by its own screen. Covered or hidden: no answer until the next
+  commit discards the request. In a window on another desktop (`--nested`) the answer is the time now, no flags, no rate.
+  Code: `compositor/src/session/frame_timing.rs` (unit tests), `drm.rs` (`draw`, `frame_shown`).
+* **Explicit sync** (`linux-drm-syncobj-v1`, Smithay): offered when the main card draws in hardware and its kernel driver
+  can signal a file (`explicit sync: offered` in the log). A commit whose drawing is not finished is held until the card
+  says so, and a program's picture is given back only when no frame on its way to a screen still reads it. The points
+  are kernel objects, so a program that draws on NVIDIA is waited for by a session on Intel. A destroyed surface lets
+  its commits go. At most 128 commits of one program are watched at a time (each watch is an open file); a further one is
+  not watched and only waits behind those of its surface. `ZOHARA_NO_EXPLICIT_SYNC=1` leaves it out, to compare. Code: `compositor/src/session/explicit_sync.rs`
+  (unit tests); `gpu-tests.sh` has two tests of a timeline shared by the two cards (`ONLY=explicit_sync gpu-tests.sh`).
+* VM tests 167 (frame timing) and 168 (explicit sync) pass on the test machine's virtio card, without `ZVM_GL`: that
+  card can signal a file, and the session calls its software drawing hardware drawing. Not tested: the two GPU
+  tests, any real program (mpv, a Vulkan game, a GL program on NVIDIA), and whether NVIDIA flicker is gone.
 * **Screen power** (`wlr-output-power-management-v1`, written by hand in `compositor/src/session/output_power.rs`, as
   `output_management.rs` is): any program of the session may ask, not one through the X11 satellite (`wlopm --off HDMI-A-1`). A screen it turns off goes dark at once
   (`screen_power_named` in `drm.rs`) and stays dark until a key, a pointer movement or touch (`wake_program_offs`), or
@@ -1880,6 +2131,7 @@ page, the three tiles, on pretend radios). NOT RUN: test 115 has not been run in
   capture session, never the shell's own thumbnails. A name stays two seconds after its last session, as a screenshot's
   session is over long before the shell reads the file again. Print Screen is listed as `Screenshot` (its connection is a
   socket pair of the compositor's own, so its process number is the compositor's).
+- A share (see "Screen sharing") is listed here too, under the name of the program that receives it.
 - Over a full-screen window (on any screen), or with no always-shown bar that has the status button, a small orange sign
   is shown at the top of the screen on the overlay layer (`shell-surface/src/privacy_dot.rs`). It takes no key or click.
 - Names are cleaned by `shell_model::privacy::clean_name` (letters, digits and `-_.+()&:` stay; cut to 40 characters;
@@ -1913,8 +2165,10 @@ page, the three tiles, on pretend radios). NOT RUN: test 115 has not been run in
 - An unlocked (LUKS) volume has no drive of its own in UDisks2: it is put with the drive of its locked block
   (`removable::fold_unlocked`).
 - A new drive gets a notice (GNotification `Drive connected`) with an Open button whose action is `app.open-drive`
-  (target: the block's path, checked by `udisks_bus::is_block_path`). A locked drive gets no Open button: the notice
-  says to use the drive button. The drives that are there at the start give no notice.
+  (target: the block's path, checked by `udisks_bus::is_block_path`) and an Eject button (`app.eject-drive`; target: the
+  drive's path, checked by `is_drive_path`; `eject` touches only a drive that is on the card). A locked drive gets no
+  Open button: the notice says to use the drive button. The drives that are there at the start give no notice. The Eject
+  button on the notice is not tried.
 - A disk that is not removable, an optical drive and a block UDisks2 hides are never listed. A drive with any system
   volume (`HintSystem`, `/`, `/home`, `/usr`, `/var`, `/boot`, `/efi`, the live stick's `/run/archiso`, or active swap)
   is not listed at all. Of several volumes the card shows a mounted one, else the largest; Eject takes them all. The
@@ -2204,8 +2458,8 @@ NOT TESTED / NOT DONE:
   and comes up on bare wallpaper (`State::hit` is none there), with nothing else open and not locked. It also opens for
   one finger held on bare wallpaper for 600 ms (`desktop_hold_start`, a calloop timer; the hold ends on lift, on a
   move of 10 points or more (`moved_away`, max-norm, as the title bar's drag does) and on any other finger or touch
-  cancel). Entries: Open files, Terminal, Run a command, Displays, Settings (only when `zohara-settings` is on the
-  PATH; `on_path` is now `pub(crate)`), Lock. Each runs the shortcut's `Action` through `act` (Settings spawns the
+  cancel). Entries: Open files, Terminal, Run a command, Overview, Change wallpaper, Displays, Keyboard shortcuts,
+  Settings (only when `zohara-settings` is on the PATH; `on_path` is now `pub(crate)`), Lock. Each runs the shortcut's `Action` through `act` (Settings spawns the
   program). Same rows and size as the window menu (`draw_rows` from the switcher; `placed`, `row_at`, `step` are
   `pub(super)` in `menu.rs`).
 - Input: the menu takes the pointer's and fingers' presses on it (rows chosen on release, as the window menu does);
@@ -2248,7 +2502,8 @@ NOT TESTED / NOT DONE:
   finger hold, Terminal opening foot, a right click on a window's body opening no desktop menu, the eye (the field
   changes while held, and the dots return), a capture while locked failing, and the password of test 21 unlocking.
 - NOT PROVEN: the
-  Settings entry (it shows in the VM, but is not clicked); Displays and Run; a second screen; a real touch screen; the eye on a
+  Settings entry (it shows in the VM, but is not clicked); Displays and Run; Overview, Change wallpaper and Keyboard
+  shortcuts (added later; VM test 160 clicks the last three and passes); a second screen; a real touch screen; the eye on a
   screen that is turned or scaled other than 1; the 10 s limit on a screen (its state is unit tested only); the eye
   when the screens go off (wired, not tried); the lock's Escape hiding the eye in a VM.
 - Known doubt: an outside press with the menu open is consumed (`button_at_pointer` returns before the pointer sees
@@ -2320,7 +2575,8 @@ NOT TESTED / NOT DONE:
   the lock's timing `dim::phase`; both pure.
 - Lock: only when the screens went off by idle time (`idle.screens_off`; a program or a shut lid does not arm it). One
   `start_locker()` per idle period (`idle.locked_this_period`, cleared by any input). It never calls
-  `lock_without_program()`: if no lock program starts, the session stays unlocked.
+  `lock_without_program()`: if no lock program starts, the session stays unlocked. A session in a window on another
+  desktop does not lock by itself: that desktop does.
 - Software light: `control` request `screen-dim up`, `screen-dim down` or `screen-dim N` (N from 20 to 100; a step is
   10, clamped to 20..100). Anything else is refused. Starts at 100 and is never saved. The cover is
   `1 - (1 - idle) * (1 - (100 - N) / 100)`, so it applies on the lock screen too.
@@ -2565,6 +2821,15 @@ NOT TESTED / NOT DONE:
 - `[appearance] animation_speed = 1.0` (0.25 to 4; 2 is twice as fast) divides the time of the compositor's movements
   (windows, desktops, menus). It does not change programs' own animations or fixed effects (bell flash, pointer finder,
   dimming).
+- `[appearance] open_animation`, `close_animation` and `minimise_animation`: `"rise"` (the usual), `"drop"`, `"from-left"`,
+  `"from-right"`, `"fade"` or `"none"`; `minimise_animation` is `"to-button"` when absent (to its taskbar button and back). Menus
+  and panels open the way windows do. A window minimised another way comes back the way windows open, with `"none"` at once.
+  Maximising and the slide between desktops are not changed by them.
+- `[appearance] dim_strength` (0.1 to 0.9, 0.4 when absent) is how dark the windows dimmed by `dim_inactive` and `dim_parent`
+  are; `[power] dim_strength` (0.5) is the same for the dim before the screens go off.
+- `[mouse] pointer_theme = "NAME"` is a folder of the icon folders with `cursors` in it; a path is refused. Programs started
+  afterwards get it as `XCURSOR_THEME`; those already open keep theirs, except for the shapes the compositor draws.
+- `[windows] drag_snap`: `"all"`, `"sides"` (the top edge does nothing) or `"off"`. Keys and the snap layouts stay.
 - With animations off (`animations = false`, the Accessibility page, the `animations off` request) the shell also sets
   `org.gnome.desktop.interface enable-animations` to false, and back to true only if it was the one that switched it off
   (`crates/shell-parts/src/motion.rs`, noted in `~/.local/state/zohara/motion.shell`; the text size's one-second timer).
