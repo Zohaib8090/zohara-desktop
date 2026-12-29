@@ -10,6 +10,7 @@
 //! | `shadow`     | the shadow round a window's frame               | yes                        |
 //! | `wallpaper`  | the picture behind everything                   | **no**: screen pixels      |
 
+mod cube;
 pub mod closing;
 mod count;
 mod desktop;
@@ -67,6 +68,8 @@ smithay::backend::renderer::element::render_elements! {
     StretchedShadow=RescaleRenderElement<shadow::Shadow>,
     // the whole screen drawn through a colour filter (`filter`)
     Filtered=filter::Filtered<R>,
+    // a side of the desktop cube (`cube`)
+    Face=cube::Face<R>,
     // the parts above, drawn larger by the magnifier (`magnify`, `zoom`)
     ZoomPicture=zoom::Zoomed<MemoryRenderBufferRenderElement<R>>,
     ZoomIcon=zoom::Zoomed<TextureRenderElement<R::TextureId>>,
@@ -279,6 +282,10 @@ where
     // locked: the lock program and nothing else
     if state.lock.locked {
         lock::draw(renderer, state, &screen, &mut out);
+        return (out, pointer);
+    }
+    // while the cube turns, nothing of the desktop is drawn flat
+    if state.overview.is_none() && cube::draw(renderer, state, &screen, &mut out) {
         return (out, pointer);
     }
     // a full-screen window covers the desktop and the wallpaper; the open overview is drawn over it, with the desktop
