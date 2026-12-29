@@ -56,7 +56,7 @@ try:
     shot('1040-desktops-six')
     # the plus adds a seventh desktop
     mark = len(journal())
-    x, y = centre((d[5][0] + d[5][2] + 8, d[5][1], d[5][2], d[5][3]))
+    x, y = centre((d[5][0], d[5][1] + d[5][3] + 8, d[5][2], d[5][3]))
     press(x, y)
     nap(1.5)
     check("the plus adds a desktop", any('desktop added, 7 in all' in l for l in journal()[mark:]), journal()[mark:][-4:])

@@ -236,11 +236,10 @@ GLib.MainLoop().run()
     vm.move(132, 776)
     check("its own player gives pause and next, and no previous", seen('thumbs:media Pause Next', mark, 6), events()[mark:][-6:])
     nap(2); shot('1090-media')
-    mx, my, mw, mh = box('1089-rest', '1090-media', '400x452+0+300')
-    # two buttons side by side, in the middle of the card's bottom
-    vm.move(mx + mw // 2, my + mh // 2); nap(0.5)
-    vm.click(mx + mw // 2 + 22, my + mh - 24); nap(2)
-    check("Next reaches the player", 'Next' in sh('cat /tmp/wmtest/mpris.log'), ((mx, my, mw, mh), sh('cat /tmp/wmtest/mpris.log')))
+    # the two buttons are in the middle of the card's foot: read from 1090-media.png
+    vm.move(272, 650); nap(0.5)
+    vm.click(291, 731); nap(2)
+    check("Next reaches the player", 'Next' in sh('cat /tmp/wmtest/mpris.log'), sh('cat /tmp/wmtest/mpris.log'))
     vm.move(640, 300); nap(2)
 
     mark = take('print')

@@ -6,12 +6,12 @@
 # through: the screenshot is kept), and leaving lets go (`thumbs:unpeek`). Moving the pointer away closes the card
 # (`thumbs:closed`), and after that no more pictures are logged. A minimised or other-desktop window is not tested here.
 # The test cannot read the picture's content: look at 990-card.png, it must show ONE alone, with nothing of TWO in it.
-# The places were read from 990-card.png: ONE above TWO, both of the same program. A window that a rule keeps out of
+# The places were read from 990-card.png: ONE left of TWO, both of the same program. A window that a rule keeps out of
 # captures must have no picture in the card.
 # ONE's button is where tests 29, 53 and 78 click it; TWO is in use when the test starts.
 BUTTON = (132, 776)
-CARD_PICTURE = (132, 700)
-PICTURE_ONE = (130, 500)
+CARD_PICTURE = (156, 660)
+PICTURE_ONE = (156, 660)
 events = lambda: sh('cat /tmp/wmtest/events.log').split()
 in_use = lambda n: state(n).get('active') is True
 def hover(x, y):
