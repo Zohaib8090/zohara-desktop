@@ -10,6 +10,7 @@ pub mod icons;
 mod keyboard_layout;
 pub mod launch;
 pub mod launcher_bus;
+mod more_parts;
 pub mod motion;
 pub mod start_menu;
 mod status;
@@ -183,6 +184,11 @@ pub fn build_part_with_context(spec: &PartSpec, ctx: &PartContext) -> Widget {
         PartSpec::Network { .. } => status::build(status::Shown::network(), ctx),
         PartSpec::Battery { .. } => status::build(status::Shown::battery(), ctx),
         PartSpec::Dock { apps, .. } => build_dock(apps, ctx),
+        PartSpec::WindowTitle { max_chars } => more_parts::window_title(*max_chars, ctx),
+        PartSpec::Search { placeholder } => more_parts::search(placeholder.as_deref(), ctx),
+        PartSpec::Media { .. } => more_parts::now_playing(ctx),
+        PartSpec::Calendar { show_week_numbers } => more_parts::date(*show_week_numbers, ctx),
+        PartSpec::SystemMonitor { show_cpu, show_memory } => more_parts::system_monitor(*show_cpu, *show_memory, ctx),
         // All other parts get a compact placeholder so the bar stays usable.
         _ => build_generic_placeholder(part_type_name(spec), ctx.vertical),
     };
