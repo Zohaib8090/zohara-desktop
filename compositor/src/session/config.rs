@@ -1391,6 +1391,17 @@ pub struct Desktops {
     pub dynamic: bool,
     /// How a change of desktop looks: "slide" or "cube".
     pub switch_style: SwitchStyle,
+    /// Where the overview shows the desktops: "side" (down the left) or "top".
+    pub overview_strip: StripAt,
+}
+
+/// `[desktops] overview_strip`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StripAt {
+    #[default]
+    Side,
+    Top,
 }
 
 /// `[desktops] switch_style`.
@@ -1404,7 +1415,7 @@ pub enum SwitchStyle {
 
 impl Default for Desktops {
     fn default() -> Self {
-        Self { count: crate::desktops::DEFAULT, names: Vec::new(), dynamic: false, switch_style: SwitchStyle::Slide }
+        Self { count: crate::desktops::DEFAULT, names: Vec::new(), dynamic: false, switch_style: SwitchStyle::Slide, overview_strip: StripAt::Side }
     }
 }
 
