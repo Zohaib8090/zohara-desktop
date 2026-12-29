@@ -354,7 +354,48 @@ fn clock_text(time: &str, vertical: bool) -> String {
     }
 }
 
-/// Launcher button: a button that toggles the Start menu. Shows the preset's icon, else a grid sign.
+/// The Zohara mark, `size` points square: four rounded tiles stood on a corner, one of them teal. The other three take
+/// the colour of the bar's text, so that it is read on a light bar as on a dark one.
+fn zohara_mark(size: i32) -> gtk4::DrawingArea {
+    let area = gtk4::DrawingArea::new();
+    area.add_css_class("zohara-mark");
+    area.set_content_width(size);
+    area.set_content_height(size);
+    area.set_halign(gtk4::Align::Center);
+    area.set_valign(gtk4::Align::Center);
+    area.set_draw_func(|area, cr, width, height| {
+        // the tiles reach 243 units from corner to corner once turned
+        let by = f64::from(width.min(height)) / 250.0;
+        cr.translate(f64::from(width) / 2.0, f64::from(height) / 2.0);
+        cr.scale(by, by);
+        cr.rotate(std::f64::consts::FRAC_PI_4);
+        let ink = area.color();
+        let (r, g, b) = (f64::from(ink.red()), f64::from(ink.green()), f64::from(ink.blue()));
+        let tiles = [(-86.0, -86.0, 1.0), (8.0, -86.0, 0.55), (-86.0, 8.0, 0.55), (8.0, 8.0, 0.0)];
+        for (x, y, alpha) in tiles {
+            rounded_square(cr, x, y, 78.0, 14.0);
+            if alpha > 0.0 {
+                cr.set_source_rgba(r, g, b, alpha);
+            } else {
+                cr.set_source_rgb(95.0 / 255.0, 212.0 / 255.0, 212.0 / 255.0);
+            }
+            let _ = cr.fill();
+        }
+    });
+    area
+}
+
+fn rounded_square(cr: &gtk4::cairo::Context, x: f64, y: f64, side: f64, radius: f64) {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    cr.new_sub_path();
+    cr.arc(x + side - radius, y + radius, radius, -FRAC_PI_2, 0.0);
+    cr.arc(x + side - radius, y + side - radius, radius, 0.0, FRAC_PI_2);
+    cr.arc(x + radius, y + side - radius, radius, FRAC_PI_2, PI);
+    cr.arc(x + radius, y + radius, radius, PI, PI + FRAC_PI_2);
+    cr.close_path();
+}
+
+/// Launcher button: a button that toggles the Start menu. Shows the preset's icon, else the Zohara mark.
 fn build_launcher_button(icon: Option<&str>, ctx: &PartContext) -> Widget {
     let btn = gtk4::Button::new();
     match icon {
@@ -365,8 +406,7 @@ fn build_launcher_button(icon: Option<&str>, ctx: &PartContext) -> Widget {
                 ctx.icon("launcher-button", ICON),
             )));
         }
-        // a sign made of text: its size follows the icon size through the bar's style
-        _ => btn.set_label("⊞"),
+        _ => btn.set_child(Some(&zohara_mark(ctx.icon("launcher-button", ICON)))),
     }
     btn.add_css_class("zohara-launcher-btn");
     if let Some(cb) = ctx.on_launcher_click.clone() {

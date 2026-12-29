@@ -644,7 +644,7 @@ fn bar_css(look: &LookConfig, bars: &[BarConfig]) -> String {
                 ));
             }
         }
-        // the start button without a picture is a sign made of text: its size is its icon size
+        // a start button that is text takes its icon size as the size of the text
         if let Some(icon) = sizes.of("launcher-button").icon {
             let icon = i32::from(icon).min(room(bar));
             css.push_str(&format!(
