@@ -1,8 +1,9 @@
 //! The menu of the empty desktop: a right click pressed and let go on bare wallpaper, or one finger held there without
 //! moving 10 points or more for 600 ms. It is drawn with the rows of the window switcher (`draw_rows`) in the window
-//! menu's size, and its entries are the usual shortcuts: files, terminal, run, displays, settings (only when installed)
-//! and lock. It takes no grab: while it is open no program has the pointer (`surface_under`). A press outside it
-//! closes it and does nothing else. It never opens while the screen is locked.
+//! menu's size, and its entries are the usual shortcuts: files, terminal, run, overview, the wallpaper window,
+//! displays, the list of the shortcuts, settings (only when installed) and lock. It takes no grab: while it is open no
+//! program has the pointer (`surface_under`). A press outside it closes it and does nothing else. It never opens while
+//! the screen is locked.
 
 use std::{cell::RefCell, time::Duration};
 
@@ -36,7 +37,10 @@ pub enum Entry {
     Files,
     Terminal,
     Run,
+    Overview,
+    Wallpaper,
     Displays,
+    Shortcuts,
     Settings,
     Lock,
 }
@@ -47,7 +51,10 @@ impl Entry {
             Self::Files => "Open files",
             Self::Terminal => "Terminal",
             Self::Run => "Run a command",
+            Self::Overview => "Overview",
+            Self::Wallpaper => "Change wallpaper",
             Self::Displays => "Displays",
+            Self::Shortcuts => "Keyboard shortcuts",
             Self::Settings => "Settings",
             Self::Lock => "Lock",
         }
@@ -59,7 +66,10 @@ impl Entry {
             Self::Files => Action::Files,
             Self::Terminal => Action::Terminal,
             Self::Run => Action::Run,
+            Self::Overview => Action::Overview,
+            Self::Wallpaper => Action::Wallpaper,
             Self::Displays => Action::Displays,
+            Self::Shortcuts => Action::Shortcuts,
             Self::Lock => Action::Lock,
             Self::Settings => return None,
         })
@@ -68,7 +78,7 @@ impl Entry {
 
 /// The entries, top to bottom. Settings is there only when it is installed.
 pub fn entries(settings_installed: bool) -> Vec<Entry> {
-    let mut list = vec![Entry::Files, Entry::Terminal, Entry::Run, Entry::Displays];
+    let mut list = vec![Entry::Files, Entry::Terminal, Entry::Run, Entry::Overview, Entry::Wallpaper, Entry::Displays, Entry::Shortcuts];
     if settings_installed {
         list.push(Entry::Settings);
     }
@@ -284,7 +294,8 @@ mod tests {
     #[test]
     fn settings_is_an_entry_only_when_installed() {
         let without = entries(false);
-        assert_eq!(without, [Entry::Files, Entry::Terminal, Entry::Run, Entry::Displays, Entry::Lock]);
+        use Entry::*;
+        assert_eq!(without, [Files, Terminal, Run, Overview, Wallpaper, Displays, Shortcuts, Lock]);
         let with = entries(true);
         assert_eq!(with.len(), without.len() + 1);
         assert_eq!(with[with.len() - 2..], [Entry::Settings, Entry::Lock]);
@@ -296,6 +307,9 @@ mod tests {
         assert!(Entry::Settings.action().is_none());
         assert!(matches!(Entry::Lock.action(), Some(Action::Lock)));
         assert!(matches!(Entry::Displays.action(), Some(Action::Displays)));
+        assert!(matches!(Entry::Overview.action(), Some(Action::Overview)));
+        assert!(matches!(Entry::Wallpaper.action(), Some(Action::Wallpaper)));
+        assert!(matches!(Entry::Shortcuts.action(), Some(Action::Shortcuts)));
     }
 
     #[test]

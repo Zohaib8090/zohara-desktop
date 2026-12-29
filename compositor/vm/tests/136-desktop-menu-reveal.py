@@ -3,13 +3,13 @@
 # Capture is opened to the test's own `grim` (without it no ordinary program may read the screen, test 14); locked, it must
 # still fail.
 # The desktop menu (`[windows] desktop_menu`, on by default) and the lock screen's eye (`[lock] reveal = true`).
-# Desktop: a right click released on bare wallpaper opens a menu of six rows (Open files, Terminal, Run a command,
-# Displays, Settings, Lock); Terminal opens foot; one finger held on the wallpaper does the same; a right click on a window's body
+# Desktop: a right click released on bare wallpaper opens a menu (Open files, Terminal, Run a command, Overview, Change
+# wallpaper, Displays, Keyboard shortcuts, Settings when installed, Lock); Terminal opens foot; one finger held on the wallpaper does the same; a right click on a window's body
 # opens no desktop menu.
 # Lock: the eye shows only once something is typed; held on the eye, the characters show (the field changes); letting go
 # shows the dots again; a screen capture while locked fails and writes no file; the password of test 21 still unlocks.
 # Positions are for a 1280 by 800 screen at scale 1: the menu opens at its click with 6 points above its first row, rows 32
-# points high, so Terminal's row is at y 555 for a click at (1000, 500) (low enough to fit with all six rows); the lock's
+# points high, so Terminal's row is at y 555 for a click at (1000, 500) (low enough to fit with all nine rows); the lock's
 # field is x 470 to 810, y 475 to 527 and its eye is the right-hand 52 points of it, centred at (780, 501).
 # NOT TESTED: the Settings entry (not installed in the VM), Displays and Run (they open their own panels), a second screen,
 # a real touch screen (a finger only through finger.py), the eye going out when the screens go off (not wired, see
