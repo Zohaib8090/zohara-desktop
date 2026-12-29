@@ -79,5 +79,5 @@ try:
     check("no panic", errs.strip() == '', errs)
 finally:
     sh(f'rm -f {BOOST} /tmp/ap.conf; sudo nmcli connection delete ZoharaDetail; sudo pkill -f "[w]pa_supplicant -B -i wlan0"; '
-       'sudo pkill -f "[d]nsmasq --port=0"; true')
+       'sudo pkill -f "[d]nsmasq --port=0"; sudo modprobe -r mac80211_hwsim; true')
     sh(RT + 'wpctl set-volume @DEFAULT_AUDIO_SINK@ 50%')
