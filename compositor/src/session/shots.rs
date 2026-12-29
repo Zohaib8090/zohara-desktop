@@ -29,6 +29,8 @@ use crate::state::State;
 /// first: `wl-copy` stays running. What happened is written to standard output, words ending in a zero byte each, which
 /// the compositor alone reads and passes on to the shell (`report_line`): no other program can make the shell's card.
 /// Everything else comes in variables: `ZOHARA_DIR`, `ZOHARA_FALLBACK`, `ZOHARA_NOTE`, `ZOHARA_COPY`, `ZOHARA_CARD`.
+/// Every program is named by its whole path: the script holds the connection that may read the screen, and the PATH
+/// often starts with a folder any program of the person can write to.
 const SCRIPT: &str = r#"exec 3<&0 0</dev/null
 report() {
     printf '%s\0' "$@"
@@ -36,7 +38,7 @@ report() {
     exec >/dev/null
 }
 usable() {
-    mkdir -p -- "$1" 3<&- && [ -d "$1" ] && [ -w "$1" ]
+    /usr/bin/mkdir -p -- "$1" 3<&- && [ -d "$1" ] && [ -w "$1" ]
 }
 d=$ZOHARA_DIR
 note=$ZOHARA_NOTE
@@ -49,7 +51,7 @@ if ! usable "$d"; then
     report failed "The folder $d cannot be made or written to."
     exit 1
 fi
-n="Screenshot $(date '+%Y-%m-%d %H-%M-%S' 3<&-)"
+n="Screenshot $(/usr/bin/date '+%Y-%m-%d %H-%M-%S' 3<&-)"
 f="$d/$n.png"
 i=2
 # the name is taken at once, and only when nothing has it: not a picture of the same second, not a link
@@ -63,18 +65,18 @@ until [ ! -e "$f" ] && [ ! -L "$f" ] && (: >"$f") 2>/dev/null; do
     i=$((i + 1))
 done
 set +C
-if ! why=$(WAYLAND_SOCKET=3 grim "$@" "$f" 2>&1) || [ ! -s "$f" ]; then
+if ! why=$(WAYLAND_SOCKET=3 /usr/bin/grim "$@" "$f" 2>&1) || [ ! -s "$f" ]; then
     printf 'screenshot: %s\n' "$why" >&2
     # a half written file is not a picture
-    rm -f -- "$f" 3<&-
+    /usr/bin/rm -f -- "$f" 3<&-
     report failed "${why:-Nothing was written.}"
     exit 1
 fi
 exec 3<&-
 # which file was written: the card's buttons leave any other alone
-report saved "$ZOHARA_CARD" "$f" "$note" "$(stat -c '%d %i %s %Y' -- "$f")"
-if [ "$ZOHARA_COPY" = 1 ] && command -v wl-copy >/dev/null; then
-    WAYLAND_DISPLAY="$ZOHARA_DISPLAY" exec wl-copy --type image/png < "$f"
+report saved "$ZOHARA_CARD" "$f" "$note" "$(/usr/bin/stat -c '%d %i %s %Y' -- "$f")"
+if [ "$ZOHARA_COPY" = 1 ] && [ -x /usr/bin/wl-copy ]; then
+    WAYLAND_DISPLAY="$ZOHARA_DISPLAY" exec /usr/bin/wl-copy --type image/png < "$f"
 fi"#;
 
 /// The layer-shell name of the shell's card and count (`shell-model/src/screenshot.rs`: the same there): they are not in
@@ -83,8 +85,17 @@ const CARD: &str = "zohara-screenshot";
 /// The layer-shell name of the administrator password dialog (`shell-surface/src/admin.rs`: the same there): a password
 /// is never in a picture.
 pub(crate) const ADMIN: &str = "zohara-admin";
+/// The layer-shell name of the picker for screen sharing (`shell-model/src/share.rs`: the same there): it shows small
+/// pictures of every window.
+pub(crate) const SHARE: &str = "zohara-share";
+/// The layer-shell name of the small Stop sign shown while the taskbar's own cannot be seen (`shell-surface`: the same
+/// there): the people who watch a share need not see it.
+pub(crate) const SHARING: &str = "zohara-sharing";
+/// The layer-shell name of the card after a recording (`shell-model/src/record.rs`: the same there): it may show over a
+/// recording that runs.
+const RECORDING_CARD: &str = "zohara-recorded";
 /// The shell's surfaces that are left out of pictures.
-const LEFT_OUT: [&str; 2] = [CARD, ADMIN];
+const LEFT_OUT: [&str; 5] = [CARD, ADMIN, SHARE, SHARING, RECORDING_CARD];
 
 /// Whether a shell surface is left out of pictures: only one of the shell we started, while it runs. Any program can
 /// give its surface that name, and must not be able to keep a window out of the person's pictures with it.
@@ -161,7 +172,7 @@ fn geometry(r: Rectangle<i32, Logical>) -> String {
 }
 
 /// The value of `XDG_<name>_DIR` in the text of `user-dirs.dirs`: a whole path, or one under `$HOME`.
-fn user_dir(dirs: &str, variable: &str, home: &Path) -> Option<PathBuf> {
+pub(crate) fn user_dir(dirs: &str, variable: &str, home: &Path) -> Option<PathBuf> {
     let value = dirs.lines().rev().find_map(|line| {
         let (name, value) = line.trim().split_once('=')?;
         (name.trim() == variable).then(|| value.trim().trim_matches('"'))
@@ -204,7 +215,7 @@ pub fn folder(setting: &str, home: &Path, dirs: &str) -> Option<PathBuf> {
     Path::new(setting).is_absolute().then(|| PathBuf::from(setting))
 }
 
-fn user_dirs_text(home: &Path) -> String {
+pub(crate) fn user_dirs_text(home: &Path) -> String {
     let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config"));
     let file = config.join("user-dirs.dirs");
     // a settings file, not a stream: nothing else is read
@@ -221,7 +232,8 @@ impl State {
         let own = std::env::var("ZOHARA_SCREENSHOT").ok();
         let mut words = own.as_deref().unwrap_or_default().split_whitespace();
         if let Some(program) = words.next() {
-            let mut c = Command::new(program);
+            // a bare name comes from the system's folders; a name none of them has starts nothing
+            let mut c = Command::new(crate::programs::find(program).unwrap_or_else(|| Path::new("/nonexistent").join(program)));
             c.args(words);
             // a program of one's own finds what was chosen in these
             c.env("ZOHARA_POINTER", if pointer { "1" } else { "0" });
@@ -246,8 +258,9 @@ impl State {
             None => "The screenshot folder in the settings is not a folder, so the usual one was used.",
         };
         let flag = |on: bool| if on { "1" } else { "0" };
-        let mut c = Command::new("sh");
-        c.arg("-c").arg(SCRIPT).arg("sh").args(shot.args(pointer)).stdout(Stdio::piped());
+        // `-p`: nothing in the environment adds to what the script runs (`BASH_ENV`, exported functions)
+        let mut c = Command::new("/usr/bin/sh");
+        c.arg("-p").arg("-c").arg(SCRIPT).arg("sh").args(shot.args(pointer)).stdout(Stdio::piped());
         c.env("ZOHARA_DISPLAY", &self.socket_name)
             .env("ZOHARA_DIR", chosen.as_ref().unwrap_or(&usual))
             .env("ZOHARA_FALLBACK", &usual)
@@ -264,10 +277,10 @@ impl State {
     }
 
     /// Sends the running shell a line. Sent by this process itself: the shell takes a report of a picture from nobody
-    /// else. Never waits for a shell that does not read.
-    pub(crate) fn tell_shell(&self, line: &[u8]) {
-        let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else { return };
-        let Some(display) = Path::new(&self.socket_name).file_name() else { return };
+    /// else. Never waits for a shell that does not read. False when it was not sent.
+    pub(crate) fn tell_shell(&self, line: &[u8]) -> bool {
+        let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else { return false };
+        let Some(display) = Path::new(&self.socket_name).file_name() else { return false };
         let mut name = std::ffi::OsString::from("zohara-shell-");
         name.push(display);
         name.push(".sock");
@@ -275,9 +288,10 @@ impl State {
             socket.set_nonblocking(true)?;
             socket.send_to(line, Path::new(&runtime).join(name))
         });
-        if let Err(e) = sent {
-            eprintln!("zohara-session: the shell was not told of a screenshot: {e}");
+        if let Err(e) = &sent {
+            eprintln!("zohara-session: the shell was not told: {e}");
         }
+        sent.is_ok()
     }
 
     /// Reads what the screenshot script says, and passes it on when it has said all.
@@ -415,6 +429,7 @@ mod tests {
         assert!(!left_out(CARD, Some(8), None), "no shell of our own, or it has stopped: nothing is left out");
         assert!(!left_out(CARD, None, None));
         assert!(left_out(ADMIN, Some(7), Some(7)), "the administrator dialog is left out too");
+        assert!(left_out(SHARE, Some(7), Some(7)), "the picker for screen sharing is left out too");
         assert!(!left_out(ADMIN, Some(8), Some(7)), "another program that took the dialog's name");
         assert!(!left_out("zohara-notifications", Some(7), Some(7)));
         assert!(!left_out("zohara-notifications", Some(7), Some(7)));
@@ -451,15 +466,30 @@ mod tests {
     fn the_script_gives_the_private_connection_to_grim_alone() {
         // every program the script starts before the connection is closed has it closed for itself
         let before = SCRIPT.split("\nexec 3<&-\n").next().unwrap();
-        for line in before.lines().filter(|l| ["mkdir ", "date ", "rm -f"].iter().any(|p| l.contains(p))) {
+        for line in before.lines().filter(|l| ["mkdir ", "date ", "/rm -f"].iter().any(|p| l.contains(p))) {
             assert!(line.contains("3<&-"), "{line}");
         }
         assert_eq!(SCRIPT.matches("WAYLAND_SOCKET=3").count(), 1);
     }
 
+    #[test]
+    fn every_program_of_the_script_is_named_by_its_whole_path() {
+        for program in ["grim", "mkdir", "date", "rm", "stat", "wl-copy"] {
+            for (at, _) in SCRIPT.match_indices(&format!("{program} ")) {
+                let before = &SCRIPT[..at];
+                // the word in the middle of another, or in a message, is not a program that is run
+                let word = before.chars().next_back().is_none_or(|c| !c.is_alphanumeric() && c != '-' && c != '_');
+                assert!(!word || before.ends_with("/usr/bin/"), "{program} is run by name: {}", &SCRIPT[at.saturating_sub(40)..at + 20]);
+            }
+            assert!(SCRIPT.contains(&format!("/usr/bin/{program} ")), "{program}");
+        }
+    }
+
     /// The script with `grim` and `date` played by shell functions: the words it answers.
     fn run(dir: &Path, grim: &str) -> Vec<String> {
-        let fake = format!("date() {{ echo '2026-01-02 03-04-05'; }}\ngrim() {{ for f; do :; done; {grim}; }}\n{SCRIPT}");
+        // the whole paths are taken off here alone, so that the functions stand in
+        let script = SCRIPT.replace("/usr/bin/grim", "grim").replace("/usr/bin/date", "date");
+        let fake = format!("date() {{ echo '2026-01-02 03-04-05'; }}\ngrim() {{ for f; do :; done; {grim}; }}\n{script}");
         let out = Command::new("sh")
             .args(["-c", &fake, "sh"])
             .env("ZOHARA_DIR", dir)

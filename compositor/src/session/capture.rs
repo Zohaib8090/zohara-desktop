@@ -1,6 +1,6 @@
 //! Screenshots (`ext-image-copy-capture`). Only programs the compositor itself starts for this (the Print Screen key)
 //! may read the screen: they get a private connection. `ZOHARA_ALLOW_CAPTURE=1` opens it to every program, for testing
-//! or for a screen-sharing portal the person chose to run.
+//! or for a screen-sharing portal the person chose to run. Screen sharing itself is in `share.rs`.
 
 use std::{os::fd::OwnedFd, os::unix::net::UnixStream, process::Stdio, sync::{Arc, atomic::Ordering}, time::{Duration, Instant}};
 
@@ -44,7 +44,7 @@ pub struct Wanted {
 }
 
 /// The identifier (`ext-foreign-toplevel-list`) of the window a capture source was made for, kept in the source.
-struct Ident(String);
+pub struct Ident(pub String);
 
 pub struct Capture {
     sources: OutputCaptureSourceState,
@@ -64,10 +64,16 @@ impl Capture {
     }
 }
 
+/// Who may be given pictures through Smithay's own protocol objects: not the screen sharing program, which is spoken to
+/// through `sharer_capture.rs` and would otherwise see two of them.
+fn may_copy(client: &Client) -> bool {
+    may_capture_window(client) && !crate::sharer_capture::is_sharer(client)
+}
+
 fn may_capture(client: &Client) -> bool {
     crate::x11::may_use(client)
         && (std::env::var_os("ZOHARA_ALLOW_CAPTURE").is_some_and(|v| v == "1")
-            || client.get_data::<ClientState>().is_some_and(|c| c.privileged))
+            || client.get_data::<ClientState>().is_some_and(|c| c.privileged || c.sharer))
 }
 
 /// Windows' pictures (thumbnails) go to the shell, and to the programs that may read the screen anyway. Never to anything
@@ -79,11 +85,12 @@ fn may_capture_window(client: &Client) -> bool {
 
 impl Capture {
     pub fn new(dh: &DisplayHandle) -> Self {
+        crate::sharer_capture::advertise(dh);
         Self {
             sources: OutputCaptureSourceState::new_with_filter::<State, _>(dh, may_capture),
             toplevels: ToplevelCaptureSourceState::new_with_filter::<State, _>(dh, may_capture_window),
             // the shell needs the copy manager too; with no screen source it can copy nothing but windows
-            copy: ImageCopyCaptureState::new_with_filter::<State, _>(dh, may_capture_window),
+            copy: ImageCopyCaptureState::new_with_filter::<State, _>(dh, may_copy),
             sessions: Vec::new(),
             wanted: Vec::new(),
             recent: Vec::new(),
@@ -248,6 +255,10 @@ impl State {
         let command = std::env::var("ZOHARA_SCREEN_PROGRAM").unwrap_or_default();
         let mut words = command.split_whitespace();
         let Some(program) = words.next() else { return };
+        let Some(program) = crate::programs::find(program) else {
+            eprintln!("zohara-session: no screen program: {program} is not in the system's folders (give a whole path)");
+            return;
+        };
         let mut command = std::process::Command::new(program);
         command.args(words);
         self.spawn_on_own_connection(command, ClientState { screen_program: true, ..Default::default() }, false, "start the screen program");
@@ -265,11 +276,25 @@ impl State {
     /// command does that itself.
     pub fn spawn_on_own_connection(
         &mut self,
-        mut command: std::process::Command,
+        command: std::process::Command,
         data: ClientState,
         names_socket: bool,
         job: &str,
     ) -> Option<std::process::ChildStdout> {
+        let mut child = self.start_on_own_connection(command, data, names_socket, job)?;
+        let said = child.stdout.take();
+        self.children.push(child);
+        said
+    }
+
+    /// The same, for a program that is looked after: the caller keeps it.
+    pub fn start_on_own_connection(
+        &mut self,
+        mut command: std::process::Command,
+        data: ClientState,
+        names_socket: bool,
+        job: &str,
+    ) -> Option<std::process::Child> {
         let (ours, theirs) = match UnixStream::pair() {
             Ok(pair) => pair,
             Err(e) => {
@@ -284,14 +309,10 @@ impl State {
         if !names_socket {
             command.env("WAYLAND_SOCKET", "0");
         }
-        command.env("XCURSOR_SIZE", self.cursors.borrow().size().to_string());
+        command.envs(self.cursors.borrow().env());
         let started = command.stdin(Stdio::from(OwnedFd::from(theirs))).env_remove("WAYLAND_DISPLAY").env_remove("DISPLAY").spawn();
         match started {
-            Ok(mut child) => {
-                let said = child.stdout.take();
-                self.children.push(child);
-                said
-            }
+            Ok(child) => Some(child),
             Err(e) => {
                 eprintln!("zohara-session: could not {job}: {e}");
                 None

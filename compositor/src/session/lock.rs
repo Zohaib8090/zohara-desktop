@@ -136,10 +136,15 @@ impl State {
     pub fn start_locker(&mut self) {
         let command = std::env::var("ZOHARA_LOCK").ok().filter(|c| !c.trim().is_empty()).unwrap_or_else(|| {
             // our own lock screen; swaylock where that is not installed
-            if on_path("zohara-lock") { "zohara-lock".into() } else { "swaylock -c 000000".into() }
+            if crate::programs::find("zohara-lock").is_some() { "zohara-lock".into() } else { "swaylock -c 000000".into() }
         });
         let mut words = command.split_whitespace();
         let Some(program) = words.next() else { return };
+        // the password is typed into it: a bare name comes from the system's folders, never from the PATH
+        let Some(program) = crate::programs::find(program) else {
+            eprintln!("zohara-session: the lock program {program} is not there");
+            return;
+        };
         let mut command = std::process::Command::new(program);
         command.args(words);
         // it gets its own connection and no `WAYLAND_DISPLAY`, but the files of this session are named after the display
