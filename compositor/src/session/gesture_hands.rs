@@ -32,6 +32,15 @@ pub struct Drag {
     beside: Option<usize>,
 }
 
+/// Which two desktops the cube shows and how far it has turned.
+#[derive(Debug, Clone, Copy)]
+pub struct CubeView {
+    pub from: usize,
+    pub to: usize,
+    pub right: bool,
+    pub progress: f64,
+}
+
 /// What a swipe of ours is doing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Doing {
@@ -270,6 +279,11 @@ impl State {
             return;
         }
         let since = std::time::Instant::now();
+        if self.cubes() {
+            // the face that was coming turns away again
+            self.cube = Some(crate::cube::Turn { from: drag.beside.unwrap_or(usize::MAX), right: drag.share > 0.0, since, start: 1.0 - drag.share.abs().min(1.0) });
+            return;
+        }
         let points = |width: i32, share: f64| (f64::from(width) * share).round() as i32;
         for window in self.space.elements().filter(|w| !windows::is_sticky(w) && !windows::is_still(w)) {
             let Some(screen) = self.screen_of(window) else { continue };
@@ -291,9 +305,39 @@ impl State {
         there.map(|w| (w.clone(), self.place_of(w))).collect()
     }
 
+    pub fn cubes(&self) -> bool {
+        self.config.desktops.switch_style == crate::config::SwitchStyle::Cube && self.animations_on()
+    }
+
+    /// The cube to draw now: under the fingers of a swipe, or turning by itself.
+    pub fn cube_view(&self) -> Option<CubeView> {
+        if !self.cubes() || self.lock.locked {
+            return None;
+        }
+        if let Some(drag) = self.gesture.drag.filter(|d| d.share != 0.0) {
+            // the desktop pushed to the left lets the next one in from the right
+            return Some(CubeView { from: self.desktop, to: drag.beside.unwrap_or(usize::MAX), right: drag.share < 0.0, progress: drag.share.abs().min(1.0) });
+        }
+        let turn = self.cube?;
+        let progress = turn.progress(crate::animation::duration())?;
+        Some(CubeView { from: turn.from, to: self.desktop, right: turn.right, progress })
+    }
+
+    /// The windows of a desktop on the screen `area`, shown or not, the front one first, with their places. A desktop past
+    /// the last one has none.
+    pub fn windows_on_face(&self, desktop: usize, area: Rectangle<i32, Logical>) -> Vec<(Window, Point<i32, Logical>)> {
+        let mut there: Vec<(Window, Point<i32, Logical>)> = if desktop == self.desktop {
+            self.space.elements().rev().filter_map(|w| self.space.element_location(w).map(|at| (w.clone(), at))).collect()
+        } else {
+            self.on_desktop(Some(desktop))
+        };
+        there.retain(|(w, _)| self.screen_of(w) == Some(area));
+        there
+    }
+
     /// For the drawing: the windows of the desktop beside that belong on the screen `area`, and how far to the side.
     pub fn dragged_in(&self, area: Rectangle<i32, Logical>) -> Vec<(Window, Point<i32, Logical>, i32)> {
-        let Some(drag) = self.gesture.drag.filter(|_| !self.lock.locked) else { return Vec::new() };
+        let Some(drag) = self.gesture.drag.filter(|_| !self.lock.locked && !self.cubes()) else { return Vec::new() };
         let across = (f64::from(area.size.w) * (drag.share - drag.share.signum())).round() as i32;
         let here = self.on_desktop(drag.beside).into_iter().filter(|(w, _)| self.screen_of(w) == Some(area));
         here.map(|(w, at)| (w, at, across)).collect()
