@@ -1,6 +1,7 @@
 //! After a screenshot: a card in the corner with the picture small and Copy, Open, Show in folder and Delete, and the same
 //! as an entry of the notification list. The card never takes the keyboard (typing goes on in the window in use); by
-//! keyboard the buttons are reached in the list (Super+Shift+N), as every notification's are.
+//! keyboard the buttons are reached in the list (Super+Shift+N), as every notification's are. A finished screen
+//! recording gets the same card, with its first picture and Open, Show in folder and Delete (`shell_model::record`).
 //!
 //! The card is not over the lock, and the compositor leaves it out of pictures (`screenshot::NAMESPACE`).
 
@@ -17,6 +18,7 @@ use gtk4::{
 use gtk4_layer_shell::{Edge as LayerEdge, KeyboardMode, Layer, LayerShell};
 use notifications::{Center, Request};
 use shell_model::preset::{Edge, LookConfig, ThemeMode};
+use shell_model::record::{self, Report as Recorded};
 use shell_model::screenshot::{self as model, Report, Written};
 use shell_services::shot;
 
@@ -27,6 +29,25 @@ const TICK_MS: u32 = 250;
 /// The keys and labels of the buttons, on the card and in the list.
 const ACTIONS: [(&str, &str); 5] =
     [("copy", "Copy"), ("edit", "Edit"), ("open", "Open"), ("folder", "Show in folder"), ("delete", "Delete")];
+
+/// A recording's: there is nothing to copy or to draw on.
+const VIDEO_ACTIONS: [(&str, &str); 3] = [("open", "Open"), ("folder", "Show in folder"), ("delete", "Delete")];
+/// The largest first picture of a recording that is read.
+const MOST_THUMB: u64 = 8 * 1024 * 1024;
+
+/// What a card's file is: a screenshot, or a recording with its first picture in a file of its own.
+#[derive(Clone)]
+enum Kind {
+    Picture,
+    Video(PathBuf),
+}
+
+impl Kind {
+    /// The first word of what is told to the event log.
+    fn word(path: &Path) -> &'static str {
+        if path.extension().is_some_and(|e| e == "mp4") { "recorded" } else { "shot" }
+    }
+}
 
 /// The small picture's pixels, made off the thread that draws.
 struct Small {
@@ -44,6 +65,27 @@ fn read_small(path: &Path, written: &Written) -> Option<Small> {
     }
     let (_, width, height) = Pixbuf::file_info(path)?;
     if !model::may_decode(written.size, width, height) {
+        return None;
+    }
+    let small = Pixbuf::from_file_at_scale(path, model::SMALL.0, model::SMALL.1, true).ok()?;
+    Some(Small {
+        width: small.width(),
+        height: small.height(),
+        stride: small.rowstride(),
+        alpha: small.has_alpha(),
+        pixels: small.read_pixel_bytes().to_vec(),
+    })
+}
+
+/// The first picture of a recording, as the recorder wrote it: a small plain file of this session's own runtime folder.
+fn read_thumb(path: &Path) -> Option<Small> {
+    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if path.parent() != Some(runtime.as_path()) || !meta.is_file() || meta.len() > MOST_THUMB {
+        return None;
+    }
+    let (_, width, height) = Pixbuf::file_info(path)?;
+    if !model::may_decode(meta.len(), width, height) {
         return None;
     }
     let small = Pixbuf::from_file_at_scale(path, model::SMALL.0, model::SMALL.1, true).ok()?;
@@ -102,6 +144,8 @@ pub struct ShotCard {
     turn: Cell<u64>,
     /// The file the card shows now.
     shown: RefCell<Option<PathBuf>>,
+    /// And what it is.
+    kind: RefCell<Kind>,
     /// The count before a delayed picture: its window and the running timer.
     count: ApplicationWindow,
     number: Label,
@@ -144,6 +188,7 @@ impl ShotCard {
             resting: Cell::new(false),
             turn: Cell::new(0),
             shown: RefCell::new(None),
+            kind: RefCell::new(Kind::Picture),
         });
         this.apply(look, bar_edge);
         let over = EventControllerMotion::new();
@@ -261,7 +306,7 @@ impl ShotCard {
                 let file = Some((path.as_path(), *written));
                 let entry = self.list(file, "Screenshot saved", note, !card && !note.is_empty());
                 if card {
-                    self.show("Screenshot saved", note, Some((path, *written, entry)));
+                    self.show("Screenshot saved", note, Some((path, *written, entry, Kind::Picture)));
                 }
             }
             Report::Failed(why) => {
@@ -274,16 +319,48 @@ impl ShotCard {
         }
     }
 
+    /// Acts on what the compositor said of a screen recording.
+    pub fn tell_recorded(self: &Rc<Self>, report: Recorded) {
+        let locked = shell_services::control::locked();
+        let card = record::shows_card(&report, locked, shell_services::system::quiet());
+        match &report {
+            Recorded::Saved { path, thumb, seconds, written, note, replay, .. } => {
+                self.event("recorded:saved");
+                if !note.is_empty() {
+                    self.event(&format!("recorded:note {note}"));
+                }
+                let title = format!("{} saved · {}", if *replay { "Replay" } else { "Recording" }, record::clock(*seconds));
+                let entry = self.list(Some((path.as_path(), *written)), &title, note, !card && !note.is_empty() && !locked);
+                if card {
+                    self.show(&title, note, Some((path, *written, entry, Kind::Video(thumb.clone()))));
+                }
+            }
+            Recorded::Failed(why) => {
+                self.event("recorded:failed");
+                self.event(&format!("recorded:note {why}"));
+                let title = "Screen recording";
+                let request = Request { app: "Screen recording", icon: "camera-video", summary: title, body: why, urgency: 1, timeout: -1, ..Default::default() };
+                self.center.post_own(&request, !card, Rc::new(|_, _| {}));
+                if card {
+                    self.show(title, why, None);
+                }
+            }
+        }
+    }
+
     /// The entry of the notification list; its id.
     fn list(self: &Rc<Self>, file: Option<(&Path, Written)>, summary: &str, note: &str, popup: bool) -> u32 {
         let path = file.map(|(path, _)| path);
         let name = path.and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let body = [name.as_str(), note].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("\n");
+        let video = path.is_some_and(|p| Kind::word(p) == "recorded");
         let actions = match path {
+            Some(_) if video => VIDEO_ACTIONS.iter().flat_map(|(key, text)| [*key, *text]).collect(),
             Some(_) => ACTIONS.iter().flat_map(|(key, text)| [*key, *text]).collect(),
             None => Vec::new(),
         };
-        let request = Request { app: "Screenshot", icon: "camera-photo", summary, body: &body, actions, urgency: 1, timeout: -1, ..Default::default() };
+        let (app, icon) = if video { ("Screen recording", "camera-video") } else { ("Screenshot", "camera-photo") };
+        let request = Request { app, icon, summary, body: &body, actions, urgency: 1, timeout: -1, ..Default::default() };
         let (weak, file) = (Rc::downgrade(self), file.map(|(path, written)| (path.to_path_buf(), written)));
         self.center.post_own(
             &request,
@@ -315,6 +392,7 @@ impl ShotCard {
             return;
         }
         let key = key.to_owned();
+        let word = Kind::word(&path);
         let uri = gio::File::for_path(&path).uri().to_string();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -335,17 +413,19 @@ impl ShotCard {
             let Some(this) = weak.upgrade() else { return };
             let changed = done.is_none();
             let done = done == Some(true);
-            this.event(&format!("shot:{key}:{}", if done { "done" } else { "failed" }));
+            this.event(&format!("{word}:{key}:{}", if done { "done" } else { "failed" }));
             if !done {
                 let why = match key.as_str() {
                     _ if changed => "The file was moved or changed, so nothing was done with it.",
                     "delete" => "It could not be moved to the trash, so the file stays.",
                     "copy" => "The picture could not be put on the clipboard.",
+                    _ if word == "recorded" => "The recording could not be opened.",
                     _ => "The picture could not be opened.",
                 };
                 // the card says it if it still shows this picture, else a popup
                 if this.shown.borrow().as_deref() == Some(path.as_path()) {
-                    this.show(why, "", Some((&path, written, entry)));
+                    let kind = this.kind.borrow().clone();
+                    this.show(why, "", Some((&path, written, entry, kind)));
                 } else {
                     this.list(None, why, "", true);
                 }
@@ -377,10 +457,10 @@ impl ShotCard {
     }
 
     /// Puts the card up, with the picture and its buttons when there is a file (and its entry in the list).
-    fn show(self: &Rc<Self>, title: &str, note: &str, file: Option<(&Path, Written, u32)>) {
+    fn show(self: &Rc<Self>, title: &str, note: &str, file: Option<(&Path, Written, u32, Kind)>) {
         let turn = self.turn.get() + 1;
         self.turn.set(turn);
-        *self.shown.borrow_mut() = file.map(|(path, ..)| path.to_path_buf());
+        *self.shown.borrow_mut() = file.as_ref().map(|(path, ..)| path.to_path_buf());
         let card = GtkBox::new(Orientation::Vertical, 8);
         card.add_css_class("zohara-shot-card");
         card.set_size_request(model::SMALL.0, -1);
@@ -399,24 +479,41 @@ impl ShotCard {
         if !note.is_empty() {
             card.append(&label(note));
         }
-        if let Some((path, written, entry)) = file {
+        if let Some((path, written, entry, kind)) = file {
+            *self.kind.borrow_mut() = kind.clone();
+            let word = Kind::word(path);
             let picture = Picture::new();
             picture.set_size_request(model::SMALL.0, model::SMALL.1);
             picture.set_content_fit(gtk4::ContentFit::Contain);
             card.append(&picture);
             let row = GtkBox::new(Orientation::Horizontal, 6);
             row.set_homogeneous(false);
-            for (key, text) in ACTIONS {
+            let actions: &[(&'static str, &str)] = match kind {
+                Kind::Picture => &ACTIONS,
+                Kind::Video(_) => &VIDEO_ACTIONS,
+            };
+            for &(key, text) in actions {
                 row.append(&self.button(key, text, path, written, entry));
             }
             card.append(&row);
             let (weak, path) = (Rc::downgrade(self), path.to_path_buf());
             glib::spawn_future_local(async move {
-                let small = gio::spawn_blocking(move || read_small(&path, &written)).await.ok().flatten();
+                let read = move || match &kind {
+                    Kind::Picture => read_small(&path, &written),
+                    Kind::Video(thumb) => {
+                        let small = read_thumb(thumb);
+                        // read once: a replay's next one is written under the same name
+                        if small.is_some() {
+                            let _ = std::fs::remove_file(thumb);
+                        }
+                        small
+                    }
+                };
+                let small = gio::spawn_blocking(read).await.ok().flatten();
                 let Some(this) = weak.upgrade() else { return };
                 if let (Some(small), true) = (small, this.turn.get() == turn) {
                     picture.set_paintable(Some(&texture(small)));
-                    this.event("shot:picture");
+                    this.event(&format!("{word}:picture"));
                 }
             });
         }
@@ -425,6 +522,6 @@ impl ShotCard {
         self.win.set_default_size(1, 1);
         self.left.set(model::SHOWN_MS);
         self.win.set_visible(true);
-        self.event("shot:card");
+        self.event(if self.shown.borrow().as_deref().is_some_and(|p| Kind::word(p) == "recorded") { "recorded:card" } else { "shot:card" });
     }
 }

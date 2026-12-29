@@ -37,7 +37,7 @@ pub struct Written {
 }
 
 impl Written {
-    fn parse(raw: &str) -> Option<Self> {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
         let mut words = raw.split_whitespace();
         let written = Self {
             disk: words.next()?.parse().ok()?,
