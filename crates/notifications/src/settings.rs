@@ -31,8 +31,9 @@ pub struct Program {
 
 impl Program {
     /// Whether a notification comes through: always without do not disturb, else critical ones and priority programs.
-    pub fn comes_through(self, quiet: bool, critical: bool) -> bool {
-        !quiet || critical || self.priority
+    pub fn comes_through(self, quiet: bool, presenting: bool, critical: bool) -> bool {
+        // while others watch the screen a program with priority waits too: its words would be shown to them
+        !quiet || critical || (self.priority && !presenting)
     }
 }
 
@@ -189,9 +190,12 @@ mod tests {
     #[test]
     fn critical_and_priority_come_through() {
         let plain = Program::default();
-        assert!(plain.comes_through(false, false) && plain.comes_through(true, true));
-        assert!(!plain.comes_through(true, false));
-        assert!(Program { priority: true, ..plain }.comes_through(true, false));
+        assert!(plain.comes_through(false, false, false) && plain.comes_through(true, false, true));
+        assert!(!plain.comes_through(true, false, false));
+        let important = Program { priority: true, ..plain };
+        assert!(important.comes_through(true, false, false));
+        assert!(!important.comes_through(true, true, false), "not while the screen is shared");
+        assert!(important.comes_through(true, true, true), "critical always");
     }
 
     #[test]

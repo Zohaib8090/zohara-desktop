@@ -62,6 +62,11 @@ impl Dnd {
         self.held_off &= automatic;
     }
 
+    /// Something new that wants quiet began (the screen is shared): a hand's "off" from before does not hold it back.
+    pub fn begin_again(&mut self) {
+        self.held_off = false;
+    }
+
     /// The person turned it on or off.
     pub fn choose(&mut self, on: bool) {
         self.held_off = !on && self.automatic;
@@ -146,6 +151,20 @@ mod tests {
         d.choose(false);
         d.update(true);
         assert!(d.on(false));
+    }
+
+    #[test]
+    fn a_share_that_begins_is_quiet_again_after_a_hand_off() {
+        let mut d = Dnd::new();
+        d.update(true);
+        d.choose(false);
+        assert!(!d.on(false));
+        d.begin_again();
+        assert!(d.on(false));
+        // and switched off during the share it stays off
+        d.choose(false);
+        d.update(true);
+        assert!(!d.on(false));
     }
 
     #[test]

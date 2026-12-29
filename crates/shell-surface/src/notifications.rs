@@ -142,8 +142,8 @@ fn hides(locked: bool, hide_when_locked: bool, program: Program) -> bool {
 }
 
 /// Whether a pop-up is drawn at all: the program has them on, and do not disturb lets it through.
-fn pops(program: Program, quiet: bool, critical: bool) -> bool {
-    program.popups && program.comes_through(quiet, critical)
+fn pops(program: Program, quiet: bool, presenting: bool, critical: bool) -> bool {
+    program.popups && program.comes_through(quiet, presenting, critical)
 }
 
 /// Whether the title and the body need more room than a closed card gives them.
@@ -776,6 +776,7 @@ pub struct NotificationsUi {
     /// How many are kept, for the bar's button.
     count: Rc<Cell<usize>>,
     hide_when_locked: Cell<bool>,
+    corner: Cell<shell_model::choices::NoticeCorner>,
     /// The screen was locked at the last drawing or look.
     locked: Cell<bool>,
     /// What came in while the screen is locked: the counts the lock program may show (no text).
@@ -860,6 +861,7 @@ impl NotificationsUi {
             on_event,
             count: Rc::default(),
             hide_when_locked: Cell::new(true),
+            corner: Cell::default(),
             locked: Cell::new(false),
             lock_notes: Rc::default(),
             expanded: RefCell::default(),
@@ -1001,6 +1003,18 @@ impl NotificationsUi {
         });
     }
 
+    /// Do not disturb came or went by itself (a share began or ended): the pop-ups are looked at again at once.
+    pub fn quiet_changed(self: &Rc<Self>) {
+        self.queue();
+    }
+
+    /// Where the pop-ups stand; the list of notifications stays beside the bar.
+    pub fn set_corner(self: &Rc<Self>, corner: shell_model::choices::NoticeCorner) {
+        if self.corner.replace(corner) != corner {
+            self.draw_anew();
+        }
+    }
+
     pub fn set_hide_when_locked(self: &Rc<Self>, hide: bool) {
         if self.hide_when_locked.replace(hide) != hide {
             self.queue();
@@ -1140,11 +1154,13 @@ impl NotificationsUi {
         self.css.load_from_string(&css(&look, &sizes));
         // in the corner the first bar leaves: bottom right by a bottom bar, else top right
         let bottom = matches!(edge, Edge::Bottom);
-        for win in [&self.popups, &self.panel] {
-            win.set_anchor(LayerEdge::Right, true);
+        let (left, up_from_bottom) = self.corner.get().sides(bottom);
+        for (win, left, bottom) in [(&self.popups, left, up_from_bottom), (&self.panel, false, bottom)] {
+            win.set_anchor(LayerEdge::Left, left);
+            win.set_anchor(LayerEdge::Right, !left);
             win.set_anchor(LayerEdge::Bottom, bottom);
             win.set_anchor(LayerEdge::Top, !bottom);
-            for side in [LayerEdge::Right, LayerEdge::Bottom, LayerEdge::Top] {
+            for side in [LayerEdge::Left, LayerEdge::Right, LayerEdge::Bottom, LayerEdge::Top] {
                 win.set_margin(side, 8);
             }
         }
@@ -1236,7 +1252,8 @@ impl NotificationsUi {
         }
         // do not disturb keeps them in the list only, but for critical ones and priority programs
         let quiet = shell_services::system::quiet();
-        let wanted = |n: &Notification| pops(self.center.program(&n.app), quiet, n.critical);
+        let presenting = shell_services::system::presenting();
+        let wanted = |n: &Notification| pops(self.center.program(&n.app), quiet, presenting, n.critical);
         let busy = self.drafts.borrow().held();
         self.center.with_store(|s| {
             let mut popups: Vec<Notification> = s.popups_where(wanted).cloned().collect();
@@ -1438,10 +1455,11 @@ mod tests {
     #[test]
     fn a_pop_up_needs_the_program_on_and_to_come_through() {
         let plain = Program::default();
-        assert!(pops(plain, false, false) && pops(plain, true, true));
-        assert!(!pops(plain, true, false));
-        assert!(pops(Program { priority: true, ..plain }, true, false));
-        assert!(!pops(Program { popups: false, ..plain }, false, true));
+        assert!(pops(plain, false, false, false) && pops(plain, true, false, true));
+        assert!(!pops(plain, true, false, false));
+        assert!(pops(Program { priority: true, ..plain }, true, false, false));
+        assert!(!pops(Program { priority: true, ..plain }, true, true, false), "the screen is shared");
+        assert!(!pops(Program { popups: false, ..plain }, false, false, true));
     }
 
     #[test]

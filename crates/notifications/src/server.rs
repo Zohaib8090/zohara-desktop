@@ -66,6 +66,7 @@ pub struct Center {
     settings: RefCell<Settings>,
     /// Whether do not disturb is on; the shell knows. Without a source it is off.
     quiet: RefCell<Option<Rc<dyn Fn() -> bool>>>,
+    presenting: RefCell<Option<Rc<dyn Fn() -> bool>>>,
 }
 
 impl Center {
@@ -111,6 +112,16 @@ impl Center {
 
     pub fn quiet_on(&self) -> bool {
         let source = self.quiet.borrow().clone();
+        source.is_some_and(|on| on())
+    }
+
+    /// Says whether others are watching the screen (it is shared): then only what is critical pops up.
+    pub fn set_presenting_source(&self, source: Rc<dyn Fn() -> bool>) {
+        *self.presenting.borrow_mut() = Some(source);
+    }
+
+    pub fn presenting(&self) -> bool {
+        let source = self.presenting.borrow().clone();
         source.is_some_and(|on| on())
     }
 
@@ -193,6 +204,12 @@ impl Center {
         }
     }
 
+    /// The most pop-ups at once.
+    pub fn set_most(&self, most: usize) {
+        self.store.borrow_mut().set_most(most);
+        self.changed();
+    }
+
     pub fn owns_name(&self) -> bool {
         self.owned.get()
     }
@@ -264,7 +281,7 @@ impl Center {
         }
         // the program's settings, and do not disturb, decide whether it pops up and whether it sounds
         let program = self.settings.borrow().get(request.app);
-        let through = program.comes_through(self.quiet_on(), request.urgency >= 2);
+        let through = program.comes_through(self.quiet_on(), self.presenting(), request.urgency >= 2);
         if !program.popups || !through {
             self.store.borrow_mut().without_popup(id);
             // one that is not to be kept and is not shown has nowhere to be

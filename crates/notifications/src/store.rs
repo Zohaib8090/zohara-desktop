@@ -130,9 +130,15 @@ pub struct Store {
     usual: Option<Duration>,
     /// Another length of snooze, for tests.
     snooze: Option<Duration>,
+    /// The most pop-ups at once; None: `MOST_POPUPS`.
+    most: Option<usize>,
 }
 
 impl Store {
+    pub fn set_most(&mut self, most: usize) {
+        self.most = Some(most);
+    }
+
     /// Takes one in. Returns its id and the one that had to go for it, if any.
     pub fn add(
         &mut self,
@@ -403,7 +409,7 @@ impl Store {
                 *shown += 1;
                 *shown <= MOST_POPUPS_PER_APP
             })
-            .take(MOST_POPUPS)
+            .take(self.most.unwrap_or(MOST_POPUPS))
     }
 
     /// The pop-ups that are not shown: over the most per program, or over the most on the screen.
@@ -499,6 +505,9 @@ mod tests {
             store.add(&each, "", now);
         }
         assert_eq!(store.popups().count(), MOST_POPUPS);
+        store.set_most(2);
+        assert_eq!((store.popups().count(), store.popups_left_out()), (2, 8));
+        store.set_most(MOST_POPUPS);
         assert_eq!(store.popups_left_out(), 10 - MOST_POPUPS);
     }
 
