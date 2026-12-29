@@ -46,6 +46,7 @@ pub struct Pip {
     /// What it goes back to.
     pub before: Rectangle<i32, Logical>,
     was_above: bool,
+    was_below: bool,
     was_sticky: bool,
     /// The window's size and its screen's room when it was last placed: a change places it again.
     seen: (Size<i32, Logical>, Rectangle<i32, Logical>),
@@ -136,7 +137,7 @@ impl State {
         let room = self.insets(window, Mode::Normal).inside(self.usable(&output));
         let size = small_size(before.size, room.size);
         let corner = Corner { right: true, bottom: true };
-        let pip = Pip { corner, tucked: false, screen: output.name(), before, was_above: windows::is_above(window), was_sticky: windows::is_sticky(window), seen: (size, room) };
+        let pip = Pip { corner, tucked: false, screen: output.name(), before, was_above: windows::is_above(window), was_below: windows::is_below(window), was_sticky: windows::is_sticky(window), seen: (size, room) };
         windows::set_pip(window, Some(pip));
         self.put_normal(window, size);
         self.set_above(window, true);
@@ -161,6 +162,10 @@ impl State {
     fn drop_pip(&mut self, window: &Window, pip: &Pip) {
         windows::set_pip(window, None);
         self.set_above(window, pip.was_above);
+        // being small took it out from behind the others
+        if pip.was_below {
+            self.set_below(window, true);
+        }
         self.set_on_all_desktops(window, pip.was_sticky);
     }
 
