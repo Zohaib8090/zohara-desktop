@@ -393,7 +393,10 @@ impl State {
         }
         carried.iter().for_each(|w| windows::set_desktop(w, to));
         let right = right.unwrap_or(to > self.desktop);
-        let slide = self.animations_on();
+        let animate = self.animations_on();
+        // the cube turns whole desktops; a window in the hand goes along flat
+        let cube = animate && carried.is_empty() && self.config.desktops.switch_style == config::SwitchStyle::Cube;
+        let slide = animate && !cube;
         let length = animation::duration();
         // a slide still under way goes on from where it is; the windows of the desktop before that had left are not drawn
         let before = std::mem::take(&mut self.sliding);
@@ -424,13 +427,14 @@ impl State {
         // drawn from the front, while the windows are listed from the back
         self.leaving.extend(gone.into_iter().rev());
         self.last_desktop = Some(self.desktop);
+        self.cube = cube.then(|| crate::cube::Turn { from: self.desktop, right, since: Instant::now(), start: dragged.abs().min(1.0) });
         self.desktop = to;
         let (back, others): (Vec<Window>, Vec<Window>) = std::mem::take(&mut self.parked).into_iter().partition(|w| windows::desktop_of(w) == to);
         self.parked = others;
         for window in back {
             self.map_back(&window);
             let slide = slide && !windows::is_still(&window);
-            if slide {
+            if slide || cube {
                 // it slides in as it is, without fading
                 animation::settle(&window);
             }
@@ -746,7 +750,7 @@ mod tests {
 
     #[test]
     fn the_settings_say_how_many_and_the_state_file_wins_only_for_its_own_settings() {
-        let settings = config::Desktops { count: 6, names: names(&["Mail"]), dynamic: false };
+        let settings = config::Desktops { count: 6, names: names(&["Mail"]), dynamic: false, switch_style: Default::default() };
         let plain = Layout::start(&settings, None);
         assert_eq!(plain.count(), 6);
         assert_eq!(plain.names, names(&["Mail", "", "", "", "", ""]));
