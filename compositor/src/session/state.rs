@@ -73,6 +73,8 @@ pub struct ClientState {
     pub compositor_state: CompositorClientState,
     /// Started by the compositor itself for a job other programs may not do (reading the screen).
     pub privileged: bool,
+    /// The screen sharing program the compositor started: it may read what the person chose, and nothing else (`share`).
+    pub sharer: bool,
     /// Started by the compositor to arrange the screens (`ZOHARA_SCREEN_PROGRAM`): it may, and nothing more.
     pub screen_program: bool,
     /// The lock program the compositor started itself: only such a one may take over a lock whose program died.
@@ -234,6 +236,9 @@ pub struct State {
     pub access_written: Option<String>,
     /// Frame pacing barriers (wp-fifo and commit timing) and the sweep that lets them go.
     pub barriers: crate::barriers::Barriers,
+    /// Programs that say when their pictures are drawn (NVIDIA), and the commits that wait for it.
+    #[cfg(feature = "drm")]
+    pub explicit_sync: crate::explicit_sync::ExplicitSync,
     /// Screens a program turned off with the power protocol (`wlopm`), and the programs that hold them.
     pub power: crate::output_power::Power,
     /// The screens (card and controller) that wait to be drawn again (`drm.rs`).
@@ -258,6 +263,10 @@ pub struct State {
     pub config_source: config::Source,
     /// Screenshots being asked for.
     pub capture: Capture,
+    /// Screen sharing: the program that does it, the picker and the running shares.
+    pub share: crate::share::Share,
+    /// Screen recording and instant replay (`record.rs`).
+    pub record: crate::record::Record,
     /// The window list for taskbars.
     pub foreign: Foreign,
     pub workspaces: Workspaces,
@@ -454,6 +463,8 @@ impl State {
             held_said: Default::default(),
             access_written: None,
             barriers: Default::default(),
+            #[cfg(feature = "drm")]
+            explicit_sync: Default::default(),
             power: crate::output_power::Power::new(&dh),
             #[cfg(feature = "drm")]
             retrying: Default::default(),
@@ -469,6 +480,8 @@ impl State {
             config: Config::default(),
             config_source: config::Source::new(),
             capture: Capture::new(&dh),
+            share: Default::default(),
+            record: Default::default(),
             foreign: Foreign::new(&dh),
             workspaces: Workspaces::new(&dh),
             shown_layers: Default::default(),
@@ -546,6 +559,7 @@ impl State {
         if self.typing.to_start && self.space.outputs().next().is_some() {
             self.start_input_method();
         }
+        self.tend_share_portal(std::time::Instant::now());
         self.tend_shell(std::time::Instant::now());
         self.space.refresh();
         self.popups.cleanup();
@@ -612,6 +626,9 @@ impl State {
         self.check_key_move();
         self.sync_scales();
         self.sync_window_list();
+        self.sync_shares(std::time::Instant::now());
+        self.record_round();
+        self.sync_shell_link();
         self.sync_workspaces();
         self.sync_idle();
         self.sync_wallpaper();
@@ -641,7 +658,7 @@ impl State {
     fn send_window_frames(&self, output: &Output, time: Duration) {
         let elements: Vec<Window> = self.space.elements().cloned().collect();
         let mut sent = self.frames_sent.borrow_mut();
-        let slow = self.peek.is_none() && self.switcher.is_none() && self.overview.is_none() && !self.capture.busy() && !self.windows_moving();
+        let slow = self.peek.is_none() && self.switcher.is_none() && self.overview.is_none() && !self.capture.busy() && self.share.live.is_empty() && !self.windows_moving();
         sent.retain(|w, _| slow && elements.contains(w));
         let covers: Vec<occlusion::Cover> = if slow { elements.iter().map(|w| self.cover_of(w)).collect() } else { Vec::new() };
         for (i, w) in elements.iter().enumerate() {
@@ -711,7 +728,7 @@ impl State {
             .arg(command)
             .env("WAYLAND_DISPLAY", &self.socket_name)
             .env("XDG_SESSION_TYPE", "wayland")
-            .env("XCURSOR_SIZE", self.cursors.borrow().size().to_string())
+            .envs(self.cursors.borrow().env())
             .spawn();
         match started {
             Ok(child) => self.children.push(child),
@@ -806,11 +823,17 @@ impl CompositorHandler for State {
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
-        smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(surface, |state, _, surface| state.note_barrier_request(surface));
+        smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(surface, |state, _, surface| {
+            state.note_barrier_request(surface);
+            #[cfg(feature = "drm")]
+            state.hold_until_drawn(surface);
+        });
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.barrier_surface_destroyed(surface);
+        #[cfg(feature = "drm")]
+        self.drawing_surface_destroyed(surface);
     }
 
     fn commit(&mut self, surface: &WlSurface) {

@@ -65,16 +65,41 @@ pub struct Cursors {
     theme: CursorTheme,
     /// The size in use, in points.
     size: u32,
+    /// The theme's name when one is chosen in the settings: programs are started with it.
+    chosen: Option<String>,
     /// The size from `XCURSOR_SIZE`, used when none is set for the pointer by itself.
     usual: u32,
     loaded: HashMap<(CursorIcon, i32), Picture>,
 }
 
+fn usual_theme() -> String {
+    std::env::var("XCURSOR_THEME").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "default".into())
+}
+
+/// Whether a theme's name is the name of one folder.
+pub fn usable_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128 && !name.starts_with('.') && !name.contains('/') && !name.chars().any(char::is_control)
+}
+
 impl Cursors {
     pub fn new() -> Self {
-        let name = std::env::var("XCURSOR_THEME").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "default".into());
         let size = std::env::var("XCURSOR_SIZE").ok().and_then(|s| s.parse().ok()).filter(|s| (8..=256).contains(s)).unwrap_or(24);
-        Self { theme: CursorTheme::load(&name), size, usual: size, loaded: HashMap::new() }
+        Self { theme: CursorTheme::load(&usual_theme()), chosen: None, size, usual: size, loaded: HashMap::new() }
+    }
+
+    /// The theme chosen in the settings, or back to the usual one. A theme that is not there falls back shape by shape.
+    pub fn set_theme(&mut self, wanted: Option<&str>) {
+        if self.chosen.as_deref() != wanted {
+            self.theme = CursorTheme::load(&wanted.map_or_else(usual_theme, str::to_owned));
+            self.chosen = wanted.map(str::to_owned);
+            self.loaded.clear();
+        }
+    }
+
+    /// What a program is told about the pointer when it is started.
+    pub fn env(&self) -> Vec<(&'static str, String)> {
+        let size = ("XCURSOR_SIZE", self.size.to_string());
+        std::iter::once(size).chain(self.chosen.clone().map(|name| ("XCURSOR_THEME", name))).collect()
     }
 
     pub fn size(&self) -> u32 {

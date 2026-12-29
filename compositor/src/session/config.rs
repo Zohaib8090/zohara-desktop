@@ -7,10 +7,25 @@
 //! auto_rotate = "tablet"         # the built-in screen turns with the laptop: "tablet" (in tablet mode), "always" or "never"
 //!
 //! [appearance]
+//! shadow = true                  # framed windows throw a shadow
+//! shadow_size = 24               # how far it reaches, 0 to 64 points
+//! shadow_strength = 0.35         # how dark, 0 to 1
+//! shadow_colour = "#000000"
 //! wallpaper = "/home/me/Pictures/sea.jpg"
+//! wallpaper_fit = "fill"         # "fill", "fit", "stretch", "center" or "tile" (see wallpaper_fit.rs)
+//! wallpaper_colour = "#102030"   # round a picture that does not cover the screen; black when absent
 //! text_scale = 1.25              # 0.8 to 2.0 for all text (titles, menus, overview, the shell); 1 when absent
 //! dim_inactive = false           # true: the windows not in use are dimmed
 //! animation_speed = 1.0          # 0.25 to 4: windows and desktops move this many times faster
+//! dim_strength = 0.4             # 0.1 to 0.9: how dark the windows dimmed by dim_inactive and dim_parent are
+//! open_animation = "rise"        # or "drop", "from-left", "from-right", "fade", "none"; the same for these two:
+//! close_animation = "rise"
+//! minimise_animation = "to-button" # or one of those; with "none" a window comes back at once as well
+//!
+//! [wallpapers."HDMI-A-1"]        # one screen, by its connector or make, model and serial; what is left out is as above
+//! picture = "/home/me/Pictures/hills.jpg"
+//! fit = "fit"
+//! colour = "#000000"
 //!
 //! [night_light]                  # warmer colours; Super+N switches it by hand
 //! on = false
@@ -136,6 +151,7 @@
 //!
 //! [power]
 //! screen_off_after = 600         # seconds; 0 never
+//! dim_strength = 0.5              # 0.1 to 0.9: how dark that dim is
 //! dim_before_off = 15            # seconds before that the screens are dimmed; 0 never (needs screen_off_after >= 2 x this)
 //! lock_when_idle = true          # lock if the screens went off by idle time and nobody came back
 //! lock_delay = 30                # seconds after the screens went off before that lock; 0 to 3600
@@ -177,6 +193,20 @@
 //! copy = true                    # the picture also goes on the clipboard at once
 //! card = true                    # a card shows the picture, with Copy, Open, Show in folder and Delete
 //!
+//! [recording]                    # screen recording (Super+Shift+R, Super+Alt+R) and instant replay
+//! folder = "~/Videos/Screen recordings" # as for screenshots ($XDG_VIDEOS_DIR may be used); left out: that one
+//! fps = 30                       # 30 or 60 pictures a second
+//! computer_sound = true          # what the computer plays is recorded
+//! microphone = false             # and the microphone; the taskbar's sign says when it is on
+//! pointer = true                 # the pointer is in the recording
+//! clicks = false                 # each click and touch draws a ring in the recording
+//! countdown = 3                  # seconds counted before the recording starts, 0 to 10
+//! encoder = "auto"               # "auto": the graphics card when it can; "software": the processor
+//! card = true                    # a card after a recording: its first picture, Open, Show in folder, Delete
+//! replay = false                 # instant replay: the last seconds are always kept (in memory) and saved with Super+Alt+G
+//! replay_seconds = 30            # 10 to 120
+//! min_free_mb = 500              # a recording stops when less than this is free, 100 to 100000
+//!
 //! [sounds]
 //! bell = "sound"                 # a program's system bell: "sound", "flash" (its title bar), or "off"
 //!
@@ -207,6 +237,8 @@ use crate::power_keys::{LidClose, PowerButton};
 use crate::screens::{Rules, Wish, parse_mode};
 use crate::access::Access;
 use crate::gestures::Gestures;
+use crate::wallpaper_choice::{Choice, Choices, MOST_SCREENS as MOST_WALLPAPERS};
+use crate::wallpaper_fit::Fit;
 use crate::window_rule;
 
 /// More than any hand-written settings file needs.
@@ -229,6 +261,14 @@ pub enum Action {
     ScreenshotArea,
     /// A picture of the window in use alone (Alt+Print).
     ScreenshotWindow,
+    /// Recording: the toolbar to choose what is recorded opens (Super+Shift+R); while recording, the recording stops.
+    Record,
+    /// The screen under the pointer is recorded at once (Super+Alt+R); while recording, the recording stops.
+    RecordScreen,
+    /// The last seconds of the instant replay are saved (Super+Alt+G).
+    ReplaySave,
+    /// Instant replay on or off for this session. No key by default.
+    ReplayToggle,
     /// The colour of a pixel is copied (Super+Shift+C).
     PickColour,
     SnapLeft,
@@ -239,6 +279,7 @@ pub enum Action {
     NextLayout,
     WindowMenu,
     KeepAbove,
+    KeepBelow,
     AllDesktops,
     MoveWindow,
     ResizeWindow,
@@ -329,6 +370,10 @@ pub enum Action {
     MagnifyReset,
     /// The colour filter of the whole screen goes to the next one (Super+Alt+c by default); after the last, none.
     ColourFilter,
+    /// The list of the shortcuts (Super+slash or Super+F1 by default).
+    Shortcuts,
+    /// The window that chooses the wallpaper.
+    Wallpaper,
     /// The on-screen keyboard is shown, or hidden if it is shown (Super+Ctrl+O by default).
     OnScreenKeyboard,
     /// The screen keeps the turn it has while the laptop is turned, or follows it again (Super+O by default).
@@ -391,6 +436,10 @@ impl Action {
             "screenshot" => Self::Screenshot,
             "screenshot-area" => Self::ScreenshotArea,
             "screenshot-window" => Self::ScreenshotWindow,
+            "record" => Self::Record,
+            "record-screen" => Self::RecordScreen,
+            "replay-save" => Self::ReplaySave,
+            "replay-toggle" => Self::ReplayToggle,
             "pick-colour" => Self::PickColour,
             "snap-left" => Self::SnapLeft,
             "snap-right" => Self::SnapRight,
@@ -399,6 +448,7 @@ impl Action {
             "next-layout" => Self::NextLayout,
             "window-menu" => Self::WindowMenu,
             "keep-above" => Self::KeepAbove,
+            "keep-below" => Self::KeepBelow,
             "all-desktops" => Self::AllDesktops,
             "move-window" => Self::MoveWindow,
             "resize-window" => Self::ResizeWindow,
@@ -465,6 +515,8 @@ impl Action {
             "magnify-out" => Self::MagnifyOut,
             "magnify-reset" => Self::MagnifyReset,
             "colour-filter" => Self::ColourFilter,
+            "shortcuts" => Self::Shortcuts,
+            "wallpaper" => Self::Wallpaper,
             "on-screen-keyboard" => Self::OnScreenKeyboard,
             "rotation-lock" => Self::RotationLock,
             _ => return taskbar_named(name),
@@ -495,6 +547,9 @@ const USUAL: &[(Action, &str)] = &[
     (Action::Screenshot, "Print"),
     (Action::ScreenshotArea, "Super+Shift+S"),
     (Action::ScreenshotWindow, "Alt+Print"),
+    (Action::Record, "Super+Shift+R"),
+    (Action::RecordScreen, "Super+Alt+R"),
+    (Action::ReplaySave, "Super+Alt+G"),
     (Action::PickColour, "Super+Shift+C"),
     (Action::SnapLeft, "Super+Left"),
     (Action::SnapRight, "Super+Right"),
@@ -580,6 +635,9 @@ const USUAL: &[(Action, &str)] = &[
     (Action::ColourFilter, "Super+Alt+c"),
     (Action::OnScreenKeyboard, "Super+Ctrl+O"),
     (Action::RotationLock, "Super+O"),
+    (Action::Shortcuts, "Super+slash"),
+    // the slash is behind Shift on some layouts; F1 is a key of its own on every one
+    (Action::Shortcuts, "Super+F1"),
 ];
 
 /// When a shortcut written with a word before it acts: "Release:Super+X" or "Hold:Super+X".
@@ -641,6 +699,17 @@ impl Chord {
             return Err(format!("\"{text}\" needs Ctrl, Alt or Super, or programs could not type it"));
         }
         Ok(chord)
+    }
+
+    /// As a person writes it: "Super+Shift+Left".
+    pub fn text(&self) -> String {
+        let mut words: Vec<String> = [(self.logo, "Super"), (self.ctrl, "Ctrl"), (self.alt, "Alt"), (self.shift, "Shift")]
+            .into_iter()
+            .filter(|(held, _)| *held)
+            .map(|(_, name)| name.to_owned())
+            .collect();
+        words.push(crate::shortcut_sheet::key_text(&xkb::keysym_get_name(self.key)));
+        words.join("+")
     }
 
     pub fn matches(&self, mods: &ModifiersState, key: Keysym) -> bool {
@@ -724,6 +793,10 @@ impl Default for NightLight {
 pub struct Appearance {
     /// A PNG or JPEG file, or a Plasma wallpaper folder. Empty or not set: `ZOHARA_WALLPAPER`.
     pub wallpaper: Option<String>,
+    /// How it lies on a screen of another shape. Not set: it covers the screen.
+    pub wallpaper_fit: Option<Fit>,
+    /// `#rrggbb`: the colour where the picture does not reach. Not set: black.
+    pub wallpaper_colour: Option<String>,
     /// Windows and menus fade and move as they come and go. Not set: yes.
     pub animations: Option<bool>,
     /// How round the corners of framed windows are, in points; 0 is square. Not set: 8.
@@ -738,6 +811,19 @@ pub struct Appearance {
     pub text_scale: Option<f64>,
     /// How many times faster than usual windows and desktops move (0.25 to 4). Not set: 1.
     pub animation_speed: Option<Number>,
+    /// How windows come and go: "rise", "drop", "from-left", "from-right", "fade" or "none"; minimising also "to-button",
+    /// which it is when not set.
+    pub open_animation: crate::animation::Way,
+    pub close_animation: crate::animation::Way,
+    pub minimise_animation: Option<crate::animation::Way>,
+    /// How dark a dimmed window is (`dim_inactive`, `dim_parent`), 0.1 to 0.9. Not set: 0.4.
+    pub dim_strength: Option<f64>,
+    /// Framed windows throw a shadow. Not set: yes. The rest: how far it reaches in points (24), how dark it is from 0
+    /// to 1 (0.35), and its colour (`"#000000"`).
+    pub shadow: Option<bool>,
+    pub shadow_size: Option<u8>,
+    pub shadow_strength: Option<f64>,
+    pub shadow_colour: Option<String>,
 }
 
 impl Appearance {
@@ -860,6 +946,8 @@ pub struct Pointing {
     pub hide_after: u64,
     /// The pointer is hidden while keys are typed. Mouse only.
     pub hide_while_typing: bool,
+    /// The pointer's theme, by the name of its folder. None: `XCURSOR_THEME`, or the system's. Mouse only.
+    pub pointer_theme: Option<String>,
     /// The time two clicks may be apart to count as one double click, in milliseconds: title bars, the screenshot
     /// chooser and GTK programs. None: each as before. Mouse only.
     pub double_click_ms: Option<u32>,
@@ -876,7 +964,7 @@ pub struct Pointing {
 
 impl Default for Pointing {
     fn default() -> Self {
-        Self { tap: true, disable_while_typing: true, off_with_mouse: false, secondary_click: SecondaryClick::Corner, acceleration: None, left_handed: false, scroll_speed: 1.0, natural_scroll: false, speed: 0.0, hide_after: 0, hide_while_typing: false, middle_emulation: None, tap_drag: None, drag_lock: None, tap_buttons: None, scroll_method: None, disable_while_trackpointing: None, three_finger_drag: false, double_click_ms: None }
+        Self { tap: true, disable_while_typing: true, off_with_mouse: false, secondary_click: SecondaryClick::Corner, acceleration: None, left_handed: false, scroll_speed: 1.0, natural_scroll: false, speed: 0.0, hide_after: 0, hide_while_typing: false, middle_emulation: None, tap_drag: None, drag_lock: None, tap_buttons: None, scroll_method: None, disable_while_trackpointing: None, three_finger_drag: false, double_click_ms: None, pointer_theme: None }
     }
 }
 
@@ -924,6 +1012,8 @@ pub struct Power {
     pub critical_battery_percent: u64,
     /// Seconds before `screen_off_after` in which the screens are covered at half strength. 0: never.
     pub dim_before_off: u64,
+    /// How dark that dim is, 0.1 to 0.9. Not set: 0.5.
+    pub dim_strength: Option<f64>,
     /// Lock once the screens went off by idle time and `lock_delay` more seconds passed with nobody back.
     pub lock_when_idle: bool,
     pub lock_delay: u64,
@@ -950,6 +1040,7 @@ impl Default for Power {
             critical_battery: "sleep".into(),
             critical_battery_percent: 3,
             dim_before_off: 15,
+            dim_strength: None,
             lock_when_idle: true,
             lock_delay: 30,
             battery_saver_percent: 20,
@@ -1087,6 +1178,17 @@ pub enum Place {
     Center,
 }
 
+/// `[windows] drag_snap`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DragSnap {
+    #[default]
+    All,
+    /// Halves and quarters at the left and right edges; the top does nothing.
+    Sides,
+    Off,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Windows {
@@ -1109,6 +1211,9 @@ pub struct Windows {
     /// Resting on a maximise button, or Super+Z, offers the snap layouts; a drag to the top of the screen shows them too.
     /// Not set: yes.
     pub snap_layouts: Option<bool>,
+    /// What a window dragged to the edge of the screen does: halves, quarters and the whole screen, only the sides, or
+    /// nothing. The snap layouts at the top are `snap_layouts`.
+    pub drag_snap: DragSnap,
     /// Pixels of push at an edge shared with another screen before the pointer goes over. 0 (the default) is off.
     pub edge_resistance: u32,
     /// A dragged window held at the left or right edge of the screens goes to that desktop. Off unless set.
@@ -1200,6 +1305,66 @@ pub struct Screenshots {
 impl Default for Screenshots {
     fn default() -> Self {
         Self { folder: String::new(), copy: true, card: true }
+    }
+}
+
+/// Screen recording and instant replay (`record`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Recording {
+    /// Empty: `Screen recordings` in the videos folder. One that cannot be used is said so when a recording starts.
+    pub folder: String,
+    pub fps: u32,
+    pub computer_sound: bool,
+    pub microphone: bool,
+    pub pointer: bool,
+    pub clicks: bool,
+    pub countdown: u32,
+    /// "auto" or "software".
+    pub encoder: String,
+    pub card: bool,
+    pub replay: bool,
+    pub replay_seconds: u32,
+    pub min_free_mb: u64,
+}
+
+impl Default for Recording {
+    fn default() -> Self {
+        Self {
+            folder: String::new(),
+            fps: 30,
+            computer_sound: true,
+            microphone: false,
+            pointer: true,
+            clicks: false,
+            countdown: 3,
+            encoder: "auto".into(),
+            card: true,
+            replay: false,
+            replay_seconds: 30,
+            min_free_mb: 500,
+        }
+    }
+}
+
+impl Recording {
+    fn check(&self) -> Result<(), String> {
+        if !matches!(self.fps, 30 | 60) {
+            return Err("recording.fps is 30 or 60".into());
+        }
+        if self.countdown > 10 {
+            return Err("recording.countdown is 0 to 10 seconds".into());
+        }
+        if !matches!(self.encoder.as_str(), "auto" | "software") {
+            return Err("recording.encoder is \"auto\" or \"software\"".into());
+        }
+        if !(10..=120).contains(&self.replay_seconds) {
+            return Err("recording.replay_seconds is 10 to 120".into());
+        }
+        if !(100..=100_000).contains(&self.min_free_mb) {
+            return Err("recording.min_free_mb is 100 to 100000".into());
+        }
+        Ok(())
     }
 }
 
@@ -1349,6 +1514,7 @@ enum Keys {
 struct File {
     display: Display,
     appearance: Appearance,
+    wallpapers: BTreeMap<String, Choice>,
     night_light: NightLight,
     keyboard: Keyboard,
     tablet: Tablet,
@@ -1364,6 +1530,7 @@ struct File {
     sounds: Sounds,
     colour_pick: ColourPick,
     screenshots: Screenshots,
+    recording: Recording,
     desktops: Desktops,
     corners: Corners,
     gestures: BTreeMap<String, toml::Value>,
@@ -1377,6 +1544,8 @@ struct File {
 pub struct Config {
     pub display: Display,
     pub appearance: Appearance,
+    /// The `[appearance]` wallpaper for every screen, and `[wallpapers]` for single ones.
+    pub wallpapers: Choices,
     pub night_light: NightLight,
     pub keyboard: Keyboard,
     pub tablet: Tablet,
@@ -1391,6 +1560,7 @@ pub struct Config {
     pub windows: Windows,
     pub sounds: Sounds,
     pub screenshots: Screenshots,
+    pub recording: Recording,
     pub colour_pick: ColourPick,
     pub desktops: Desktops,
     pub corners: Corners,
@@ -1402,6 +1572,8 @@ pub struct Config {
     pub shortcuts: Vec<(Chord, Action)>,
     /// The shortcuts written "Release:" or "Hold:". The person's own only: there are none by default.
     pub timed: Vec<(Chord, When, Action)>,
+    /// The entries that were left out, and why. The rest of the file is used.
+    pub left_out: Vec<String>,
 }
 
 impl Default for Config {
@@ -1419,6 +1591,18 @@ impl Config {
         if !matches!(file.display.auto_rotate.as_deref().unwrap_or("tablet"), "tablet" | "always" | "never") {
             return Err("display.auto_rotate is \"tablet\", \"always\" or \"never\"".into());
         }
+        let every = Choice { picture: file.appearance.wallpaper.clone(), fit: file.appearance.wallpaper_fit, colour: file.appearance.wallpaper_colour.clone() };
+        every.checked("appearance.wallpaper_")?;
+        if file.wallpapers.len() > MOST_WALLPAPERS {
+            return Err(format!("wallpapers takes at most {MOST_WALLPAPERS} screens"));
+        }
+        for (name, one) in &file.wallpapers {
+            if !plain_name(name, 64) {
+                return Err("the name of a screen in wallpapers is empty, too long or odd".into());
+            }
+            one.checked(&format!("wallpapers.{name}."))?;
+        }
+        let wallpapers = Choices { every, screens: std::mem::take(&mut file.wallpapers) };
         let night = &file.night_light;
         if crate::night::clock(&night.from).is_none() || crate::night::clock(&night.to).is_none() {
             return Err("night_light.from and night_light.to must be times as \"HH:MM\"".into());
@@ -1447,6 +1631,9 @@ impl Config {
             }
         }
         // the pointer is one: it is hidden by the mouse's settings only
+        if file.touchpad.pointer_theme.is_some() {
+            return Err("touchpad.pointer_theme is set under [mouse]".into());
+        }
         if file.touchpad.hide_after != 0 || file.touchpad.hide_while_typing {
             return Err("touchpad.hide_after and touchpad.hide_while_typing are set under [mouse]".into());
         }
@@ -1479,11 +1666,23 @@ impl Config {
         if hide != 0 && !(1..=86_400).contains(&hide) {
             return Err("mouse.hide_after must be 0 (never) or 1 to 86400 seconds".into());
         }
+        crate::render::shadow::check(&file.appearance)?;
         if file.appearance.text_scale.is_some_and(|t| !crate::text_size::usable(t)) {
             return Err(format!("appearance.text_scale must be {} to {}", crate::text_size::LEAST, crate::text_size::MOST));
         }
+        if [file.appearance.open_animation, file.appearance.close_animation].contains(&crate::animation::Way::ToButton) {
+            return Err("\"to-button\" is only for appearance.minimise_animation".into());
+        }
         if file.appearance.animation_speed.is_some_and(|s| !(0.25..=4.0).contains(&s.value())) {
             return Err("appearance.animation_speed must be 0.25 to 4".into());
+        }
+        for (key, strength) in [("appearance", file.appearance.dim_strength), ("power", file.power.dim_strength)] {
+            if strength.is_some_and(|s| !(0.1..=0.9).contains(&s)) {
+                return Err(format!("{key}.dim_strength must be 0.1 to 0.9"));
+            }
+        }
+        if file.mouse.pointer_theme.as_deref().is_some_and(|name| !crate::cursor::usable_name(name)) {
+            return Err("mouse.pointer_theme is the name of a folder, not a path".into());
         }
         if file.windows.edge_resistance > MOST_RESISTANCE {
             return Err(format!("windows.edge_resistance must be 0 (off) to {MOST_RESISTANCE} pixels"));
@@ -1538,6 +1737,7 @@ impl Config {
         if crate::lock_settings::Media::parse(&file.lock.media).is_none() {
             return Err("lock.media is \"controls\", \"full\" or \"off\"".into());
         }
+        file.recording.check()?;
         if !matches!(file.colour_pick.form.as_str(), "hex" | "rgb") {
             return Err("colour_pick.form is \"hex\" or \"rgb\"".into());
         }
@@ -1550,11 +1750,12 @@ impl Config {
             return Err(format!("window_rules takes at most {MOST_RULES} rules"));
         }
         // a bad rule is named and left out; it does not stop the file
+        let mut left_out = Vec::new();
         let mut rules = Vec::new();
         for (id, value) in &file.window_rules {
             match window_rule::parse(id, value) {
                 Ok(rule) => rules.push(rule),
-                Err(why) => eprintln!("window_rules.\"{}\" left out: {why}", window_rule::short(id)),
+                Err(why) => left_out.push(format!("window_rules.\"{}\" left out: {why}", window_rule::short(id))),
             }
         }
         // the more exact rule first; else in the order of the keys
@@ -1592,18 +1793,19 @@ impl Config {
             }
         }
         let (gestures, wrong) = Gestures::read(&file.gestures);
-        for why in wrong {
-            eprintln!("{why}");
-        }
+        left_out.extend(wrong);
         let (accessibility, wrong) = Access::read(&file.accessibility);
-        for why in wrong {
+        left_out.extend(wrong);
+        for why in &left_out {
             eprintln!("{why}");
         }
         Ok(Self {
+            left_out,
             gestures,
             accessibility,
             display: file.display,
             appearance: file.appearance,
+            wallpapers,
             night_light: file.night_light,
             keyboard: file.keyboard,
             tablet: file.tablet,
@@ -1618,6 +1820,7 @@ impl Config {
             windows: file.windows,
             sounds: file.sounds,
             screenshots: file.screenshots,
+            recording: file.recording,
             colour_pick: file.colour_pick,
             desktops: file.desktops,
             corners: file.corners,
@@ -1658,6 +1861,10 @@ impl Source {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
         // "never looked" differs from "no file", so the first look always reports
         Self { path: dir.map(|d| d.join("zohara/compositor.toml")), seen: Some((SystemTime::UNIX_EPOCH, u64::MAX)) }
+    }
+
+    pub fn path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
     }
 
     /// The new settings when the file changed since the last look: `Ok(None)` when nothing changed.
@@ -1803,6 +2010,29 @@ mod tests {
         let moved = Config::from_text("[shortcuts]\nlast-desktop = \"Super+Z\"\n").unwrap();
         assert_eq!(moved.action_for(&mods(false, false, false, true), Keysym::z), Some(Action::LastDesktop));
         assert_eq!(moved.action_for(&mods(false, false, false, true), Keysym::BackSpace), None);
+    }
+
+    #[test]
+    fn dims_snapping_and_the_pointers_theme_are_read_and_checked() {
+        let c = Config::from_text("[appearance]\ndim_strength = 0.7\n[power]\ndim_strength = 0.2\n[mouse]\npointer_theme = \"Bibata-Modern\"\n[windows]\ndrag_snap = \"sides\"\n").unwrap();
+        assert_eq!((c.appearance.dim_strength, c.power.dim_strength), (Some(0.7), Some(0.2)));
+        assert_eq!((c.mouse.pointer_theme.as_deref(), c.windows.drag_snap), (Some("Bibata-Modern"), DragSnap::Sides));
+        assert_eq!(Config::default().windows.drag_snap, DragSnap::All);
+        for wrong in ["[appearance]\ndim_strength = 1.0", "[power]\ndim_strength = 0.0", "[mouse]\npointer_theme = \"../x\"", "[windows]\ndrag_snap = \"up\""] {
+            assert!(Config::from_text(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn windows_come_and_go_the_way_the_file_says() {
+        use crate::animation::Way;
+        let read = |text: &str| Config::from_text(&format!("[appearance]\n{text}\n")).map(|c| c.appearance);
+        assert_eq!(read("").unwrap().open_animation, Way::Rise);
+        let a = read("open_animation = \"from-left\"\nclose_animation = \"none\"\nminimise_animation = \"fade\"").unwrap();
+        assert_eq!((a.open_animation, a.close_animation, a.minimise_animation), (Way::FromLeft, Way::None, Some(Way::Fade)));
+        assert_eq!(read("minimise_animation = \"to-button\"").unwrap().minimise_animation, Some(Way::ToButton));
+        assert!(read("open_animation = \"to-button\"").is_err() && read("close_animation = \"to-button\"").is_err());
+        assert!(read("open_animation = \"spin\"").is_err());
     }
 
     #[test]
@@ -2355,6 +2585,28 @@ mod tests {
     }
 
     #[test]
+    fn recording_settings_are_read_checked_and_quiet_by_default() {
+        let usual = Config::default().recording;
+        assert!(!usual.microphone && !usual.replay && !usual.clicks && usual.computer_sound && usual.pointer);
+        assert_eq!((usual.fps, usual.countdown, usual.replay_seconds, usual.min_free_mb), (30, 3, 30, 500));
+        let set = Config::from_text("[recording]\nfps = 60\nmicrophone = true\nfolder = \"~/v\"\ncountdown = 0\nencoder = \"software\"\n").unwrap().recording;
+        assert!(set.microphone && set.fps == 60 && set.folder == "~/v" && set.countdown == 0 && set.encoder == "software");
+        for bad in ["fps = 25", "countdown = 11", "encoder = \"gpu\"", "replay_seconds = 5", "min_free_mb = 0", "microfone = true"] {
+            assert!(Config::from_text(&format!("[recording]\n{bad}\n")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_recording_keys_are_bound_and_clash_with_nothing() {
+        let config = Config::default();
+        for (keys, action) in [("Super+Shift+R", Action::Record), ("Super+Alt+R", Action::RecordScreen), ("Super+Alt+G", Action::ReplaySave), ("Super+R", Action::Run)] {
+            let chord = Chord::parse(keys).unwrap();
+            let bound: Vec<Action> = config.shortcuts.iter().filter(|(c, _)| *c == chord).map(|(_, a)| *a).collect();
+            assert_eq!(bound, [action], "{keys}");
+        }
+    }
+
+    #[test]
     fn screenshot_settings_are_read_and_default_to_copy_and_card() {
         let usual = Config::default().screenshots;
         assert!(usual.folder.is_empty() && usual.copy && usual.card);
@@ -2389,6 +2641,10 @@ mod tests {
             "[shortcuts]\nclose = \"Shift+q\"\n",
             "[display]\nscail = 2\n",
             "[power]\nscreen_off_after = 1\n",
+            "[appearance]\nshadow_size = 65\n",
+            "[appearance]\nshadow_strength = 1.5\n",
+            "[appearance]\nshadow_strength = nan\n",
+            "[appearance]\nshadow_colour = \"black\"\n",
             "[power]\nsuspend_after = 5\n",
             "[power]\nsuspend_after_on_battery = 100000\n",
             "[power]\nsuspend_on_lid_close = 1\n",

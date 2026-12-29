@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = [".", "shm-write", "lock", "lock-sys", "gl-probe"]
+members = [".", "shm-write", "lock", "lock-sys", "gl-probe", "record"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -34,7 +34,7 @@ smithay = { git = "https://github.com/Smithay/smithay.git", rev = "840be4e6db402
 [dependencies.rustix]
 version = "1"
 optional = true
-features = ["process", "thread", "net"]
+features = ["process", "thread", "net", "fs"]
 
 # logind: suspend and the lock before sleep
 [dependencies.zbus]

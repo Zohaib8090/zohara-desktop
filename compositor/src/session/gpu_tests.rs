@@ -1887,3 +1887,65 @@ fn nvidia_copies_into_an_intel_buffer() {
         "no copy by NVIDIA into an Intel buffer gave the right picture"
     );
 }
+
+// ---------- explicit sync between the cards ----------
+
+/// This vendor's render node, with nothing set up on it.
+fn device_of(vendor: Vendor) -> DrmDeviceFd {
+    let path = node_for(vendor);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap_or_else(|e| panic!("cannot open {}: {e}", path.display()));
+    DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)))
+}
+
+/// A program draws on `draws` and says so on a timeline; the compositor waits for it, and gives the picture back, on
+/// `waits` (`explicit_sync.rs`). Checks that a point signalled on one card is seen on the other, both ways, and that the
+/// file the event loop watches becomes readable then and not before.
+fn explicit_sync_across(draws: Vendor, waits: Vendor) {
+    use smithay::{
+        reexports::{
+            drm::control::Device as _,
+            rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll},
+        },
+        wayland::drm_syncobj::{DrmTimeline, supports_syncobj_eventfd},
+    };
+    use std::os::fd::AsFd;
+
+    let (program, ours) = (device_of(draws), device_of(waits));
+    assert!(supports_syncobj_eventfd(&ours), "{waits:?} cannot signal a file: explicit sync is not offered there");
+    let timeline = program.create_syncobj(false).expect("a timeline");
+    let shared = program.syncobj_to_fd(timeline, false).expect("a file for the timeline");
+    let handle = ours.fd_to_syncobj(shared.as_fd(), false).expect("the timeline on the other card");
+    let seen = DrmTimeline::new(&ours, shared).expect("the timeline as the compositor takes it");
+
+    let file = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("eventfd");
+    ours.syncobj_eventfd(handle, 1, file.as_fd(), false).expect("watching the point");
+    let readable = |ms: i64| {
+        let wait = Timespec { tv_sec: 0, tv_nsec: ms * 1_000_000 };
+        poll(&mut [PollFd::new(&file, PollFlags::IN)], Some(&wait)).expect("poll") == 1
+    };
+    assert!(!readable(50), "the point is not signalled yet");
+    program.syncobj_timeline_signal(&[timeline], &[1]).expect("signal");
+    assert!(readable(500), "the point signalled on {draws:?} was not seen on {waits:?}");
+    assert_eq!(seen.query_signalled_point().expect("query"), 1);
+
+    ours.syncobj_timeline_signal(&[handle], &[2]).expect("signal back");
+    let mut points = [0];
+    program.syncobj_timeline_query(&[timeline], &mut points, false).expect("query back");
+    assert_eq!(points, [2], "the release signalled on {waits:?} was not seen on {draws:?}");
+}
+
+#[test]
+#[ignore = "touches both GPUs through their render nodes"]
+fn explicit_sync_nvidia_to_intel() {
+    explicit_sync_across(Vendor::Nvidia, Vendor::Intel);
+}
+
+#[test]
+#[ignore = "touches both GPUs through their render nodes"]
+fn explicit_sync_intel_to_nvidia() {
+    explicit_sync_across(Vendor::Intel, Vendor::Nvidia);
+}

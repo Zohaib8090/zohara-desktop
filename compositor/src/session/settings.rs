@@ -24,6 +24,8 @@ pub fn output_scale(scale: f64) -> Scale {
 
 impl State {
     pub fn watch_settings(&mut self) {
+        // also when there is no settings file to read
+        self.say_settings(None);
         self.read_settings();
         self.recall_text_size();
         self.recall_access();
@@ -55,6 +57,10 @@ impl State {
                 if config.tablet != self.config.tablet {
                     self.tablet.hand = None;
                 }
+                // a changed [recording] wins over what was last chosen on the toolbar or in quick settings
+                if config.recording != self.config.recording {
+                    self.record_settings_changed(&config.recording);
+                }
                 // the desktops follow the settings, and what was chosen by hand for them when the settings say the same
                 if self.layout.source.as_ref() != Some(&config.desktops) {
                     self.apply_desktops(&config.desktops);
@@ -75,9 +81,13 @@ impl State {
                 // open windows that a rule now hides are hidden at once
                 self.mark_hidden_from_capture();
                 self.apply_settings();
+                self.say_settings(None);
             }
             Ok(None) => {}
-            Err(e) => eprintln!("zohara-session: settings not used, the old ones stay. {e}"),
+            Err(e) => {
+                eprintln!("zohara-session: settings not used, the old ones stay. {e}");
+                self.say_settings(Some(&e));
+            }
         }
     }
 
@@ -101,6 +111,10 @@ impl State {
         self.pointer_used();
         self.apply_text_size();
         crate::animation::set_speed(self.config.appearance.animation_speed.map(config::Number::value));
+        self.cursors.borrow_mut().set_theme(self.config.mouse.pointer_theme.as_deref());
+        crate::dim::set_window_strength(self.config.appearance.dim_strength);
+        let look = &self.config.appearance;
+        crate::animation::set_ways(crate::animation::Ways { open: look.open_animation, close: look.close_animation, minimise: look.minimise_animation.unwrap_or(crate::animation::Way::ToButton) });
         // the keyboard
         let k = self.config.keyboard.clone();
         let keyboard = self.seat.get_keyboard().unwrap();

@@ -2702,6 +2702,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zohara-record"
+version = "0.1.0"
+dependencies = [
+ "rustix 1.1.6",
+]
+
+[[package]]
 name = "zohara-shm-write"
 version = "0.1.0"
 dependencies = [
