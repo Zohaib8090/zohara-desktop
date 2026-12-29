@@ -42,6 +42,9 @@ pub const PICTURES_ARG: &str = "--pictures-on-stdin";
 /// The argument that says standard output is the keys connection (the on-screen keyboard sends its keys through it).
 pub const KEYS_ARG: &str = "--keys-on-stdout";
 
+/// The argument that says the private line's end comes over the picture connection, before anything else there.
+pub const LINK_ARG: &str = "--link-with-pictures";
+
 /// The picture connection, taken by `keep_picture_connection` and given to `thumbs_bus::ThumbBus::start` once.
 static PICTURES: Mutex<Option<OwnedFd>> = Mutex::new(None);
 
@@ -98,11 +101,29 @@ fn is_socket(fd: impl AsFd) -> bool {
     fstat(fd).is_ok_and(|s| FileType::from_raw_mode(s.st_mode).is_socket())
 }
 
+/// The descriptor that lies beside the next byte of a socket.
+fn receive_descriptor(socket: impl AsFd) -> Option<OwnedFd> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+    recvmsg(socket, &mut [IoSliceMut::new(&mut [0u8; 1])], &mut ancillary, RecvFlags::CMSG_CLOEXEC).ok()?;
+    ancillary.drain().find_map(|m| match m {
+        RecvAncillaryMessage::ScmRights(mut descriptors) => descriptors.next(),
+        _ => None,
+    })
+}
+
 /// Takes standard input as the picture connection when `args` say it is one, and points standard input at /dev/null.
 /// Called first thing in the shell.
 pub fn keep_picture_connection(args: &[String]) {
     if !args.iter().any(|a| a == PICTURES_ARG) || !is_socket(stdin()) {
         return;
+    }
+    // the line's end comes first, beside one byte that must not be left for the picture connection to read
+    if args.iter().any(|a| a == LINK_ARG) {
+        match receive_descriptor(stdin()) {
+            Some(line) => shell_services::control::adopt_link(line),
+            None => eprintln!("zohara-shell: no private line came, so no sign of sharing or recording"),
+        }
     }
     let Ok(fd) = stdin().try_clone_to_owned() else { return };
     let pointed = File::open("/dev/null").map(|null| dup2_stdin(&null).is_ok()).unwrap_or(false);
@@ -159,6 +180,26 @@ pub fn close_to_others() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_private_lines_end_is_taken_and_what_follows_is_left() {
+        use std::io::{IoSlice, Read, Write};
+        let (mut compositor, mut shell) = UnixStream::pair().unwrap();
+        let (line, far) = UnixDatagram::pair().unwrap();
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut ancillary = rustix::net::SendAncillaryBuffer::new(&mut space);
+        let descriptors = [far.as_fd()];
+        ancillary.push(rustix::net::SendAncillaryMessage::ScmRights(&descriptors));
+        rustix::net::sendmsg(&compositor, &[IoSlice::new(&[0])], &mut ancillary, rustix::net::SendFlags::NOSIGNAL).unwrap();
+        compositor.write_all(b"wayland").unwrap();
+        let taken = UnixDatagram::from(receive_descriptor(&shell).expect("the descriptor"));
+        taken.send(b"hello").unwrap();
+        let mut buffer = [0u8; 16];
+        assert_eq!(line.recv(&mut buffer).unwrap(), 5);
+        let mut rest = [0u8; 7];
+        shell.read_exact(&mut rest).unwrap();
+        assert_eq!(&rest, b"wayland", "one byte went with the descriptor, no more");
+    }
 
     #[test]
     fn the_sender_of_a_datagram_and_the_listener_of_a_socket_are_named() {
