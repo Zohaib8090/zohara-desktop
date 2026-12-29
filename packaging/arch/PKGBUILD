@@ -16,16 +16,21 @@ depends=('glibc' 'libgcc' 'libglvnd' 'libinput>=1.28' 'libxkbcommon' 'mesa' 'pam
     'wireplumber'
     # choosing the sound output (pactl), the low-battery warning (notify-send)
     'libpulse' 'libnotify'
-    # a screenshot also goes on the clipboard
-    'wl-clipboard')
+    # Print Screen (1.5 or later for Alt+Print, one window); a screenshot also goes on the clipboard
+    'grim>=1.5' 'wl-clipboard'
+    # screen sharing in calls and OBS
+    'xdg-desktop-portal-wlr'
+    # screen recording and instant replay: ffmpeg writes the file, the sounds come from the PulseAudio side of PipeWire
+    'ffmpeg' 'pipewire-pulse')
 makedepends=('cargo')
 optdepends=(
-    'grim: Print Screen saves a picture (1.5 or later for Alt+Print, one window)'
     'udisks2: USB sticks and cards on the taskbar'
     'xdg-utils: Open on the screenshot card'
     'xwayland-satellite: X11 programs'
     'xdg-desktop-portal-kde: file dialogs and the dark colour setting for programs'
     'iio-sensor-proxy: the built-in screen turns with the laptop (tablets and 2-in-1s); nothing is turned without it'
+    'libva-mesa-driver: screen recordings encoded by an AMD graphics card'
+    'intel-media-driver: screen recordings encoded by an Intel graphics card'
 )
 backup=('etc/pam.d/zohara-lock')
 options=('!lto')
@@ -34,6 +39,7 @@ build() {
     cd "$startdir/../../compositor"
     CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked --features drm --bin zohara-session
     CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked -p zohara-lock
+    CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked -p zohara-record
     cd "$startdir/../.."
     CARGO_TARGET_DIR="$srcdir/target-shell" cargo build --release --locked -p zohara-shell
 }
@@ -41,7 +47,7 @@ build() {
 check() {
     cd "$startdir/../../compositor"
     CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked --no-fail-fast --features drm --bin zohara-session
-    CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked --no-fail-fast -p zohara-lock -p zohara-lock-sys
+    CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked --no-fail-fast -p zohara-lock -p zohara-lock-sys -p zohara-record
     cd "$startdir/../.."
     CARGO_TARGET_DIR="$srcdir/target-shell" cargo test --release --locked --no-fail-fast --workspace
 }
@@ -51,11 +57,18 @@ package() {
     install -Dm755 "$srcdir/target/release/zohara-session" "$pkgdir/usr/bin/zohara-session"
     install -Dm755 "$root/packaging/zohara-session-start" "$pkgdir/usr/bin/zohara-session-start"
     install -Dm755 "$srcdir/target/release/zohara-lock" "$pkgdir/usr/bin/zohara-lock"
+    install -Dm755 "$srcdir/target/release/zohara-record" "$pkgdir/usr/bin/zohara-record"
     install -Dm755 "$srcdir/target-shell/release/zohara-shell" "$pkgdir/usr/bin/zohara-shell"
+    # the bars and the look as they come: the Settings app shows and starts from them while nobody has chosen anything
+    "$srcdir/target-shell/release/zohara-shell" --config-dir /nonexistent --print-settings > "$srcdir/desktop.toml"
+    "$srcdir/target-shell/release/zohara-shell" --check-settings "$srcdir/desktop.toml"
+    install -Dm644 "$srcdir/desktop.toml" "$pkgdir/usr/share/zohara/desktop.toml"
     install -Dm644 "$root/docs/PRESETS.md" "$pkgdir/usr/share/doc/$pkgname/PRESETS.md"
     install -Dm644 "$root/packaging/zohara-lock.pam" "$pkgdir/etc/pam.d/zohara-lock"
     install -Dm644 "$root/packaging/zohara.desktop" "$pkgdir/usr/share/wayland-sessions/zohara.desktop"
     install -Dm644 "$root/packaging/zohara-portals.conf" "$pkgdir/usr/share/xdg-desktop-portal/zohara-portals.conf"
+    install -Dm644 "$root/packaging/share-portal.conf" "$pkgdir/usr/share/zohara/share-portal.conf"
+    install -Dm644 "$root/packaging/zohara-session.target" "$pkgdir/usr/lib/systemd/user/zohara-session.target"
     install -Dm644 "$root/compositor/SESSION.md" "$pkgdir/usr/share/doc/$pkgname/SESSION.md"
     install -Dm644 "$root/THIRD-PARTY-LICENSES.md" "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-LICENSES.md"
 }
