@@ -1,6 +1,7 @@
 //! The menu of a taskbar button. A right click or a long press opens it: the program's own actions from its `.desktop`
-//! file, New window, and Close (of the one window, or of all of the program's windows). A middle click, or a Shift+click,
-//! starts a new instance. With our compositor, End task stands below Close and ends the program after a second click.
+//! file, New window, Pin to or Unpin from the taskbar, and Close (of the one window, or of all of the program's windows). A middle
+//! click, or a Shift+click, starts a new instance. With our compositor, End task stands below Close and ends the program after a
+//! second click.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -14,6 +15,7 @@ use gtk4::{
     PropagationPhase, Separator,
 };
 use shell_adapter::{AdapterResult, AppsService};
+use shell_model::choices::MiddleClick;
 use shell_model::{AppId, WindowId, WindowInfo};
 use shell_services::control;
 
@@ -26,6 +28,11 @@ pub fn close_label(windows: usize) -> Option<&'static str> {
         1 => Some("Close window"),
         _ => Some("Close all windows"),
     }
+}
+
+/// The pin item's words for a program that is pinned or not.
+pub fn pin_label(pinned: bool) -> &'static str {
+    if pinned { "Unpin from taskbar" } else { "Pin to taskbar" }
 }
 
 /// Whether a press starts a new instance rather than showing the window: a middle click, or Shift with the left button.
@@ -69,8 +76,15 @@ impl Drop for Menu {
 }
 
 /// Gives a taskbar button its menu and its new-instance clicks. `app` is the program's id ("" when unknown) and
-/// `windows` the windows the button stands for, in the order they are closed. Keep the returned menu as long as the button.
-pub fn attach(button: &Button, app: Rc<RefCell<String>>, windows: Rc<RefCell<Vec<WindowId>>>, ctx: &PartContext) -> Menu {
+/// `windows` the windows the button stands for, in the order they are closed; `pins` the programs pinned now, by their
+/// `.desktop` names. Keep the returned menu as long as the button.
+pub fn attach(
+    button: &Button,
+    app: Rc<RefCell<String>>,
+    windows: Rc<RefCell<Vec<WindowId>>>,
+    pins: &Rc<RefCell<Vec<String>>>,
+    ctx: &PartContext,
+) -> Menu {
     let popover = Popover::new();
     popover.add_css_class("zohara-task-popover");
     // what the Menu key on a focused button opens (the bar's keys)
@@ -87,12 +101,14 @@ pub fn attach(button: &Button, app: Rc<RefCell<String>>, windows: Rc<RefCell<Vec
         let (apps, close, pop) = (apps.clone(), close.clone(), popover.downgrade());
         let emit = ctx.on_event.clone();
         let all = ctx.windows.clone();
+        let (pins, on_pin) = (Rc::clone(pins), ctx.on_pin.clone());
         popover.connect_show(move |_| {
             if let Some(emit) = &emit {
                 emit("taskmenu:opened");
             }
             let windows = windows.borrow().clone();
-            fill(&list, &pop, &app.borrow(), &windows, apps.as_ref(), close.as_ref());
+            let pin = on_pin.as_ref().map(|on_pin| (pins.borrow().clone(), Rc::clone(on_pin)));
+            fill(&list, &pop, &app.borrow(), &windows, apps.as_ref(), pin, close.as_ref());
             let end = all.as_ref().filter(|_| control::can_end_task()).and_then(|all| end_of(&app.borrow(), &windows, &all.borrow()));
             if let Some((app, title)) = end {
                 add_end_task(&list, &pop, app, title);
@@ -132,6 +148,7 @@ pub fn attach(button: &Button, app: Rc<RefCell<String>>, windows: Rc<RefCell<Vec
 
     // taken in the capture phase, before the button's own gesture. A claim does not stop another gesture of the same
     // widget, so the button's own is reset at the release, or it would also do what a plain click does
+    let (mine, shut) = (Rc::clone(&windows), ctx.on_window_close.clone());
     let launch = GestureClick::new();
     launch.set_button(0);
     launch.set_propagation_phase(PropagationPhase::Capture);
@@ -141,6 +158,19 @@ pub fn attach(button: &Button, app: Rc<RefCell<String>>, windows: Rc<RefCell<Vec
             return;
         }
         gesture.set_state(EventSequenceState::Claimed);
+        if gesture.current_button() == 2 {
+            match crate::choices::get().taskbar.middle_click {
+                MiddleClick::NewWindow => {}
+                MiddleClick::Close => {
+                    // several windows on one button: which one is meant is not said, so none is closed
+                    if let ([one], Some(shut)) = (mine.borrow().as_slice(), &shut) {
+                        shut(one.clone());
+                    }
+                    return;
+                }
+                MiddleClick::Nothing => return,
+            }
+        }
         if let Some(apps) = &apps
             && let Some(id) = entry_of(apps, &app.borrow())
         {
@@ -187,19 +217,27 @@ fn entry_of(apps: &Rc<dyn AppsService>, app: &str) -> Option<AppId> {
     crate::icons::find(&apps.list_apps(), app).map(|a| a.id.clone())
 }
 
-/// Puts the menu's items in the list: the program's actions, New window, and Close for its windows.
+/// The programs pinned now, and what pins or unpins one.
+type Pinning = (Vec<String>, Rc<dyn Fn(&str, bool)>);
+
+/// Puts the menu's items in the list: the program's actions, New window, Pin or Unpin, and Close for its windows.
 fn fill(
     list: &GtkBox,
     pop: &WeakRef<Popover>,
     app: &str,
     windows: &[WindowId],
     apps: Option<&Rc<dyn AppsService>>,
+    pin: Option<Pinning>,
     close: Option<&Rc<dyn Fn(WindowId)>>,
 ) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
     }
-    if let Some((apps, id)) = apps.and_then(|apps| Some((apps, entry_of(apps, app)?))) {
+    let entry = apps.and_then(|apps| Some((apps, entry_of(apps, app)?)));
+    // a program without an entry could not be started from its pin; one that is pinned can always be unpinned
+    let name = entry.as_ref().map_or(app, |(_, id)| id.0.as_str()).to_owned();
+    let pin = pin.map(|(pins, on_pin)| (pins.contains(&name), on_pin)).filter(|(pinned, _)| *pinned || entry.is_some());
+    if let Some((apps, id)) = entry {
         let actions = apps.actions(&id);
         for action in &actions {
             let (svc, id, action_id) = (Rc::clone(apps), id.clone(), action.id.clone());
@@ -210,6 +248,9 @@ fn fill(
         }
         let svc = Rc::clone(apps);
         add(list, pop, "New window", move || report(launch::start(&*svc, &id, true).map(|_| ())));
+    }
+    if let Some((pinned, on_pin)) = pin {
+        add(list, pop, pin_label(pinned), move || on_pin(&name, !pinned));
     }
     if let (Some(label), Some(close)) = (close_label(windows.len()), close) {
         let (all, close) = (windows.to_vec(), Rc::clone(close));
@@ -313,6 +354,12 @@ mod tests {
         assert_eq!(close_label(0), None);
         assert_eq!(close_label(1), Some("Close window"));
         assert_eq!(close_label(3), Some("Close all windows"));
+    }
+
+    #[test]
+    fn the_pin_item_says_what_it_will_do() {
+        assert_eq!(pin_label(false), "Pin to taskbar");
+        assert_eq!(pin_label(true), "Unpin from taskbar");
     }
 
     #[test]
