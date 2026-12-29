@@ -59,6 +59,7 @@ mod output_power;
 mod picture;
 mod pip;
 mod portal_relay;
+mod cube;
 mod programs;
 mod protocols;
 mod record;

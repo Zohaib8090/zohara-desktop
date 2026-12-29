@@ -138,6 +138,8 @@ pub struct State {
     pub flights: Vec<crate::animation::Flight>,
     /// Windows of the desktop shown that are still sliding in from the side.
     pub sliding: Vec<(Window, crate::animation::Sideways)>,
+    /// The turn of the desktop cube under way.
+    pub cube: Option<crate::cube::Turn>,
     /// The swipe or edge touch in hand, and the desktops following the fingers.
     pub gesture: crate::gesture_hands::Hands,
     /// Night light switched by its shortcut, over what the settings file says.
@@ -406,6 +408,7 @@ impl State {
             closed: Vec::new(),
             flights: Vec::new(),
             sliding: Vec::new(),
+            cube: None,
             gesture: Default::default(),
             night_switched: None,
             night_written: None,

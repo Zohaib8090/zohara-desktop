@@ -43,6 +43,7 @@
 //! count = 4                      # 1 to 16 desktops
 //! names = ["Work", "Home"]       # the first ones; shown on the taskbar and in the notice on a change
 //! dynamic = false                # true: empty desktops go when left, and one empty one is kept at the end
+//! switch_style = "slide"         # or "cube": the desktops turn as the sides of a cube
 //!
 //! [corners]                      # pushed into an outer corner of the screens: "none", "show-desktop",
 //! top_left = "none"              # "start-menu", "quick-settings", "overview" or "lock"; once per visit to the corner
@@ -1388,11 +1389,22 @@ pub struct Desktops {
     pub count: usize,
     pub names: Vec<String>,
     pub dynamic: bool,
+    /// How a change of desktop looks: "slide" or "cube".
+    pub switch_style: SwitchStyle,
+}
+
+/// `[desktops] switch_style`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SwitchStyle {
+    #[default]
+    Slide,
+    Cube,
 }
 
 impl Default for Desktops {
     fn default() -> Self {
-        Self { count: crate::desktops::DEFAULT, names: Vec::new(), dynamic: false }
+        Self { count: crate::desktops::DEFAULT, names: Vec::new(), dynamic: false, switch_style: SwitchStyle::Slide }
     }
 }
 
