@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Sharing test page</title>
+<!-- test only: asks to share as a call does (getDisplayMedia), and says on the console what arrives -->
+<body style="margin:0;font-family:sans-serif">
+<button id="b" style="width:100vw;height:100vh;font-size:40px">Share</button>
+<p id="p" style="margin:16px"></p>
+<script>
+const say = (...words) => console.log('SHARE ' + words.join(' '));
+let frames = 0, size = '?', middle = '?';
+// one dot of the middle of the newest picture
+const dot = new OffscreenCanvas(1, 1).getContext('2d', {willReadFrequently: true});
+document.getElementById('b').onclick = async () => {
+  let stream;
+  try { stream = await navigator.mediaDevices.getDisplayMedia({video: true}); }
+  catch (e) { say('refused', e.name); return; }
+  const track = stream.getVideoTracks()[0];
+  say('stream');
+  document.getElementById('b').remove();
+  track.addEventListener('ended', () => say('ended'));
+  // read straight from the track: a page that is covered or minimised still counts
+  const reader = new MediaStreamTrackProcessor({track}).readable.getReader();
+  setInterval(() => {
+    say('frames', frames, size, middle);
+    document.getElementById('p').textContent = `frames ${frames}, ${size}`;
+  }, 1000);
+  for (;;) {
+    const {value, done} = await reader.read();
+    if (done) { say('ended'); break; }
+    frames++;
+    size = value.displayWidth + 'x' + value.displayHeight;
+    dot.drawImage(value, value.displayWidth / 2, value.displayHeight / 2, 1, 1, 0, 0, 1, 1);
+    middle = [...dot.getImageData(0, 0, 1, 1).data.slice(0, 3)].map(v => v.toString(16).padStart(2, '0')).join('').toUpperCase();
+    value.close();
+  }
+};
+</script>
