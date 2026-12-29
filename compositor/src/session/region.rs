@@ -1,6 +1,13 @@
 //! Choosing what to picture (Super+Shift+S): a toolbar at the top of the screen picks the source (an area, a window or a
 //! screen), the delay and the pointer. An area is drawn by dragging, then moved and changed with its handles or the arrow keys.
 //! Escape goes back a step, Enter or a double click takes it. Nothing is chosen while the screen is locked.
+//!
+//! The same chooser draws the part of the screen to share (`share.rs`, `Pick::share`): an area alone, with "Share this
+//! area" and "Cancel".
+//!
+//! And it is where a recording is chosen (`record.rs`): a second row switches between Picture and Video. In video the
+//! sounds, the pointer, the click rings and the frame rate stand in place of the delay, and Record begins (with the count
+//! of `[recording] countdown`). Super+Shift+R opens it in video.
 
 use std::{cell::RefCell, time::{Duration, Instant}};
 
@@ -13,6 +20,7 @@ use smithay::{
 };
 
 use crate::{
+    record::Choices,
     shots::Shot,
     state::State,
     protocols,
@@ -23,7 +31,10 @@ use crate::{
 const LEAST: i32 = 4;
 
 /// Ids for the drawing: four shade parts, four outline sides, eight handles, then one per toolbar button.
-const IDS: usize = 8 + 8 + BUTTONS.len();
+const IDS: usize = 8 + 8 + MOST_BUTTONS;
+/// The most buttons a toolbar has, both rows.
+const MOST_BUTTONS: usize = 12;
+const _: () = assert!(SHARE_BUTTONS.len() <= MOST_BUTTONS && BUTTONS.len() + 2 <= MOST_BUTTONS && VIDEO_BUTTONS.len() + 3 <= MOST_BUTTONS);
 /// The count goes down once a second.
 const SECOND: Duration = Duration::from_secs(1);
 /// Two presses this soon, and this near, are a double click.
@@ -54,6 +65,11 @@ pub struct Pick {
     pub delay: Delay,
     /// Whether the pointer is in the picture.
     pub pointer: bool,
+    /// The area is for screen sharing, not for a picture.
+    pub share: bool,
+    /// A recording is chosen, not a picture, and what goes into it.
+    pub video: bool,
+    pub choices: Choices,
     /// The drawn area (area source), in points.
     pub area: Option<Rectangle<i32, Logical>>,
     /// The window or screen under the pointer (the other two sources), in points.
@@ -77,6 +93,9 @@ impl Pick {
             source: Source::Area,
             delay: Delay::Now,
             pointer,
+            share: false,
+            video: false,
+            choices: Choices { sound: true, mic: false, pointer: true, clicks: false, fps: 30 },
             area: None,
             hover: None,
             over: None,
@@ -87,6 +106,44 @@ impl Pick {
             last: None,
             ids: (0..IDS).map(|_| Id::new()).collect(),
             commit: Default::default(),
+        }
+    }
+
+    /// Which toolbar it has.
+    pub fn tools(&self) -> Tools {
+        match (self.share, self.video) {
+            (true, _) => Tools::Share,
+            (false, true) => Tools::Video,
+            (false, false) => Tools::Picture,
+        }
+    }
+
+    /// Whether a button is lit: chosen now, or, for Share and Record, there is something to take.
+    pub fn lit(&self, button: Button) -> bool {
+        match button {
+            Button::Share => self.area.is_some(),
+            Button::Record => match self.source {
+                Source::Area => self.area.is_some(),
+                Source::Screen => true,
+                Source::Window => false,
+            },
+            _ => chosen(button, self),
+        }
+    }
+
+    /// The words on a button.
+    pub fn label(&self, button: Button) -> &'static str {
+        label(button, if self.video { self.choices.pointer } else { self.pointer }, self.choices)
+    }
+
+    /// What the chooser says under its buttons, when there is something to say.
+    pub fn hint(&self) -> Option<&'static str> {
+        match (self.tools(), self.source) {
+            (Tools::Share, _) if self.area.is_none() => Some("Drag over the part of the screen to share. Esc cancels."),
+            (Tools::Video, Source::Area) if self.area.is_none() => Some("Drag over the part to record. Esc cancels."),
+            (Tools::Video, Source::Window) => Some("Click the window to record. Esc cancels."),
+            (Tools::Video, Source::Screen) => Some("Click a screen, or press Record. Esc cancels."),
+            _ => None,
         }
     }
 
@@ -283,6 +340,24 @@ pub enum Button {
     Delay(Delay),
     Pointer,
     Cancel,
+    /// Screen sharing's own: take the area.
+    Share,
+    /// Picture, or video.
+    Mode(bool),
+    /// A recording's own: the computer's sound, the microphone, click rings, the frame rate, and begin.
+    Sound,
+    Mic,
+    Clicks,
+    Fps,
+    Record,
+}
+
+/// Which toolbar the chooser has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tools {
+    Picture,
+    Video,
+    Share,
 }
 
 /// The buttons, left to right.
@@ -297,6 +372,19 @@ pub const BUTTONS: [Button; 8] = [
     Button::Cancel,
 ];
 
+/// A recording's first row.
+pub const VIDEO_BUTTONS: [Button; 9] = [
+    Button::Source(Source::Area),
+    Button::Source(Source::Window),
+    Button::Source(Source::Screen),
+    Button::Sound,
+    Button::Mic,
+    Button::Pointer,
+    Button::Clicks,
+    Button::Fps,
+    Button::Cancel,
+];
+
 const BUTTON_W: i32 = 96;
 const BUTTON_H: i32 = 30;
 const GAP: i32 = 6;
@@ -304,8 +392,19 @@ const TOP: i32 = 12;
 const MARGIN: i32 = 12;
 
 /// The words on a button; the pointer's button says whether it is in the picture.
-pub fn label(button: Button, pointer: bool) -> &'static str {
+pub fn label(button: Button, pointer: bool, choices: Choices) -> &'static str {
     match button {
+        Button::Mode(false) => "Picture",
+        Button::Mode(true) => "Video",
+        Button::Sound if choices.sound => "Sound on",
+        Button::Sound => "Sound off",
+        Button::Mic if choices.mic => "Mic on",
+        Button::Mic => "Mic off",
+        Button::Clicks if choices.clicks => "Clicks on",
+        Button::Clicks => "Clicks off",
+        Button::Fps if choices.fps >= 60 => "60 fps",
+        Button::Fps => "30 fps",
+        Button::Record => "Record",
         Button::Source(Source::Area) => "Area",
         Button::Source(Source::Window) => "Window",
         Button::Source(Source::Screen) => "Screen",
@@ -315,37 +414,63 @@ pub fn label(button: Button, pointer: bool) -> &'static str {
         Button::Pointer if pointer => "Pointer on",
         Button::Pointer => "Pointer off",
         Button::Cancel => "Cancel",
+        Button::Share => "Share this area",
     }
 }
 
-/// The toolbar at the top of `screen`: one box per button, centred, narrower on a small screen.
-pub fn toolbar(screen: Rectangle<i32, Logical>) -> Vec<(Button, Rectangle<i32, Logical>)> {
-    let n = BUTTONS.len() as i32;
-    let room = (screen.size.w - 2 * MARGIN - (n - 1) * GAP).max(n);
-    let w = (room / n).min(BUTTON_W);
-    let x0 = screen.loc.x + (screen.size.w - (n * w + (n - 1) * GAP)) / 2;
-    BUTTONS
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            let x = x0 + i as i32 * (w + GAP);
-            (*b, Rectangle::new((x, screen.loc.y + TOP).into(), (w, BUTTON_H).into()))
-        })
-        .collect()
+/// The buttons while a part of the screen to share is drawn.
+pub const SHARE_BUTTONS: [Button; 2] = [Button::Share, Button::Cancel];
+/// Its buttons are wider: "Share this area" must fit.
+const SHARE_BUTTON_W: i32 = 150;
+
+/// The toolbar at the top of `screen`: one box per button, centred, narrower on a small screen. A picture's and a
+/// recording's have a second row with the switch between the two, at the same place in both (a second click must not
+/// land on another button), and for a recording Record stands beside it.
+pub fn toolbar(screen: Rectangle<i32, Logical>, tools: Tools) -> Vec<(Button, Rectangle<i32, Logical>)> {
+    let (first, widest): (&[Button], i32) = match tools {
+        Tools::Share => (&SHARE_BUTTONS, SHARE_BUTTON_W),
+        Tools::Picture => (&BUTTONS, BUTTON_W),
+        Tools::Video => (&VIDEO_BUTTONS, BUTTON_W),
+    };
+    let row = |buttons: &[Button], y: i32| {
+        let n = buttons.len() as i32;
+        let room = (screen.size.w - 2 * MARGIN - (n - 1) * GAP).max(n);
+        let w = (room / n.max(1)).min(widest);
+        let x0 = screen.loc.x + (screen.size.w - (n * w + (n - 1) * GAP)) / 2;
+        let place = move |(i, b): (usize, &Button)| (*b, Rectangle::new((x0 + i as i32 * (w + GAP), y).into(), (w, BUTTON_H).into()));
+        buttons.iter().enumerate().map(place).collect::<Vec<_>>()
+    };
+    let mut boxes = row(first, screen.loc.y + TOP);
+    if tools != Tools::Share {
+        let switch = row(&[Button::Mode(false), Button::Mode(true)], screen.loc.y + TOP + BUTTON_H + GAP);
+        if let (Tools::Video, Some((_, video))) = (tools, switch.last()) {
+            let beside = Rectangle::new((video.loc.x + video.size.w + 3 * GAP, video.loc.y).into(), video.size);
+            boxes.extend(switch.iter().copied());
+            boxes.push((Button::Record, beside));
+        } else {
+            boxes.extend(switch);
+        }
+    }
+    boxes
 }
 
 /// The button under `at` on the toolbar of `screen`.
-pub fn button_at(screen: Rectangle<i32, Logical>, at: Point<f64, Logical>) -> Option<Button> {
-    toolbar(screen).into_iter().find(|(_, r)| inside(*r, at)).map(|(b, _)| b)
+pub fn button_at(screen: Rectangle<i32, Logical>, at: Point<f64, Logical>, tools: Tools) -> Option<Button> {
+    toolbar(screen, tools).into_iter().find(|(_, r)| inside(*r, at)).map(|(b, _)| b)
 }
 
-/// Whether a button is the one chosen now (the source, the delay, or the pointer).
-pub fn chosen(button: Button, source: Source, delay: Delay, pointer: bool) -> bool {
+/// Whether a button is the one chosen now (the source, the delay, what is switched on, or picture or video).
+pub fn chosen(button: Button, pick: &Pick) -> bool {
     match button {
-        Button::Source(s) => s == source,
-        Button::Delay(d) => d == delay,
-        Button::Pointer => pointer,
-        Button::Cancel => false,
+        Button::Source(s) => s == pick.source,
+        Button::Delay(d) => d == pick.delay,
+        Button::Pointer if pick.video => pick.choices.pointer,
+        Button::Pointer => pick.pointer,
+        Button::Mode(video) => video == pick.video,
+        Button::Sound => pick.choices.sound,
+        Button::Mic => pick.choices.mic,
+        Button::Clicks => pick.choices.clicks,
+        Button::Cancel | Button::Share | Button::Fps | Button::Record => false,
     }
 }
 
@@ -356,15 +481,36 @@ impl State {
     }
 
     pub fn start_pick(&mut self) {
+        self.open_pick(Tools::Picture);
+    }
+
+    /// The chooser for the part of the screen to share. False when it cannot be shown now.
+    pub fn start_share_pick(&mut self) -> bool {
+        self.open_pick(Tools::Share)
+    }
+
+    /// The chooser for a recording (Super+Shift+R, quick settings).
+    pub fn start_record_pick(&mut self) {
+        self.open_pick(Tools::Video);
+    }
+
+    /// What goes into the next recording: what was last chosen, else the settings.
+    fn record_choices(&self) -> Choices {
+        self.record.chosen.unwrap_or_else(|| Choices::of(&self.config.recording))
+    }
+
+    fn open_pick(&mut self, tools: Tools) -> bool {
         if self.lock.locked || self.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
-            return;
+            return false;
         }
         self.end_pick();
-        self.pick = Some(Pick::new(false));
+        let choices = self.record_choices();
+        self.pick = Some(Pick { share: tools == Tools::Share, video: tools == Tools::Video, choices, ..Pick::new(false) });
         self.pick_hover(self.pointer_location);
         // the program under the pointer loses it
         self.pointer_to(self.pointer_location, smithay::backend::input::InputTime::now());
         self.pick_cursor();
+        true
     }
 
     /// Takes the chooser away, with its countdown, and the colour picker; nothing is taken.
@@ -376,6 +522,10 @@ impl State {
             }
             self.cursor_status = CursorImageStatus::default_named();
             self.pointer_back_later();
+            // closed without an area: the program that asked to share is told no
+            if pick.share {
+                self.share_area(None);
+            }
         }
     }
 
@@ -453,6 +603,27 @@ impl State {
     fn pick_button(&mut self, button: Button) {
         match button {
             Button::Cancel => return self.end_pick(),
+            Button::Share => return self.choose_pick(),
+            // a window is chosen by a click on it: what lies under this button was not chosen
+            Button::Record if self.pick.as_ref().is_some_and(|p| p.source == Source::Window) => {}
+            Button::Record => return self.choose_pick(),
+            Button::Mode(video) => {
+                if let Some(pick) = self.pick.as_mut() {
+                    pick.video = video;
+                }
+            }
+            Button::Sound | Button::Mic | Button::Clicks | Button::Fps => {
+                if let Some(pick) = self.pick.as_mut() {
+                    let c = &mut pick.choices;
+                    match button {
+                        Button::Sound => c.sound = !c.sound,
+                        Button::Mic => c.mic = !c.mic,
+                        Button::Clicks => c.clicks = !c.clicks,
+                        _ => c.fps = if c.fps >= 60 { 30 } else { 60 },
+                    }
+                    self.record.chosen = Some(pick.choices);
+                }
+            }
             Button::Source(source) => {
                 if let Some(pick) = self.pick.as_mut() {
                     if pick.source != source {
@@ -471,7 +642,12 @@ impl State {
             }
             Button::Pointer => {
                 if let Some(pick) = self.pick.as_mut() {
-                    pick.pointer = !pick.pointer;
+                    if pick.video {
+                        pick.choices.pointer = !pick.choices.pointer;
+                        self.record.chosen = Some(pick.choices);
+                    } else {
+                        pick.pointer = !pick.pointer;
+                    }
                 }
             }
         }
@@ -487,7 +663,7 @@ impl State {
         if pick.drag.is_some() || pick.left.is_some() {
             return;
         }
-        if let Some(button) = button_at(screen, at) {
+        if let Some(button) = button_at(screen, at, pick.tools()) {
             return self.pick_button(button);
         }
         // what a finger touches is chosen, not what the mouse pointer happens to be over
@@ -631,7 +807,8 @@ impl State {
         if pick.left.is_some() || pick.chosen().is_none_or(|r| r.size.w < LEAST || r.size.h < LEAST) {
             return;
         }
-        if pick.delay == Delay::Now {
+        // a recording counts by its own setting (`record.rs`)
+        if pick.delay == Delay::Now || pick.video {
             return self.take_chosen();
         }
         let secs = pick.delay.secs();
@@ -658,8 +835,26 @@ impl State {
 
     /// Ends the chooser, then takes the picture of what it chose (with the pointer if asked).
     fn take_chosen(&mut self) {
-        let Some(pick) = self.pick.as_ref() else { return };
+        let Some(pick) = self.pick.as_mut() else { return };
+        if std::mem::take(&mut pick.share) {
+            let area = pick.area;
+            self.end_pick();
+            return self.share_area(area);
+        }
         let (source, pointer, chosen, over) = (pick.source, pick.pointer, pick.chosen(), pick.over.clone());
+        if pick.video {
+            let choices = pick.choices;
+            self.end_pick();
+            self.record.chosen = Some(choices);
+            let target = match source {
+                Source::Area | Source::Screen => chosen.and_then(|r| self.record_area(r)),
+                Source::Window => over.and_then(|w| self.record_window(&w)),
+            };
+            if let Some(target) = target {
+                self.record_start(target, choices);
+            }
+            return;
+        }
         let shot = match source {
             Source::Area | Source::Screen => chosen.map(Shot::Part),
             Source::Window => over.and_then(|w| self.window_shot(&w)),
@@ -779,8 +974,9 @@ mod tests {
     #[test]
     fn the_toolbar_is_one_row_of_eight_boxes_at_the_top_centre() {
         let screen = rect(0, 0, 1280, 800);
-        let boxes = toolbar(screen);
-        assert_eq!(boxes.len(), BUTTONS.len());
+        let all = toolbar(screen, Tools::Picture);
+        let boxes = &all[..BUTTONS.len()];
+        assert_eq!(all.iter().skip(BUTTONS.len()).map(|b| b.0).collect::<Vec<_>>(), [Button::Mode(false), Button::Mode(true)], "the switch is below");
         assert!(boxes.iter().all(|(_, r)| r.loc.y == TOP && r.size.h == BUTTON_H && inside(screen, Point::from((f64::from(r.loc.x), f64::from(r.loc.y))))));
         for pair in boxes.windows(2) {
             assert!(pair[0].1.loc.x + pair[0].1.size.w < pair[1].1.loc.x, "boxes must not touch");
@@ -788,8 +984,19 @@ mod tests {
         let (first, last) = (boxes[0].1, boxes[boxes.len() - 1].1);
         assert_eq!(first.loc.x - screen.loc.x, screen.size.w - (last.loc.x + last.size.w - screen.loc.x), "centred");
         // a small screen still fits every box inside it
-        let small = toolbar(rect(0, 0, 500, 300));
+        let small = toolbar(rect(0, 0, 500, 300), Tools::Picture);
         assert!(small.iter().all(|(_, r)| r.loc.x >= 0 && r.loc.x + r.size.w <= 500));
+    }
+
+    #[test]
+    fn sharing_has_two_buttons_of_its_own_and_none_of_the_pictures() {
+        let screen = rect(0, 0, 1280, 800);
+        let boxes = toolbar(screen, Tools::Share);
+        assert_eq!(boxes.iter().map(|b| b.0).collect::<Vec<_>>(), [Button::Share, Button::Cancel]);
+        let (first, last) = (boxes[0].1, boxes[1].1);
+        assert_eq!(first.loc.x, screen.size.w - (last.loc.x + last.size.w), "centred");
+        assert!(boxes.iter().all(|(b, r)| button_at(screen, Point::from((f64::from(r.loc.x + 1), f64::from(r.loc.y + 1))), Tools::Share) == Some(*b)));
+        assert!(!BUTTONS.contains(&Button::Share));
     }
 
     #[test]
@@ -809,13 +1016,43 @@ mod tests {
     #[test]
     fn a_click_on_a_button_finds_it_and_the_chosen_one_is_marked() {
         let screen = rect(0, 0, 1280, 800);
-        let (b, r) = toolbar(screen)[7];
+        let (b, r) = toolbar(screen, Tools::Picture)[7];
         assert_eq!(b, Button::Cancel);
-        assert_eq!(button_at(screen, Point::from((f64::from(r.loc.x + 1), f64::from(r.loc.y + 1)))), Some(Button::Cancel));
-        assert_eq!(button_at(screen, Point::from((640.0, 400.0))), None);
-        assert!(chosen(Button::Delay(Delay::Three), Source::Area, Delay::Three, false));
-        assert!(!chosen(Button::Pointer, Source::Area, Delay::Now, false));
+        assert_eq!(button_at(screen, Point::from((f64::from(r.loc.x + 1), f64::from(r.loc.y + 1))), Tools::Picture), Some(Button::Cancel));
+        assert_eq!(button_at(screen, Point::from((640.0, 400.0)), Tools::Picture), None);
+        let mut pick = Pick::new(false);
+        pick.delay = Delay::Three;
+        assert!(chosen(Button::Delay(Delay::Three), &pick));
+        assert!(!chosen(Button::Pointer, &pick));
+        assert!(chosen(Button::Mode(false), &pick) && !chosen(Button::Mode(true), &pick));
         assert_eq!(Delay::Ten.secs(), 10);
+    }
+
+    #[test]
+    fn a_recordings_toolbar_has_its_switches_and_record_in_the_second_row() {
+        let screen = rect(0, 0, 1280, 800);
+        let boxes = toolbar(screen, Tools::Video);
+        assert_eq!(boxes.len(), VIDEO_BUTTONS.len() + 3);
+        assert!(boxes.len() <= MOST_BUTTONS);
+        assert_eq!(boxes.last().unwrap().0, Button::Record);
+        // the switch does not move when it is used
+        let switch = |tools| toolbar(screen, tools).into_iter().filter(|b| matches!(b.0, Button::Mode(_))).collect::<Vec<_>>();
+        assert_eq!(switch(Tools::Picture), switch(Tools::Video));
+        for (b, r) in &boxes {
+            assert_eq!(button_at(screen, Point::from((f64::from(r.loc.x + 2), f64::from(r.loc.y + 2))), Tools::Video), Some(*b), "{b:?} is not under another");
+            assert!(r.loc.x >= 0 && r.loc.x + r.size.w <= screen.size.w);
+        }
+        // a narrow screen still holds them
+        assert!(toolbar(rect(0, 0, 800, 600), Tools::Video).iter().all(|(_, r)| r.loc.x >= 0 && r.loc.x + r.size.w <= 800 && r.size.w >= 70));
+        let mut pick = Pick::new(false);
+        pick.video = true;
+        assert_eq!(pick.tools(), Tools::Video);
+        assert!(pick.lit(Button::Sound) && !pick.lit(Button::Mic) && pick.lit(Button::Pointer) && !pick.lit(Button::Record));
+        assert_eq!((pick.label(Button::Mic), pick.label(Button::Fps), pick.label(Button::Pointer)), ("Mic off", "30 fps", "Pointer on"));
+        pick.area = Some(rect(0, 0, 100, 100));
+        assert!(pick.lit(Button::Record));
+        pick.source = Source::Window;
+        assert!(!pick.lit(Button::Record), "a window is clicked, not recorded with the button");
     }
 
     #[test]
