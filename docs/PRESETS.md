@@ -72,7 +72,7 @@ type = "spacer"
 type = "launcher-button"
 [[bar.part]]
 type = "tasks"
-pinned = ["org.kde.dolphin", "firefox"]
+pinned = ["org.kde.dolphin", "firefox"]   # also changed by Pin and Unpin in a taskbar button's menu
 group = true
 [[bar.part]]
 type = "spacer"
@@ -85,8 +85,8 @@ show_date = true
 [launcher]
 style = "grid-with-folders"   # a short name, like the animations; the shell ignores one it does not know
 width = 720                   # 320 .. 1600
-recommended = true
-rank_by_use = true            # the default: programs started often come first in search; false records nothing
+recommended = true            # false: no Recommended row
+rank_by_use = true            # the default: programs started often come first in search and "Recommended"; false records nothing
 ```
 
 ## Sizes: every part on its own
@@ -164,6 +164,8 @@ opened only by a click.
 [notifications]               # how they are shown
 popup_seconds = 5             # 1 .. 60: how long a pop-up stays when its program does not say
 hide_when_locked = true       # only the program's name while the screen is locked
+quiet_fullscreen = true       # do not disturb while the window in use is full screen
+quiet_sharing = true          # do not disturb while the screen, or a part of it, is shared (a call, a recording)
 ```
 
 **The window of sizes** ("Desktop sizes" in the start menu, `settings` on the shell's control pipe, or
@@ -191,7 +193,9 @@ whole session, a card per monitor, and the Settings page with the switches.
 
 ## Parts (grows with the shell; each has typed options and a keyboard path)
 
-launcher-button, tasks, pinned-apps, spacer, separator, clock, calendar, tray, quick-settings, volume, network, battery, media, notifications, workspaces, window-title, app-menu, show-desktop, keyboard-layout, search, island, dock, dock-folder, weather, system-monitor.
+launcher-button, tasks, pinned-apps, spacer, separator, clock, calendar, tray, quick-settings, volume, network, battery, media, notifications, workspaces, window-title, app-menu, show-desktop, keyboard-layout, search, island, dock, dock-folder, weather, system-monitor, drives, task-view, screen-share, recording. The last four are put on a
+bar by themselves when a preset places none; `screen-share` and `recording` take no room while nothing is shared or
+recorded.
 
 ## Stages
 
@@ -209,3 +213,32 @@ launcher-button, tasks, pinned-apps, spacer, separator, clock, calendar, tray, q
 | Hyprland style | Floating pill-shaped bars and an island | Tiling with gaps |
 
 Take the ideas of these styles; do not copy another product's icons, logos, wallpapers or name artwork.
+
+## Taskbar, clock and volume card
+
+What the parts do, apart from how large they are. Every key can be left out; a change applies while the shell runs.
+
+```toml
+[taskbar]
+middle_click = "new-window"   # or "close", "nothing"
+active_click = "minimise"     # a click on the window in use; or "keep"
+wheel = "windows"             # over the buttons: next window; "volume": over the whole bar; or "nothing"
+labels = "title"              # or "program", "none"
+show_after_ms = 0             # a hiding bar: the wait at the edge, and after the pointer left (0 to 3000)
+hide_after_ms = 250
+
+[clock]                       # a bar at the top or bottom; strftime words, empty for the clock's own
+format = "%H:%M"
+second_line = "%d/%m/%Y"
+
+[osd]                         # the card of a volume or light key
+place = "bottom"              # or "top", "center"
+shown_ms = 1500
+
+[notifications]
+corner = "auto"               # beside the bar; or "top-left", "top-right", "bottom-left", "bottom-right"
+most = 4                      # pop-ups at once, 1 to 8
+```
+
+`zohara-shell --print-settings` writes the settings in use as a whole file, and `--check-settings FILE` says whether a file
+would be taken. The package has the settings it starts with in `/usr/share/zohara/desktop.toml`.
