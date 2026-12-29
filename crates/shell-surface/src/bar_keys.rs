@@ -41,7 +41,7 @@ impl BarGroup {
 pub fn group_of(kind: &str) -> Option<BarGroup> {
     Some(match kind {
         "launcher-button" | "task-view" | "workspaces" | "tasks" | "pinned-apps" | "dock" => BarGroup::Tasks,
-        "tray" | "quick-settings" | "volume" | "network" | "battery" | "drives" | "keyboard-layout" | "notifications"
+        "tray" | "quick-settings" | "volume" | "network" | "battery" | "drives" | "screen-share" | "recording" | "keyboard-layout" | "notifications"
         | "clock" | "calendar" | "show-desktop" => BarGroup::Status,
         _ => return None,
     })
@@ -412,7 +412,7 @@ mod tests {
         for kind in ["launcher-button", "tasks", "task-view", "workspaces"] {
             assert_eq!(group_of(kind), Some(BarGroup::Tasks), "{kind}");
         }
-        for kind in ["tray", "quick-settings", "clock", "notifications", "drives", "keyboard-layout", "show-desktop"] {
+        for kind in ["tray", "quick-settings", "clock", "notifications", "drives", "screen-share", "recording", "keyboard-layout", "show-desktop"] {
             assert_eq!(group_of(kind), Some(BarGroup::Status), "{kind}");
         }
         for kind in ["spacer", "separator", "weather", "nonsense", ""] {
