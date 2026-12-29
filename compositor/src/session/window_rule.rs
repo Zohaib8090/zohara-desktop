@@ -7,13 +7,15 @@
 //! "foot" = { title = "scratch*", size = [800, 500], center = true }
 //! "x*" = { start = "left", title = "*term*" }        # patterns: * any text, ? one character
 //! "keys" = { app_id = "org.keepassxc.*", hide_from_capture = true, above = true, desktop = 2, screen = "DP-1" }
+//! "notes" = { below = true }                          # stays behind the other windows; not together with above
 //! "*" = { title = "*bank*", hide_from_capture = true }   # the name on the left is the program: "*" is any
 //! "mpv" = { opacity = 0.9, corner_radius = 0, animation = false, idle_inhibit = "fullscreen", on_all_desktops = true }
 //! "gimp" = { keep_aspect = true, no_border = true }   # resized in its proportions; no title bar, border or shadow from us
 //! "clock" = { pip = true }                            # opens small in a corner, above the others, on all desktops
 //! ```
 //!
-//! `blur = false` and `shadow = false` are accepted and change nothing: this compositor draws neither.
+//! `shadow = false` leaves the shadow of a frame of ours out, `shadow = true` draws it also when the settings switch
+//! shadows off. `blur = false` is accepted and changes nothing: this compositor draws none.
 
 use crate::{config::Start, desktops::MOST};
 
@@ -28,7 +30,7 @@ const MOST_SIDE: i64 = 16_384;
 /// Keys a table may hold. Others are named in the log.
 const KEYS: &[&str] = &[
     "app_id", "title", "start", "size", "position", "center", "desktop", "screen", "opacity", "blur", "shadow", "animation",
-    "corner_radius", "above", "on_all_desktops", "idle_inhibit", "hide_from_capture", "keep_aspect", "no_border", "pip",
+    "corner_radius", "above", "below", "on_all_desktops", "idle_inhibit", "hide_from_capture", "keep_aspect", "no_border", "pip",
 ];
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -52,6 +54,10 @@ pub struct Rule {
     pub animation: Option<bool>,
     pub corner_radius: Option<u8>,
     pub above: bool,
+    /// Kept behind the other windows.
+    pub below: bool,
+    /// Whether a frame of ours throws a shadow; `None`: as the settings say.
+    pub shadow: Option<bool>,
     pub on_all_desktops: bool,
     /// The screen stays on while this window is full screen.
     pub awake_fullscreen: bool,
@@ -113,15 +119,16 @@ pub fn parse(key: &str, value: &toml::Value) -> Result<Rule, String> {
     };
     rule.center = yes("center")?.unwrap_or(false);
     rule.above = yes("above")?.unwrap_or(false);
+    rule.below = yes("below")?.unwrap_or(false);
+    rule.shadow = yes("shadow")?;
     rule.on_all_desktops = yes("on_all_desktops")?.unwrap_or(false);
     rule.hide_from_capture = yes("hide_from_capture")?.unwrap_or(false);
     rule.keep_aspect = yes("keep_aspect")?.unwrap_or(false);
     rule.no_border = yes("no_border")?.unwrap_or(false);
     rule.pip = yes("pip")?.unwrap_or(false);
     rule.animation = yes("animation")?;
-    // nothing to change: neither is drawn
+    // nothing to change: none is drawn
     yes("blur")?;
-    yes("shadow")?;
     if let Some(v) = table.get("desktop") {
         let n = v.as_integer().filter(|n| (1..=MOST as i64).contains(n));
         rule.desktop = Some(n.ok_or_else(|| format!("desktop is 1 to {MOST}"))? as usize - 1);
@@ -143,6 +150,13 @@ pub fn parse(key: &str, value: &toml::Value) -> Result<Rule, String> {
         if !rule.awake_fullscreen {
             return Err("idle_inhibit is \"fullscreen\"".into());
         }
+    }
+    if rule.above && rule.below {
+        return Err("above and below are not used together".into());
+    }
+    // a small window is above the others
+    if rule.pip && rule.below {
+        return Err("pip and below are not used together".into());
     }
     if rule.center && rule.position.is_some() {
         return Err("center and position are not used together".into());
@@ -279,6 +293,9 @@ mod tests {
             "{ keep_aspect = 1 }",
             "{ no_border = \"true\" }",
             "{ screen = \"\" }",
+            "{ above = true, below = true }",
+            "{ pip = true, below = true }",
+            "{ shadow = 1 }",
             "{ app_id = \"foot\" }",
             "{ size = [0, 10] }",
             "{ size = [800] }",
@@ -303,7 +320,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!((r.desktop, r.screen.as_deref(), r.opacity), (Some(1), Some("DP-1"), Some(0.5)));
-        assert_eq!((r.animation, r.corner_radius), (Some(false), Some(0)));
+        assert_eq!((r.animation, r.corner_radius, r.shadow), (Some(false), Some(0), Some(false)));
+        assert!(!r.below);
+        assert!(parse("x", &table("{ below = true }")).unwrap().below);
+        assert_eq!(parse("x", &table("{ below = true }")).unwrap().shadow, None, "as the settings say");
         assert!(r.above && r.on_all_desktops && r.awake_fullscreen && r.hide_from_capture);
         let r = parse("x", &table("{ keep_aspect = true, no_border = true }")).unwrap();
         assert!(r.keep_aspect && r.no_border);

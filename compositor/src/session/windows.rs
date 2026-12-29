@@ -7,6 +7,7 @@ use std::{
     time::Instant,
 };
 
+use crate::config::DragSnap;
 use crate::frame::layouts;
 use crate::frame::of_program;
 use crate::window_memory;
@@ -14,7 +15,7 @@ use crate::window_rule;
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
     wayland::compositor::with_states,
-    desktop::{LayerSurface, Window, WindowSurfaceType, layer_map_for_output, space::RenderZindex},
+    desktop::{LayerMap, LayerSurface, Window, WindowSurfaceType, layer_map_for_output, space::RenderZindex},
     output::Output,
     reexports::{wayland_protocols::xdg::shell::server::xdg_toplevel, wayland_server::{Resource, protocol::wl_surface::WlSurface}},
     utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Size},
@@ -178,6 +179,8 @@ struct Placement {
     desktop: usize,
     /// Drawn and clicked before the other windows.
     above: bool,
+    /// Drawn and clicked behind the other windows.
+    below: bool,
     /// On every virtual desktop.
     sticky: bool,
     /// Whether the window has been moved fully onto the screen once its size was known.
@@ -216,6 +219,8 @@ struct RuleLook {
     opacity: Option<f32>,
     still: bool,
     corner_radius: Option<u8>,
+    /// Whether our frame throws a shadow; `None`: as the settings say.
+    shadow: Option<bool>,
     awake_fullscreen: bool,
     /// Resized in its proportions, always (`keep_aspect`).
     keep_aspect: bool,
@@ -295,6 +300,11 @@ pub fn no_border(window: &Window) -> bool {
 
 pub fn corner_radius_of(window: &Window) -> Option<u8> {
     placement(window).look.corner_radius
+}
+
+/// What a rule says about the shadow of the window's frame.
+pub fn shadow_of(window: &Window) -> Option<bool> {
+    placement(window).look.shadow
 }
 
 pub fn keeps_awake_fullscreen(window: &Window) -> bool {
@@ -415,6 +425,39 @@ pub fn set_desktop(window: &Window, desktop: usize) {
 
 pub fn is_above(window: &Window) -> bool {
     placement(window).above
+}
+
+pub fn is_below(window: &Window) -> bool {
+    placement(window).below
+}
+
+/// Where a window is among the layers of windows: the higher, the further in front. One kept below is no longer below
+/// while it is full screen, or it could never cover its screen.
+fn layer_of(above: bool, below: bool, mode: Mode) -> u8 {
+    let shell = RenderZindex::Shell as u8;
+    match (above, below) {
+        (true, _) => shell + 5,
+        (false, true) if mode != Mode::Fullscreen => shell - 5,
+        _ => shell,
+    }
+}
+
+/// Which window "next window" goes to: the backmost of the usual ones (`plain`, by when it was last in use), or the
+/// longest unused of those kept below (`kept`, from the back) when that has been left alone for longer still. Those
+/// are always at the back, so the backmost alone would be one of them for ever.
+fn next_of(plain: Option<u64>, kept: &[u64]) -> Option<Next> {
+    let oldest = (0..kept.len()).min_by_key(|&i| kept[i]);
+    match (plain, oldest) {
+        (Some(plain), Some(i)) if kept[i] < plain => Some(Next::Kept(i)),
+        (Some(_), _) => Some(Next::Plain),
+        (None, i) => i.map(Next::Kept),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Plain,
+    Kept(usize),
 }
 
 pub fn is_sticky(window: &Window) -> bool {
@@ -782,7 +825,7 @@ impl State {
         let output = self.output_at(pos);
         let full = output.as_ref().and_then(|o| self.fullscreen_on(o));
         // before the map of layers is taken below: it is locked, and taking it twice would freeze the session
-        let dialog = self.admin_dialog();
+        let dialog = self.guarded_dialog();
         let layer_hit = |layers: &[Layer]| -> Option<Hit> {
             let output = output.as_ref()?;
             let geo = self.space.output_geometry(output)?;
@@ -790,7 +833,7 @@ impl State {
             let rel = pos - geo.loc.to_f64();
             for &layer in layers {
                 // topmost first; a surface whose input region does not take the point lets it through to the next one
-                for l in map.layers_on(layer).rev().filter(|l| !self.barred_by_dialog(dialog.as_ref(), l)) {
+                for l in self.front_to_back(&map, layer).iter().filter(|l| !self.barred_by_dialog(dialog.as_ref(), l)) {
                     let lgeo = map.layer_geometry(l).unwrap_or_default();
                     if let Some((surface, p)) = l.surface_under(rel - lgeo.loc.to_f64(), WindowSurfaceType::ALL) {
                         let origin = (p + lgeo.loc + geo.loc).to_f64();
@@ -1076,7 +1119,15 @@ impl State {
     /// Shows the next window: minimised ones first, then the one longest left alone.
     pub fn next_window(&mut self) {
         let minimised = self.minimized.iter().find(|w| desktop_of(w) == self.desktop).cloned();
-        let next = minimised.or_else(|| self.space.elements().next().cloned());
+        let next = minimised.or_else(|| {
+            let (kept, plain): (Vec<&Window>, Vec<&Window>) = self.space.elements().partition(|w| is_below(w));
+            let used = |w: &Window| placement(w).used;
+            let stamps: Vec<u64> = kept.iter().map(|w| used(w)).collect();
+            match next_of(plain.first().map(|w| used(w)), &stamps)? {
+                Next::Plain => plain.first().map(|w| (*w).clone()),
+                Next::Kept(i) => kept.get(i).map(|w| (*w).clone()),
+            }
+        });
         if let Some(next) = next {
             self.focus_window(&next);
         }
@@ -1084,9 +1135,31 @@ impl State {
 
     /// Keeps a window before the others, or stops doing so.
     pub fn set_above(&mut self, window: &Window, above: bool) {
-        placement(window).above = above;
-        let shell = RenderZindex::Shell as u8;
-        window.override_z_index(if above { shell + 5 } else { shell });
+        {
+            let mut p = placement(window);
+            p.above = above;
+            p.below &= !above;
+        }
+        self.restack(window);
+    }
+
+    /// Keeps a window behind the others, or stops doing so. Its dialogs stay before it, where they can be answered.
+    pub fn set_below(&mut self, window: &Window, below: bool) {
+        {
+            let mut p = placement(window);
+            p.below = below;
+            p.above &= !below;
+        }
+        self.restack(window);
+    }
+
+    /// Puts a window in front in the layer it belongs to now.
+    fn restack(&mut self, window: &Window) {
+        let layer = {
+            let p = placement(window);
+            layer_of(p.above, p.below, p.mode)
+        };
+        window.override_z_index(layer);
         if self.space.element_location(window).is_some() {
             self.space.raise_element(window, false);
         }
@@ -1118,7 +1191,7 @@ impl State {
         placement(window).hidden_at = at;
         window.set_activated(false);
         // towards its button on the taskbar, when the taskbar has said where that is; otherwise it fades where it is
-        let to_button = self.button_of(window).is_some_and(|button| self.morph_away(window, Rectangle::new(at, window.geometry().size), button));
+        let to_button = self.flies_to_button() && self.button_of(window).is_some_and(|button| self.morph_away(window, Rectangle::new(at, window.geometry().size), button));
         self.flights.retain(|f| &f.window != window);
         self.space.unmap_elem(window);
         self.minimized.push(window.clone());
@@ -1387,6 +1460,10 @@ impl State {
         if let Some((zone, layout)) = self.bar_zone(window, &output, at) {
             return Some((DropAt::Zone(zone, layout), output));
         }
+        let snaps = self.config.windows.drag_snap;
+        if snaps == DragSnap::Off {
+            return None;
+        }
         let screen = self.space.output_geometry(&output)?.to_f64();
         let edge = if finger { EDGE_FINGER } else { EDGE_POINTER };
         // an edge shared with a neighbouring screen is a way through, not a place to snap to
@@ -1403,7 +1480,7 @@ impl State {
             DropAt::Part(Side::of(true, upper))
         } else if at.x >= screen.loc.x + screen.size.w - 1.0 - edge && open(screen.loc.x + screen.size.w) {
             DropAt::Part(Side::of(false, upper))
-        } else if at.y <= screen.loc.y + edge {
+        } else if at.y <= screen.loc.y + edge && snaps == DragSnap::All {
             DropAt::Whole
         } else {
             return None;
@@ -1493,6 +1570,10 @@ impl State {
                 p.mode = Mode::Fullscreen;
             }
         }
+        // one kept below comes before the others for as long as it is full screen
+        if is_below(window) {
+            self.restack(window);
+        }
         if !self.shown(window) {
             return;
         }
@@ -1518,6 +1599,9 @@ impl State {
                 (Some(p.mode), restore)
             }
         };
+        if was.is_some() && is_below(window) {
+            self.restack(window);
+        }
         match was {
             Some(Mode::Normal) => {
                 self.go_back(window, restore);
@@ -1653,6 +1737,7 @@ impl State {
             opacity: rule.opacity,
             still: rule.animation == Some(false),
             corner_radius: rule.corner_radius,
+            shadow: rule.shadow,
             awake_fullscreen: rule.awake_fullscreen,
             keep_aspect: rule.keep_aspect,
             no_border: rule.no_border,
@@ -1709,6 +1794,9 @@ impl State {
         }
         if rule.above {
             self.set_above(window, true);
+        }
+        if rule.below {
+            self.set_below(window, true);
         }
         if rule.on_all_desktops {
             set_sticky(window, true);
@@ -1943,6 +2031,49 @@ impl State {
         })
     }
 
+    /// The surfaces of a layer from the front. Our shell's sign of a share or a recording comes before every other of
+    /// the overlay layer, so that no program's surface is put over it.
+    pub(crate) fn front_to_back(&self, map: &LayerMap, layer: Layer) -> Vec<smithay::desktop::LayerSurface> {
+        let mut all: Vec<_> = map.layers_on(layer).rev().cloned().collect();
+        if layer == Layer::Overlay {
+            all.sort_by_key(|l| !(l.namespace() == crate::shots::SHARING && self.of_our_shell(l)));
+        }
+        all
+    }
+
+    /// Whether another program has a surface over one of our shell's bars: a sign on it may not be seen then.
+    pub(crate) fn bars_covered(&self) -> bool {
+        self.space.outputs().any(|output| {
+            let map = layer_map_for_output(output);
+            let bars: Vec<_> = map.layers_on(Layer::Top).filter(|l| self.of_our_shell(l)).filter_map(|l| map.layer_geometry(l)).collect();
+            !bars.is_empty()
+                && [Layer::Top, Layer::Overlay].into_iter().any(|layer| {
+                    map.layers_on(layer).any(|l| {
+                        !self.of_our_shell(l)
+                            && has_picture(l.wl_surface())
+                            && map.layer_geometry(l).is_some_and(|at| bars.iter().any(|bar| bar.overlaps(at)))
+                    })
+                })
+        })
+    }
+
+    /// What no other program's overlay surface may lie over: the password dialog, else the picker of a screen share,
+    /// which must not be made to read as something else than it asks.
+    pub(crate) fn guarded_dialog(&self) -> Option<WlSurface> {
+        self.admin_dialog().or_else(|| {
+            if !self.share.picking() {
+                return None;
+            }
+            self.space.outputs().find_map(|output| {
+                let map = layer_map_for_output(output);
+                let found = map
+                    .layers_on(Layer::Overlay)
+                    .find(|l| l.namespace() == crate::shots::SHARE && has_picture(l.wl_surface()) && self.of_our_shell(l));
+                found.map(|l| l.wl_surface().clone())
+            })
+        })
+    }
+
     /// While the password dialog is up, another program's surface of the overlay layer is neither drawn nor touched: put
     /// over the dialog it could say something else than what is really asked. Our shell's own (its keyboard) stay.
     pub(crate) fn barred_by_dialog(&self, dialog: Option<&WlSurface>, layer: &smithay::desktop::LayerSurface) -> bool {
@@ -1952,7 +2083,7 @@ impl State {
     /// A shell surface that asks for the whole keyboard (a launcher, a menu), topmost first. The password dialog goes
     /// before every other, so that nothing that comes up later is typed the password into.
     fn exclusive_layer(&self) -> Option<WlSurface> {
-        if let Some(dialog) = self.admin_dialog() {
+        if let Some(dialog) = self.guarded_dialog() {
             return Some(dialog);
         }
         for layer in [Layer::Overlay, Layer::Top] {
@@ -2137,6 +2268,40 @@ mod tests {
     fn the_most_recently_used_come_first_and_ties_keep_their_order() {
         assert_eq!(most_recent_first(&[0, 5, 0, 9, 5]), vec![3, 1, 4, 0, 2]);
         assert_eq!(most_recent_first(&[]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_window_kept_below_is_behind_until_it_is_full_screen() {
+        let usual = layer_of(false, false, Mode::Normal);
+        assert!(layer_of(false, true, Mode::Normal) < usual && usual < layer_of(true, false, Mode::Normal));
+        assert!(layer_of(false, true, Mode::Maximized) < usual, "a maximised one stays behind");
+        assert_eq!(layer_of(false, true, Mode::Fullscreen), usual);
+        assert!(layer_of(true, false, Mode::Fullscreen) > usual);
+        // and still in front of the desktop's own surfaces
+        assert!(layer_of(false, true, Mode::Normal) > RenderZindex::Bottom as u8);
+    }
+
+    #[test]
+    fn the_next_window_is_not_always_the_one_kept_below() {
+        assert_eq!(next_of(Some(3), &[]), Some(Next::Plain));
+        assert_eq!(next_of(Some(3), &[7, 5]), Some(Next::Plain), "those kept below were used later");
+        assert_eq!(next_of(Some(6), &[7, 5]), Some(Next::Kept(1)), "the longest unused of them");
+        assert_eq!(next_of(None, &[7, 5]), Some(Next::Kept(1)));
+        assert_eq!(next_of(None, &[]), None);
+        // three windows, one of them kept below: all come round
+        let (mut used, mut back, mut seen) = ([1, 2, 3], vec![0, 1], Vec::new());
+        for now in 4..10 {
+            let chosen = match next_of(back.first().map(|&w| used[w]), &[used[2]]) {
+                Some(Next::Plain) => back.remove(0),
+                _ => 2,
+            };
+            if chosen != 2 {
+                back.push(chosen);
+            }
+            used[chosen] = now;
+            seen.push(chosen);
+        }
+        assert_eq!(seen, vec![0, 1, 2, 0, 1, 2]);
     }
 
     #[test]
