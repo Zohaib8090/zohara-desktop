@@ -47,6 +47,7 @@ fn enter_starts_the_first_program_found() {
         },
         &Default::default(),
         apps.clone(),
+        Rc::new(shell_services::start_pins::StartPins::in_memory()),
         None,
         Some(Rc::new(move || count.set(count.get() + 1))),
     );
