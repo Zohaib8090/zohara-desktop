@@ -46,6 +46,7 @@ fn a_first_press_on_the_firmware_entry_is_forgotten_when_the_list_is_opened_agai
         &LauncherConfig { style: "grid".to_owned(), width: 520, recommended: true, rank_by_use: false },
         &Default::default(),
         Rc::new(FakeAppsService::new(vec![])),
+        Rc::new(shell_services::start_pins::StartPins::in_memory()),
         Some(Rc::new(move |e: &str| sink.borrow_mut().push(e.to_owned()))),
         None,
     );
