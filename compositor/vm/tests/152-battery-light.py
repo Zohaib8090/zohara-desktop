@@ -8,7 +8,7 @@
 # 2. keyboard_light_off_after = 5 puts the keyboard light out and a key brings it back; with the setting at 0 it goes
 #    out only with the screens.
 # The curve, with max 1000: raw = 10 + 990 * (percent/100)^2.
-# Run in the VM: NOT RUN. Pictures 1520 and 1521.
+# 3. A mode the saver left behind is put back as the shell starts, unless only the shell started again. Pictures 1520, 1521.
 # NOT TESTED: real ACPI events, a real panel's curve, a real keyboard light through logind, that power saver takes effect.
 import os
 
@@ -115,7 +115,20 @@ try:
     key('shift')
     check("and comes back with them", kbd() == 2, kbd())
 
+    # a mode the saver left behind, as the shell starts: nothing tells it that the charger was there before
+    KEPT = '~/.local/state/zohara/saver-mode'
+    def left_behind(online, since):
+        supply(online=online)
+        sh(f"mkdir -p ~/.local/state/zohara; echo balanced > {KEPT}; touch -d '{since}' {KEPT}; powerprofilesctl set power-saver")
+        session('sh /tmp/wmtest/start-zshell.sh', env=ENVS); nap(6)
+        return mode()
+    supply(capacity=60)
+    check("left on power saver, then charged: put back as the shell starts", left_behind(True, 'now') == 'balanced', mode())
+    check("and forgotten", sh(f'test -e {KEPT} && echo yes || echo no').strip() == 'no')
+    check("switched off since, charged meanwhile: put back too", left_behind(False, '1 month ago') == 'balanced', mode())
+    check("only the shell started again: the saver goes on", left_behind(False, 'now') == 'power-saver', mode())
+
     errs = sh("sudo journalctl -b _PID=$(pgrep -nx zohara-session) --no-pager | grep -i 'panic' | tail -3")
     check("no panic", errs.strip() == '', errs)
 finally:
-    sh(f'rm -f {CFG}; rm -rf /tmp/zt152; powerprofilesctl set {before_mode or "balanced"}; true')
+    sh(f'rm -f {CFG}; rm -rf /tmp/zt152 ~/.local/state/zohara/saver-mode; powerprofilesctl set {before_mode or "balanced"}; true')

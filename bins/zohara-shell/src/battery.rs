@@ -119,6 +119,14 @@ fn dim(hands: &mut impl Hands, keep: u8) -> Option<Dimmed> {
     Some(Dimmed { before, set })
 }
 
+/// As the shell starts: a power mode the saver left behind is put back when the saver is over. No notice comes for that,
+/// because the charger was there before the session was.
+pub fn start() {
+    if Real.kept_mode().is_some() && system::saver_is_over() {
+        act(&Notice::Charger { on: true, percent: 0, cut: 0, quiet: true });
+    }
+}
+
 /// Hands a notice to the thread that acts on it. Other notices are not for here.
 pub fn act(notice: &Notice) {
     static QUEUE: OnceLock<mpsc::Sender<Notice>> = OnceLock::new();
