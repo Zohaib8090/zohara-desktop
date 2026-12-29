@@ -2903,3 +2903,11 @@ charger = true                  # the "Charger connected, 57%" and "On battery, 
   says (NetworkManager's last check; no new check is made).
 - The battery charge limit of the plan is NOT built: it needs a root helper and a separate security review.
 - VM test `compositor/vm/tests/153-quick-details.py`: passes in the VM (2026-12-26). Not tested: real speakers, real radios.
+
+## The desktop cube
+
+`[desktops] switch_style = "cube"` turns the desktops as the sides of a cube instead of sliding them, by keys, the taskbar and
+three fingers (`session/cube.rs`, `render/cube.rs`, VM test 202). Each desktop is drawn into a picture of its own and a shader
+shows it as a face; bars and notices stay flat in front. A turn takes twice as long as a slide. With animations off, or a window
+dragged to another desktop, it is as before. Not tested: two screens, a full-screen window, a real graphics card.
+
