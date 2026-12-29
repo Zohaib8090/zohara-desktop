@@ -559,6 +559,12 @@ impl State {
                 }
                 return FilterResult::Forward;
             }
+            // the count before a recording: the programs have the keys, and Escape gives the recording up
+            if sym == Keysym::Escape && !locked && state.record.counting() {
+                state.record_stop();
+                state.suppressed_keys.insert(code);
+                return FilterResult::Intercept(Shortcut::Nothing);
+            }
             // while something is being chosen for a picture nothing is typed. While its delay counts the programs have the
             // keys again, and only Escape is ours: it stops the count. The key that locks, the console keys and Ctrl+Alt
             // stay what they are: a chooser left open must not stop the screen from being locked
@@ -873,6 +879,9 @@ impl State {
     /// A button of a mouse or of mouse keys, with what sticky keys holds for it.
     pub(crate) fn pointer_button(&mut self, code: u32, button_state: ButtonState, time: InputTime) {
         self.keys_used();
+        if button_state == ButtonState::Pressed {
+            self.record_click(self.pointer_location);
+        }
         self.button_at_pointer(code, button_state, time);
         if button_state == ButtonState::Released && self.buttons_down == 0 {
             self.click_done(time);
@@ -1011,6 +1020,7 @@ impl State {
 
     /// A finger put down, for whatever is under it.
     pub(crate) fn touch_down(&mut self, slot: TouchSlot, location: Point<f64, Logical>, time: InputTime) {
+        self.record_click(location);
         self.end_key_move(true);
         // where a finger lands on the on-screen keyboard is what is typed: never logged while a password is in focus
         if std::env::var_os("ZOHARA_DEBUG").is_some() && !self.text_input.secret() {
@@ -1189,6 +1199,8 @@ impl State {
             Action::Notifications => self.spawn("exec zohara-shell --toggle notifications"),
             Action::Clipboard => self.spawn("exec zohara-shell --toggle clipboard"),
             Action::Emoji => self.spawn("exec zohara-shell --toggle emoji"),
+            Action::Shortcuts => self.spawn("exec zohara-shell --toggle shortcuts"),
+            Action::Wallpaper => self.spawn("exec zohara-shell --wallpaper"),
             Action::Displays => self.open_displays(),
             Action::SnapLayouts => self.snap_layouts_by_key(),
             Action::Overview => self.toggle_overview(),
@@ -1229,6 +1241,10 @@ impl State {
                 }
             }
             Action::ScreenshotArea => self.start_pick(),
+            Action::Record => self.record_key(),
+            Action::RecordScreen => self.record_screen_key(),
+            Action::ReplaySave => self.replay_save(),
+            Action::ReplayToggle => self.set_replay(None),
             Action::PickColour => self.start_colour_pick(),
             Action::ScreenshotWindow => self.screenshot_window(),
             Action::Screenshot => self.take_screenshot(&crate::shots::Shot::Screen),
@@ -1244,6 +1260,7 @@ impl State {
             | Action::ScreenLeft
             | Action::ScreenRight
             | Action::KeepAbove
+            | Action::KeepBelow
             | Action::AllDesktops
             | Action::MoveWindow
             | Action::ResizeWindow
@@ -1275,6 +1292,7 @@ impl State {
     fn window_action(&mut self, window: &Window, action: Action) {
         match (action, windows::mode(window)) {
             (Action::KeepAbove, _) => self.set_above(window, !windows::is_above(window)),
+            (Action::KeepBelow, _) => self.set_below(window, !windows::is_below(window)),
             (Action::AllDesktops, _) => self.set_on_all_desktops(window, !windows::is_sticky(window)),
             (Action::MoveWindow, _) => self.start_key_move(window, keymove::Kind::Move),
             (Action::ResizeWindow, _) => self.start_key_move(window, keymove::Kind::Resize),

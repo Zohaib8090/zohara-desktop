@@ -119,6 +119,11 @@ impl State {
         let command = std::env::var("ZOHARA_INPUT_METHOD").unwrap_or_default();
         let mut words = command.split_whitespace();
         let Some(program) = words.next() else { return };
+        // it may type into every program: a bare name comes from the system's folders, never from the PATH
+        let Some(program) = crate::programs::find(program) else {
+            eprintln!("zohara-session: no input method: {program} is not in the system's folders (give a whole path)");
+            return;
+        };
         let mut command = std::process::Command::new(program);
         command.args(words);
         self.spawn_on_own_connection(command, ClientState { input_method: true, ..Default::default() }, false, "start the input method");
