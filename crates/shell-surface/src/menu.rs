@@ -19,6 +19,7 @@ use gtk4_layer_shell::{Edge as LayerEdge, KeyboardMode, Layer, LayerShell};
 use shell_adapter::AppsService;
 use shell_model::preset::{Edge, LauncherConfig, LookConfig};
 use shell_parts::{StartMenuHandle, build_start_menu};
+use shell_services::start_pins::StartPins;
 use ui_sizes::MenuSizes;
 
 use crate::{SurfaceEventCallback, apply_kwin_blur};
@@ -47,6 +48,7 @@ impl StartMenuOverlay {
         bar_edge: Edge,
         bar_thickness: i32,
         apps_service: Rc<dyn AppsService>,
+        pinned: Rc<StartPins>,
         on_event: Option<SurfaceEventCallback>,
     ) -> Rc<Self> {
         let css = install_menu_css(look, sizes);
@@ -99,6 +101,7 @@ impl StartMenuOverlay {
             &launcher,
             sizes,
             apps_service,
+            pinned,
             on_event.clone(),
             Some(close_cb),
         );
@@ -332,6 +335,7 @@ fn install_menu_css(look: &LookConfig, sizes: &MenuSizes) -> CssProvider {
          box.zohara-start-menu button {{ background: rgba(127, 127, 127, 0.14); color: inherit; \
            border-color: transparent; box-shadow: none; }} \
          box.zohara-start-menu button:hover {{ background: rgba(127, 127, 127, 0.32); }} \
+         box.zohara-start-menu entry {{ background: rgba(127, 127, 127, 0.16); color: inherit; }} \
          box.zohara-folder-tile {{ background-color: rgba(255, 255, 255, 0.06); \
            border-radius: 8px; padding: 6px; }} \
          box.zohara-start-menu popover > contents, box.zohara-start-menu popover > arrow {{ \
