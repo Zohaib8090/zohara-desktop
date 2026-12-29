@@ -5,7 +5,7 @@
 import re
 conf = '/home/tester/.config/zohara/compositor.toml'
 def settings(radius):
-    sh(f'mkdir -p /home/tester/.config/zohara; printf "[appearance]\\ncorner_radius = {radius}\\n" > {conf}'); nap(2.5)
+    sh(f'mkdir -p /home/tester/.config/zohara; printf "[appearance]\\nshadow = false\\ncorner_radius = {radius}\\n" > {conf}'); nap(2.5)
 def outer(name):
     # the box around every pixel of the border's colour
     r = subprocess.run(['magick', f'{SHOTS}/{name}.png', '-fill', 'black', '+opaque', '#464A68', '-fill', 'white', '-opaque', '#464A68', '-bordercolor', 'black', '-border', '1', '-format', '%@', 'info:'], capture_output=True, text=True)

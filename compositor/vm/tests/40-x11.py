@@ -19,6 +19,8 @@ def xterm():
 # the Xwayland of our display only: a Plasma login in the VM has one of its own
 ours = lambda: sh(f"pgrep -af '^[^ ]*Xwayland {read('display.txt') or display}( |$)'").strip()
 def double_click(x, y):
+    # the VM drops a pointer position it already has, from an earlier run too: the click would land where the pointer is
+    vm.move(x + 40, y + 40); nap(0.2)
     vm.click(x, y, double=True); nap(1.5)
 
 check("programs of the session are given a DISPLAY", wait_for(lambda: read('display.txt').startswith(':'), 10), read('display.txt'))

@@ -40,7 +40,9 @@ try:
     preset(with_bell + '\n[ui.notifications]\nwidth = 520\nicon = 64\ntext = 20\nradius = 30\n'); shot('352-big'); c = box('350-quiet', '352-big')
     check("a changed size applies while it runs", 500 <= c[2] <= 560 and c[3] > b[3], (b, c, log_tail()))
     preset(with_bell + '\n[ui.notifications]\nwidth = 9000\n'); shot('353-wrong')
-    check("a size out of range changes nothing and is reported", box('352-big', '353-wrong')[2] < 40 and 'out of range' in log_tail(), (box('352-big', '353-wrong'), log_tail()))
+    # the mistake is told in a card of its own, which stands above the one that was there and leaves it as it was
+    told = box('352-big', '353-wrong')
+    check("a size out of range changes nothing and is reported", 500 <= told[2] <= 560 and told[1] + told[3] <= c[1] + 2 and 'out of range' in log_tail(), (told, c, log_tail()))
     preset(with_bell)
     long = notify('L' * 3000, 'word ' * 3000); nap(2); shot('354-long'); d = box('350-quiet', '354-long')
     check("very long text stays a small card", 340 <= d[2] <= 400 and d[3] < 500, (long, d))
