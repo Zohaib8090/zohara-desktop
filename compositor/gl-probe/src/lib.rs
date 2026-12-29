@@ -1,8 +1,14 @@
-//! A probe for the compositor's GPU tests: copies one OpenGL texture into another with `glCopyImageSubData`, on the
-//! graphics card's own side, so that a picture can go from one card's memory into a buffer another card made without
+//! Helpers for the compositor's GPU tests. `software_renderer` gives a renderer that needs no graphics card.
+//! `copy_image` copies one OpenGL texture into another with `glCopyImageSubData`, on the graphics card's own side, so that a picture can go from one card's memory into a buffer another card made without
 //! passing through the processor's memory. Used only by tests; see `../UNSAFE.md`.
 
-use smithay::backend::renderer::gles::ffi::{self, Gles2};
+use smithay::backend::{
+    egl::{EGLContext, EGLDevice, EGLDisplay},
+    renderer::gles::{
+        GlesRenderer,
+        ffi::{self, Gles2},
+    },
+};
 
 /// The OpenGL targets a texture can have here.
 pub const TEXTURE_2D: u32 = ffi::TEXTURE_2D;
@@ -38,4 +44,18 @@ pub fn copy_image(
             Err(error)
         }
     }
+}
+
+/// A renderer that draws in software (Mesa's llvmpipe), without a graphics card, a seat or a screen: for tests of what
+/// a shader draws. `Err` says what is missing.
+pub fn software_renderer() -> Result<GlesRenderer, String> {
+    let device = EGLDevice::enumerate()
+        .map_err(|e| format!("no list of devices: {e}"))?
+        .find(EGLDevice::is_software)
+        .ok_or("no software device")?;
+    // SAFETY: the device comes from EGL's own list, which is what this call needs a valid native display for.
+    let display = unsafe { EGLDisplay::new(device) }.map_err(|e| format!("no display: {e}"))?;
+    let context = EGLContext::new(&display).map_err(|e| format!("no context: {e}"))?;
+    // SAFETY: the context was made on this line's thread a moment ago and is given away here: no other thread has it.
+    unsafe { GlesRenderer::new(context) }.map_err(|e| format!("no renderer: {e}"))
 }

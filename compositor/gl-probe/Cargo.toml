@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 
-# Test only: a dev-dependency of the compositor, never part of the program that is shipped. Its one unsafe call is
+# Test only: a dev-dependency of the compositor, never part of the program that is shipped. Its unsafe calls are
 # listed in ../UNSAFE.md, so it does not take the workspace's lints.
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
