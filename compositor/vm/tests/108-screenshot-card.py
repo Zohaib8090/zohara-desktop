@@ -191,7 +191,7 @@ try:
     vm.move(900, 300); nap(0.5); shot('1086-rest')
     had = len(pictures())
     mark = len(events())
-    vm.click(1142, 667); nap(1)
+    vm.click(1134, 625); nap(1)
     shot('1087-count')
     check("In 3 s counts and has not taken it yet", seen('shot:count 3', mark, 1) and len(pictures()) == had, (events()[mark:][-5:], pictures()))
     nap(5)

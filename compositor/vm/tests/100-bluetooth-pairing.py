@@ -27,6 +27,8 @@ def ask(line):
 # A folder with a light that says nothing: no brightness slider, neither the backlight's nor (the VM has no backlight)
 # the software one, so the rows stand where the clicks expect them.
 sh('mkdir -p /tmp/nobacklight/none')
+# And no pretend Wi-Fi card left by a Wi-Fi test: its tile would move the Bluetooth one.
+sh('sudo modprobe -r mac80211_hwsim')
 try:
     sh('sudo systemctl mask --runtime --now bluetooth.service 2>&1; sudo modprobe hci_vhci; '
        'sudo setsid python3 /tmp/wmtest/fake-devices.py bluez /tmp/fake-bluez.log > /tmp/fake-bluez.err 2>&1 < /dev/null &')
