@@ -7,13 +7,9 @@
 
 use std::time::Duration;
 
-#[cfg(feature = "drm")]
 use smithay::{
     desktop::{PopupManager, layer_map_for_output},
     input::pointer::CursorImageStatus,
-    wayland::compositor::{TraversalAction, with_surface_tree_downward},
-};
-use smithay::{
     output::Output,
     reexports::{
         calloop::timer::{TimeoutAction, Timer},
@@ -22,7 +18,7 @@ use smithay::{
     utils::{Clock, Monotonic, Time},
     wayland::{
         commit_timing::{CommitTimerBarrierState, CommitTimerBarrierStateUserData, CommitTimerStateUserData},
-        compositor::{Barrier, CompositorHandler, with_states},
+        compositor::{Barrier, CompositorHandler, TraversalAction, with_states, with_surface_tree_downward},
         fifo::{FifoBarrierCachedState, FifoCachedState},
     },
 };
@@ -57,6 +53,10 @@ pub struct Barriers {
 impl Barriers {
     pub fn new() -> Self {
         Self { clock: Clock::new(), sweeping: false, held: Vec::new() }
+    }
+
+    pub fn now(&self) -> Time<Monotonic> {
+        self.clock.now()
     }
 }
 
@@ -167,11 +167,12 @@ fn asks(surface: &WlSurface) -> bool {
 }
 
 /// A surface with everything hung from it: its subsurfaces and its popups. These may use fifo too.
-#[cfg(feature = "drm")]
-fn tree_of(root: &WlSurface) -> Vec<WlSurface> {
+pub fn tree_of(root: &WlSurface) -> Vec<WlSurface> {
     let mut out = Vec::new();
-    with_surface_tree_downward(root, (), |_, _, _| TraversalAction::DoChildren(()), |s, _, _| out.push(s.clone()), |_, _, _| true);
-    out.extend(PopupManager::popups_for_surface(root).map(|(popup, _)| popup.wl_surface().clone()));
+    let popups = PopupManager::popups_for_surface(root).map(|(popup, _)| popup.wl_surface().clone());
+    for top in std::iter::once(root.clone()).chain(popups) {
+        with_surface_tree_downward(&top, (), |_, _, _| TraversalAction::DoChildren(()), |s, _, _| out.push(s.clone()), |_, _, _| true);
+    }
     out
 }
 
@@ -218,7 +219,7 @@ impl State {
     }
 
     /// Applies the commits of these programs that waited for a barrier signalled just now.
-    fn apply_cleared(&mut self, clients: Vec<Client>) {
+    pub fn apply_cleared(&mut self, clients: Vec<Client>) {
         let dh = self.display_handle.clone();
         for client in clients {
             self.client_compositor_state(&client).blocker_cleared(self, &dh);
@@ -289,8 +290,7 @@ impl State {
 
     /// The surfaces drawn on this screen, with their subsurfaces and popups: the lock program's while locked, else the
     /// windows, layer surfaces and drag icon; and the pointer's own picture.
-    #[cfg(feature = "drm")]
-    fn surfaces_on(&self, output: &Output) -> Vec<WlSurface> {
+    pub fn surfaces_on(&self, output: &Output) -> Vec<WlSurface> {
         let mut out = Vec::new();
         let area = self.space.output_geometry(output).map(|g| g.to_f64());
         let on_screen = |at| area.is_some_and(|g| g.contains(at));
