@@ -134,8 +134,20 @@ fn volume_steps(kept: &mut f64, dy: f64, per_step: f64) -> i32 {
     -(steps as i32)
 }
 
-/// A scroll over the sound picture changes the volume. One call at a time: the steps that come meanwhile wait.
+/// A scroll over the sound picture changes the volume.
 fn volume_on_scroll(picture: &Image) {
+    picture.add_controller(volume_wheel(|| true));
+}
+
+/// A menu or a card hanging from a button is on a surface of its own: its wheel is not the bar's.
+pub(crate) fn on_another_surface(wheel: &EventControllerScroll) -> bool {
+    wheel.current_event().and_then(|e| e.surface()).is_some_and(|on| {
+        wheel.widget().and_then(|w| w.native()).and_then(|n| n.surface()) != Some(on)
+    })
+}
+
+/// A wheel that changes the volume while `on` says so. One call at a time: the steps that come meanwhile wait.
+pub fn volume_wheel(on: impl Fn() -> bool + 'static) -> EventControllerScroll {
     let scroll = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
     let (kept, waiting, busy) = (
         Cell::new(0.0),
@@ -143,6 +155,9 @@ fn volume_on_scroll(picture: &Image) {
         Rc::new(Cell::new(false)),
     );
     scroll.connect_scroll(move |scroll, _, dy| {
+        if !on() || on_another_surface(scroll) {
+            return glib::Propagation::Proceed;
+        }
         let per_step = if scroll.unit() == gdk::ScrollUnit::Surface {
             TOUCHPAD_STEP
         } else {
@@ -165,7 +180,7 @@ fn volume_on_scroll(picture: &Image) {
         }
         glib::Propagation::Stop
     });
-    picture.add_controller(scroll);
+    scroll
 }
 
 /// Runs a program's call off the main thread; the shell does not wait for it. The state is read again on the next tick.

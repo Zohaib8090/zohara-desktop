@@ -11,15 +11,25 @@ use gtk4::{
     ProgressBar, gdk, glib, prelude::*,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use shell_model::choices::OsdPlace;
 
 /// How long the card stays after the last key.
-const SHOWN_FOR: Duration = Duration::from_millis(1500);
-/// How far above the bottom edge it stands (clear of the bar).
-const ABOVE_BOTTOM: i32 = 80;
+fn shown_for() -> Duration {
+    Duration::from_millis(shell_parts::choices::get().osd.shown_ms.into())
+}
+/// How far from the top or bottom edge it stands (clear of the bar).
+const FROM_EDGE: i32 = 80;
 
 /// How wide the line under the bar may be: a device's long name is cut with dots, the warning is shown whole (-1).
 fn detail_chars(output: Option<&str>) -> i32 {
     if output == Some(crate::LOUD) { -1 } else { 24 }
+}
+
+/// Puts the card where the person wants it: at an edge, or without one in the middle.
+fn place(win: &ApplicationWindow) {
+    let wanted = shell_parts::choices::get().osd.place;
+    win.set_anchor(Edge::Bottom, wanted == OsdPlace::Bottom);
+    win.set_anchor(Edge::Top, wanted == OsdPlace::Top);
 }
 
 pub struct Osd {
@@ -45,8 +55,10 @@ impl Osd {
         win.init_layer_shell();
         win.set_namespace(Some("zohara-osd"));
         win.set_layer(Layer::Overlay);
-        win.set_anchor(Edge::Bottom, true);
-        win.set_margin(Edge::Bottom, ABOVE_BOTTOM);
+        for edge in [Edge::Bottom, Edge::Top] {
+            win.set_margin(edge, FROM_EDGE);
+        }
+        place(&win);
         win.set_keyboard_mode(KeyboardMode::None);
         win.add_css_class("zohara-osd");
 
@@ -197,12 +209,13 @@ impl Osd {
     }
 
     fn appear(self: &Rc<Self>) {
+        place(&self.win);
         self.win.present();
         if let Some(old) = self.hide.borrow_mut().take() {
             old.remove();
         }
         let this = Rc::downgrade(self);
-        let timer = glib::timeout_add_local_once(SHOWN_FOR, move || {
+        let timer = glib::timeout_add_local_once(shown_for(), move || {
             if let Some(osd) = this.upgrade() {
                 osd.hide.borrow_mut().take();
                 osd.rest();
@@ -232,7 +245,7 @@ mod tests {
         app.register(gtk4::gio::Cancellable::NONE).unwrap();
         let osd = Osd::new(&app);
         let pass = || {
-            let end = std::time::Instant::now() + SHOWN_FOR + Duration::from_millis(200);
+            let end = std::time::Instant::now() + shown_for() + Duration::from_millis(200);
             while std::time::Instant::now() < end {
                 glib::MainContext::default().iteration(false);
                 std::thread::sleep(Duration::from_millis(5));

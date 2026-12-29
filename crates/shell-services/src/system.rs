@@ -1110,6 +1110,21 @@ fn dnd() -> std::sync::MutexGuard<'static, shell_model::quiet::Dnd> {
     DND.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether the screen is shared and quiet is wanted while it is (`[notifications] quiet_sharing`).
+static PRESENTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Said as the share starts and ends. A share that starts is quiet again, whatever was switched off before it.
+pub fn set_presenting(on: bool) {
+    if !PRESENTING.swap(on, std::sync::atomic::Ordering::Relaxed) && on {
+        dnd().begin_again();
+    }
+}
+
+/// Quiet because others watch the screen: then not even programs with priority pop up.
+pub fn presenting() -> bool {
+    PRESENTING.load(std::sync::atomic::Ordering::Relaxed) && quiet()
+}
+
 /// The person's own "on": the file.
 pub fn quiet_by_hand() -> bool {
     quiet_file().is_some_and(|f| f.exists())
@@ -1427,6 +1442,18 @@ pub fn kept_saver_mode() -> Option<String> {
     Some(text.trim().to_owned()).filter(|mode| !mode.is_empty())
 }
 
+/// Whether the saver that kept a mode is over, as the shell starts: the charger is in, or the computer was switched on
+/// since (it may have been charged while it was off; where the battery is still low the saver starts again by itself).
+pub fn saver_is_over() -> bool {
+    let kept = saver_mode_file().and_then(|f| std::fs::metadata(f).ok()?.modified().ok()?.elapsed().ok());
+    let up = std::fs::read_to_string("/proc/uptime").ok().and_then(|t| t.split('.').next()?.parse().ok()).map(Duration::from_secs);
+    saver_over(battery().is_some_and(|b| b.charging), kept, up)
+}
+
+fn saver_over(charging: bool, kept_since: Option<Duration>, up_since: Option<Duration>) -> bool {
+    charging || matches!((kept_since, up_since), (Some(kept), Some(up)) if kept > up)
+}
+
 /// Keeps the mode to put back, or forgets it.
 pub fn keep_saver_mode(mode: Option<&str>) {
     let Some(file) = saver_mode_file() else { return };
@@ -1672,6 +1699,15 @@ mod tests {
         assert_eq!(plain("  a\nb  ", 10), "a b");
         assert!(!word("--set"));
         assert!(word("alsa_output.pci-0000.analog-stereo"));
+    }
+
+    #[test]
+    fn a_saver_is_over_with_the_charger_or_after_a_restart_of_the_computer() {
+        let s = |n| Some(Duration::from_secs(n));
+        assert!(saver_over(true, s(10), s(500)));
+        assert!(saver_over(false, s(900), s(500)), "kept before the computer was switched on");
+        assert!(!saver_over(false, s(10), s(500)), "only the shell started again");
+        assert!(!saver_over(false, None, s(500)) && !saver_over(false, s(10), None));
     }
 
     #[test]

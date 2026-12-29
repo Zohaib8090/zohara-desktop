@@ -996,7 +996,8 @@ impl QuickSettings {
         }
 
         if self.shot_choices.get() {
-            sheet.still("shot", "", || self.shot_row());
+            let replay = shell_services::control::recording().replay.map(|r| r.seconds);
+            sheet.still("shot", &format!("{replay:?}"), || self.shot_row(replay));
         }
         sheet.live("foot", "", || self.foot());
     }
@@ -1080,7 +1081,7 @@ impl QuickSettings {
         foot.append(&edit);
         foot.append(&battery);
         let shot = Button::from_icon_name("camera-photo-symbolic");
-        shot.set_tooltip_text(Some("Screenshot"));
+        shot.set_tooltip_text(Some("Screenshot and screen recording"));
         let weak = Rc::downgrade(self);
         shot.connect_clicked(move |_| {
             let Some(this) = weak.upgrade() else { return };
@@ -1120,8 +1121,10 @@ impl QuickSettings {
         (foot.upcast(), update)
     }
 
-    /// The row above the camera button: an area, or the screen now or after a delay.
-    fn shot_row(self: &Rc<Self>) -> GtkBox {
+    /// The rows above the camera button: a picture of an area, or of the screen now or after a delay; under it a
+    /// recording, and instant replay on or off (`replay`: the seconds it keeps while it runs).
+    fn shot_row(self: &Rc<Self>, replay: Option<u32>) -> GtkBox {
+        let rows = GtkBox::new(Orientation::Vertical, 8);
         let row = GtkBox::new(Orientation::Horizontal, 8);
         row.set_homogeneous(true);
         let area = Button::with_label("Area");
@@ -1156,6 +1159,55 @@ impl QuickSettings {
                 area.grab_focus();
             });
         });
+        rows.append(&row);
+        rows.append(&self.record_row(replay));
+        rows
+    }
+
+    fn record_row(self: &Rc<Self>, replay: Option<u32>) -> GtkBox {
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.set_homogeneous(true);
+        let record = Button::with_label("Record");
+        record.set_tooltip_text(Some("Choose what to record (Super+Shift+R)"));
+        let weak = Rc::downgrade(self);
+        record.connect_clicked(move |_| {
+            let Some(this) = weak.upgrade() else { return };
+            // the panel closes first, so that the area can be picked on the screen
+            this.close();
+            if !shell_services::control::record_pick() {
+                eprintln!("shell-surface: could not ask the compositor for a recording");
+            }
+        });
+        row.append(&record);
+        let on = replay.is_some();
+        let toggle = Button::with_label(if on { "Replay: on" } else { "Replay: off" });
+        toggle.set_tooltip_text(Some("Instant replay keeps the last seconds, to save them with Super+Alt+G"));
+        let weak = Rc::downgrade(self);
+        toggle.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.event("quick:replay-toggle");
+                // the compositor says the new state a moment later
+                let what = move || {
+                    let told = shell_services::control::replay(!on);
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    told
+                };
+                this.then_refresh(what, "Instant replay could not be changed.");
+            }
+        });
+        row.append(&toggle);
+        if let Some(seconds) = replay {
+            let save = Button::with_label(&format!("Save {seconds} s"));
+            let weak = Rc::downgrade(self);
+            save.connect_clicked(move |_| {
+                let Some(this) = weak.upgrade() else { return };
+                this.close();
+                if !shell_services::control::replay_save() {
+                    eprintln!("shell-surface: could not ask the compositor to save the replay");
+                }
+            });
+            row.append(&save);
+        }
         row
     }
 
