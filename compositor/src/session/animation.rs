@@ -3,7 +3,10 @@
 
 use std::{
     cell::Cell,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -22,6 +25,62 @@ const USUAL_MS: u64 = 150;
 /// How far a window travels while it appears or leaves, in points.
 const RISE: f64 = 14.0;
 const SINK: f64 = 40.0;
+
+/// The way a window comes or goes: `[appearance]` `open_animation`, `close_animation` and `minimise_animation`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Way {
+    /// From below, and down again.
+    #[default]
+    Rise,
+    /// From above, and up again.
+    Drop,
+    FromLeft,
+    FromRight,
+    /// Where it is.
+    Fade,
+    /// At once.
+    None,
+    /// To its button on the taskbar and back from there; minimising only, and the usual for it.
+    ToButton,
+}
+
+impl Way {
+    /// Where a window `far` points off its place stands: across and down.
+    fn off(self, far: f64) -> (i32, i32) {
+        let far = far.round() as i32;
+        match self {
+            Way::Rise => (0, far),
+            Way::Drop => (0, -far),
+            // sideways the same distance is seen less than up and down
+            Way::FromLeft => (-far * SIDE, 0),
+            Way::FromRight => (far * SIDE, 0),
+            Way::Fade | Way::None => (0, 0),
+            // the taskbar has not said where the button is
+            Way::ToButton => (0, far),
+        }
+    }
+}
+
+const SIDE: i32 = 3;
+
+/// The ways of opening, closing and minimising.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ways {
+    pub open: Way,
+    pub close: Way,
+    pub minimise: Way,
+}
+
+static WAYS: Mutex<Ways> = Mutex::new(Ways { open: Way::Rise, close: Way::Rise, minimise: Way::ToButton });
+
+pub fn set_ways(ways: Ways) {
+    *WAYS.lock().unwrap_or_else(|e| e.into_inner()) = ways;
+}
+
+fn ways() -> Ways {
+    *WAYS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// `[appearance] animation_speed`, as the bits of the number.
 static SPEED: AtomicU64 = AtomicU64::new(1.0_f64.to_bits());
@@ -59,20 +118,23 @@ pub struct Look {
 impl Look {
     pub const RESTING: Look = Look { alpha: 1.0, down: 0, across: 0 };
 
-    fn arriving(t: f64) -> Look {
+    fn arriving(t: f64, way: Way) -> Look {
         let p = ease(t);
-        Look { alpha: p as f32, down: ((1.0 - p) * RISE).round() as i32, ..Look::RESTING }
+        let (across, down) = way.off((1.0 - p) * RISE);
+        Look { alpha: p as f32, down, across }
     }
 
     /// A closed window settles a little, as far as a new one rises.
-    pub fn closing(t: f64) -> Look {
+    fn closing(t: f64, way: Way) -> Look {
         let p = ease(t);
-        Look { alpha: (1.0 - p) as f32, down: (p * RISE).round() as i32, ..Look::RESTING }
+        let (across, down) = way.off(p * RISE);
+        Look { alpha: (1.0 - p) as f32, down, across }
     }
 
-    fn leaving(t: f64) -> Look {
+    fn leaving(t: f64, way: Way) -> Look {
         let p = ease(t);
-        Look { alpha: (1.0 - p) as f32, down: (p * SINK).round() as i32, ..Look::RESTING }
+        let (across, down) = way.off(p * SINK);
+        Look { alpha: (1.0 - p) as f32, down, across }
     }
 }
 
@@ -120,7 +182,9 @@ pub type Mark = Cell<Arrival>;
 impl Arrival {
     pub fn look(self, length: Duration) -> Look {
         match self {
-            Arrival::Since(start) if !length.is_zero() && start.elapsed() < length => Look::arriving(start.elapsed().as_secs_f64() / length.as_secs_f64()),
+            Arrival::Since(start) if !length.is_zero() && start.elapsed() < length && ways().open != Way::None => {
+                Look::arriving(start.elapsed().as_secs_f64() / length.as_secs_f64(), ways().open)
+            }
             // not to be seen before it has something to show
             _ => Look::RESTING,
         }
@@ -142,7 +206,8 @@ impl Leaving {
         if let Some(side) = &self.sideways {
             return side.now(length).map(|across| Look { across, ..Look::RESTING });
         }
-        (self.since.elapsed() < length).then(|| Look::leaving(self.since.elapsed().as_secs_f64() / length.as_secs_f64()))
+        let way = ways().minimise;
+        (self.since.elapsed() < length && way != Way::None).then(|| Look::leaving(self.since.elapsed().as_secs_f64() / length.as_secs_f64(), way))
     }
 }
 
@@ -214,8 +279,12 @@ impl Closed {
         Some(match &self.to {
             Some(s) => (morph(self.place, s.from, s.to, ease(t)), (1.0 - t) as f32),
             None => {
-                let look = Look::closing(t);
-                (Rectangle::new(self.place.loc + Point::from((0, look.down)), self.place.size), look.alpha)
+                let way = ways().close;
+                if way == Way::None {
+                    return None;
+                }
+                let look = Look::closing(t, way);
+                (Rectangle::new(self.place.loc + Point::from((look.across, look.down)), self.place.size), look.alpha)
             }
         })
     }
@@ -280,6 +349,11 @@ impl State {
         }
     }
 
+    /// Whether a minimised window goes to its button on the taskbar.
+    pub fn flies_to_button(&self) -> bool {
+        ways().minimise == Way::ToButton
+    }
+
     pub fn leave(&mut self, window: &Window, at: Point<i32, Logical>) {
         let length = duration();
         self.leaving.retain(|l| l.look(length).is_some() && &l.window != window);
@@ -329,6 +403,12 @@ impl State {
         let length = duration();
         let Some(from) = self.button_of(window) else { return };
         let Some(at) = self.space.element_location(window) else { return };
+        // a window that did not fly to its button when it went does not come from it either
+        match ways().minimise {
+            Way::ToButton => {}
+            Way::None => return settle(window),
+            _ => return self.arrive_now(window),
+        }
         if !self.animations_on() || windows::is_still(window) || self.lock.locked || length.is_zero() {
             return;
         }
@@ -437,18 +517,18 @@ mod tests {
 
     #[test]
     fn arriving_ends_in_place_and_leaving_ends_unseen() {
-        assert_eq!(Look::arriving(0.0), Look { alpha: 0.0, down: 14, across: 0 });
-        assert_eq!(Look::arriving(1.0), Look::RESTING);
-        assert_eq!(Look::leaving(0.0), Look::RESTING);
-        assert_eq!(Look::leaving(1.0), Look { alpha: 0.0, down: 40, across: 0 });
-        let middle = Look::arriving(0.5);
+        assert_eq!(Look::arriving(0.0, Way::Rise), Look { alpha: 0.0, down: 14, across: 0 });
+        assert_eq!(Look::arriving(1.0, Way::Rise), Look::RESTING);
+        assert_eq!(Look::leaving(0.0, Way::Rise), Look::RESTING);
+        assert_eq!(Look::leaving(1.0, Way::Rise), Look { alpha: 0.0, down: 40, across: 0 });
+        let middle = Look::arriving(0.5, Way::Rise);
         assert!(middle.alpha > 0.5 && middle.alpha < 1.0, "fast at first: {middle:?}");
     }
 
     #[test]
     fn a_closed_window_fades_as_it_settles() {
-        assert_eq!(Look::closing(0.0), Look::RESTING);
-        assert_eq!(Look::closing(1.0), Look { alpha: 0.0, down: 14, across: 0 });
+        assert_eq!(Look::closing(0.0, Way::Rise), Look::RESTING);
+        assert_eq!(Look::closing(1.0, Way::Rise), Look { alpha: 0.0, down: 14, across: 0 });
     }
 
     #[test]
@@ -514,5 +594,20 @@ mod tests {
     fn what_never_arrived_rests() {
         assert_eq!(Arrival::Never.look(Duration::from_secs(1)), Look::RESTING);
         assert_eq!(Arrival::Since(Instant::now()).look(Duration::ZERO), Look::RESTING);
+    }
+
+    #[test]
+    fn each_way_starts_from_its_own_side_and_ends_in_place() {
+        let start = |way| Look::arriving(0.0, way);
+        assert_eq!((start(Way::Drop).across, start(Way::Drop).down), (0, -14));
+        assert_eq!((start(Way::FromLeft).across, start(Way::FromLeft).down), (-42, 0));
+        assert_eq!((start(Way::FromRight).across, start(Way::FromRight).down), (42, 0));
+        assert_eq!(start(Way::Fade), Look { alpha: 0.0, down: 0, across: 0 });
+        for way in [Way::Rise, Way::Drop, Way::FromLeft, Way::FromRight, Way::Fade] {
+            assert_eq!(Look::arriving(1.0, way), Look::RESTING, "{way:?}");
+            assert_eq!(Look::leaving(0.0, way), Look::RESTING, "{way:?}");
+        }
+        // it goes back to where it came from
+        assert!(Look::closing(1.0, Way::FromRight).across > 0 && Look::leaving(1.0, Way::Drop).down < 0);
     }
 }
