@@ -49,7 +49,7 @@ struct Timers {
 
 struct Inner {
     popover: gtk4::Popover,
-    list: gtk4::Box,
+    list: gtk4::Grid,
     rows: RefCell<Vec<Row>>,
     bus: Rc<ThumbBus>,
     ctx: PartContext,
@@ -84,7 +84,9 @@ impl Drop for Card {
 /// Puts a card on a button for the program the button shows (`app`). None when there is no picture source.
 pub fn attach(button: &gtk4::Button, app: Rc<RefCell<String>>, ctx: &PartContext) -> Option<Card> {
     let bus = ctx.thumbs.clone()?;
-    let list = gtk4::Box::new(Orientation::Vertical, 6);
+    let list = gtk4::Grid::new();
+    list.set_column_spacing(8);
+    list.set_row_spacing(8);
     list.add_css_class("zohara-thumbs");
     let popover = gtk4::Popover::new();
     popover.add_css_class("zohara-thumb-popover");
@@ -223,6 +225,8 @@ impl Inner {
         self.bus.watch(windows.iter().map(listed).collect());
         // what was offered at the last opening may be gone
         self.show_media(None);
+        // the card names its windows: the button's name tag would lie over it
+        self.tag(false);
         self.popover.popup();
         self.log("thumbs:opened");
         self.refresh();
@@ -238,6 +242,13 @@ impl Inner {
             }
         });
         self.replace_timer(|t| &mut t.refresh, id);
+    }
+
+    /// Lets the button's name tag show, or keeps it away.
+    fn tag(&self, shown: bool) {
+        if let Some(button) = self.popover.parent() {
+            button.set_has_tooltip(shown);
+        }
     }
 
     /// Waits for the pointer to be away for a moment, then closes the card.
@@ -265,6 +276,7 @@ impl Inner {
         // only the card that is open stops the pictures: the bus may be working for another button's card
         if self.popover.is_visible() {
             self.popover.popdown();
+            self.tag(true);
             self.log("thumbs:closed");
             self.bus.stop();
         }
@@ -313,8 +325,9 @@ impl Inner {
             self.list.remove(&child);
         }
         let mut rows = Vec::new();
-        for w in windows {
-            let row = gtk4::Box::new(Orientation::Horizontal, 8);
+        for (at, w) in windows.iter().enumerate() {
+            let row = gtk4::Box::new(Orientation::Vertical, 4);
+            row.add_css_class("zohara-thumb-card");
             let (width, height) = model::fit(0, 0);
             let picture = gtk4::Picture::new();
             picture.set_size_request(width, height);
@@ -323,14 +336,17 @@ impl Inner {
             let icon = icons::image(None, app, ICON);
             let title = gtk4::Label::new(Some(&task_title(w)));
             title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            title.set_max_width_chars(28);
+            title.set_width_chars(1);
+            title.set_max_width_chars(1);
+            title.set_hexpand(true);
             title.set_xalign(0.0);
             let open = gtk4::Button::new();
             open.set_has_frame(false);
             let column = gtk4::Box::new(Orientation::Vertical, 4);
+            column.set_size_request(model::MAX_WIDTH * 3 / 4, -1);
+            column.set_valign(gtk4::Align::Center);
             column.append(&picture);
             column.append(&icon);
-            column.append(&title);
             open.set_child(Some(&column));
             let show = self.ctx.on_window_click.clone();
             let id = w.id.clone();
@@ -370,9 +386,16 @@ impl Inner {
                     cb(id.clone());
                 }
             });
+            // the title and the cross above the picture
+            let header = gtk4::Box::new(Orientation::Horizontal, 8);
+            header.append(&icons::image(None, app, 18));
+            header.append(&title);
+            header.append(&close);
+            open.set_vexpand(true);
+            row.append(&header);
             row.append(&open);
-            row.append(&close);
-            self.list.append(&row);
+            let (column_at, row_at) = (at % model::PER_ROW, at / model::PER_ROW);
+            self.list.attach(&row, column_at as i32, row_at as i32, 1, 1);
             rows.push(Row { window, title, listed: RefCell::new(listed(w)), picture, icon, told: Cell::new(false) });
         }
         *self.rows.borrow_mut() = rows;
@@ -390,6 +413,8 @@ impl Inner {
             self.bus.stop();
             return false;
         }
+        // a changed title sets the name tag again
+        self.tag(false);
         let mut changed = self.rebuild(&windows);
         // a changed title is paired anew, or the window would lose its picture
         for (row, w) in self.rows.borrow().iter().zip(&windows) {

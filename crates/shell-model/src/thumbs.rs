@@ -13,8 +13,11 @@ pub const PEEK_AFTER: Duration = Duration::from_millis(600);
 pub const HIDE_AFTER: Duration = Duration::from_millis(250);
 
 /// The largest picture on a card, in points: a window larger than this is shown smaller, never cut.
-pub const MAX_WIDTH: i32 = 240;
-pub const MAX_HEIGHT: i32 = 160;
+pub const MAX_WIDTH: i32 = 280;
+pub const MAX_HEIGHT: i32 = 180;
+
+/// How many cards stand side by side before a new row begins.
+pub const PER_ROW: usize = 4;
 
 /// Longest identifier the compositor is asked to peek at (the compositor's own are much shorter).
 const MOST_IDENTIFIER: usize = 64;
@@ -176,9 +179,9 @@ mod tests {
     #[test]
     fn a_picture_is_fitted_into_the_box_and_never_enlarged() {
         assert_eq!(fit(120, 60), (120, 60), "small stays small");
-        assert_eq!(fit(480, 320), (240, 160));
-        assert_eq!(fit(2400, 800), (240, 80), "wide is limited by the width");
-        assert_eq!(fit(1, 4000), (1, 160), "never less than a point");
+        assert_eq!(fit(560, 360), (MAX_WIDTH, MAX_HEIGHT));
+        assert_eq!(fit(2800, 900), (280, 90), "wide is limited by the width");
+        assert_eq!(fit(1, 4000), (1, 180), "never less than a point");
         assert_eq!(fit(0, 0), (MAX_WIDTH, MAX_HEIGHT), "nothing known: the box");
     }
 
