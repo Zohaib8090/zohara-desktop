@@ -92,7 +92,7 @@ mod tests {
     use super::*;
 
     fn settings(count: usize, names: &[&str]) -> config::Desktops {
-        config::Desktops { count, names: names.iter().map(|s| s.to_string()).collect(), dynamic: false, switch_style: Default::default() }
+        config::Desktops { count, names: names.iter().map(|s| s.to_string()).collect(), dynamic: false, switch_style: Default::default(), overview_strip: Default::default() }
     }
 
     #[test]

@@ -46,6 +46,7 @@ use super::{
 };
 use crate::{
     animation,
+    config::StripAt,
     desktops::MOST_NAME,
     render::{Drawn, Elements, Screen},
     state::State,
@@ -195,14 +196,40 @@ pub fn desktop_tiles(area: Rect, count: usize, tile: i32) -> Vec<Rect> {
     (0..n).map(|i| Rectangle::new((left + i * (w + STRIP_GAP), area.loc.y).into(), (w, area.size.h).into())).collect()
 }
 
-/// The strip of desktops at the top of `usable` and the grid of windows below it.
-pub fn split(usable: Rect, desktops: usize, band: Band) -> (Vec<Rect>, Rect) {
+/// The desktops one under another, centred in `area`: each `tile` wide, and lower the more there are.
+pub fn desktop_column(area: Rect, count: usize, tile: i32, height: i32) -> Vec<Rect> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let n = count as i32;
+    let h = ((area.size.h - (n - 1) * STRIP_GAP) / n).clamp(0, height);
+    let column = n * h + (n - 1) * STRIP_GAP;
+    let top = area.loc.y + (area.size.h - column) / 2;
+    (0..n).map(|i| Rectangle::new((area.loc.x, top + i * (h + STRIP_GAP)).into(), (tile.min(area.size.w), h).into())).collect()
+}
+
+/// The strip of desktops down the left of `usable` or along its top, and the grid of windows in the rest.
+pub fn split(usable: Rect, desktops: usize, band: Band, at: StripAt) -> (Vec<Rect>, Rect) {
     let width = usable.size.w - 2 * MARGIN;
     let top = usable.loc.y + MARGIN;
+    if at == StripAt::Side {
+        let height = usable.size.h - 2 * MARGIN;
+        let side = band.tile.min(width / 4);
+        // the picture keeps the screen's shape, with the name under it
+        let tile = (side - 2 * INSET) * usable.size.h / usable.size.w.max(1) + band.name + 2 * INSET;
+        let strip = desktop_column(Rectangle::new((usable.loc.x + MARGIN, top).into(), (side, height).into()), desktops, side, tile);
+        let grid = Rectangle::new((usable.loc.x + side + 2 * MARGIN, top).into(), (width - side - MARGIN, height).into());
+        return (strip, grid);
+    }
     let strip = desktop_tiles(Rectangle::new((usable.loc.x + MARGIN, top).into(), (width, band.strip).into()), desktops, band.tile);
     let grid_top = top + band.strip + MARGIN;
     let grid_h = usable.loc.y + usable.size.h - MARGIN - grid_top;
     (strip, Rectangle::new((usable.loc.x + MARGIN, grid_top).into(), (width, grid_h).into()))
+}
+
+/// The size a dragged picture shrinks to: it fits a desktop of the strip, so that it can be seen where it goes.
+pub fn carried(picture: Size<i32, Logical>, band: Band) -> Size<i32, Logical> {
+    fit(picture, (band.tile * 3 / 5, (band.strip - band.name) * 4 / 5).into())
 }
 
 /// Where a picture is between `from` and `to`, `p` of the way (0 to 1).
@@ -335,6 +362,8 @@ struct Press {
     at: Point<f64, Logical>,
     aim: Aim,
     moved: bool,
+    /// When it became a drag: the window shrinks from then.
+    since: Instant,
 }
 
 /// One screen's part of the overview.
@@ -499,6 +528,16 @@ impl Overview {
         }
         let tiles: Vec<(Rect, Rect)> = self.tiles.iter().map(|t| (cross_at(t.picture, self.band.label), t.cell)).collect();
         aim_at(at, &strips, &marks, &tiles)
+    }
+
+    /// How far a dragged window has shrunk, 0 to 1.
+    fn shrink(&self) -> f64 {
+        self.press.map_or(0.0, |p| animation::ease(p.since.elapsed().as_secs_f64() / animation::duration().as_secs_f64()))
+    }
+
+    /// Whether a dragged window is still shrinking, so that frames go on being drawn.
+    pub fn shrinking(&self) -> bool {
+        self.dragged().is_some() && self.shrink() < 1.0
     }
 
     /// The window being dragged, when a press on it has moved.
@@ -886,7 +925,10 @@ where
     let pointer = state.pointer_location;
     let (w, h) = (tile.picture.size.w.max(0), tile.picture.size.h.max(0));
     let rect = if is_drag {
-        Rectangle::new(((pointer.x.round() as i32) - w / 2, (pointer.y.round() as i32) - h / 2).into(), (w, h).into())
+        let p = if state.animations_on() { o.shrink() } else { 1.0 };
+        let around = |w: i32, h: i32| Rectangle::new(((pointer.x.round() as i32) - w / 2, (pointer.y.round() as i32) - h / 2).into(), (w, h).into());
+        let small = carried(tile.picture.size, Band::at(state.frames.text));
+        between(around(w, h), around(small.w, small.h), p)
     } else if let (Some(at), Some(home)) = (o.leaving, tile.home) {
         // going back to its place on the screen
         between(tile.picture, home, animation::ease(at.elapsed().as_secs_f64() / animation::duration().as_secs_f64()))
@@ -895,6 +937,15 @@ where
     };
     let first = out.len();
     let band = Band::at(state.frames.text);
+    // a carried window is its picture alone: its title would be wider than it
+    if is_drag && !tile.minimised {
+        if screen.capture && windows::hidden_from_capture(&tile.window) {
+            return;
+        }
+        let by = f64::from(rect.size.w) / f64::from(tile.window.geometry().size.w.max(1));
+        small_window(renderer, screen, &tile.window, (rect.loc - screen.area.loc).to_f64(), Point::default(), by, out);
+        return;
+    }
     let text_key = (state.frames.text * 1000.0).round() as u32;
     let key = TileKey { label: tile.label.clone(), size: (w, h), chosen: i == o.chosen, card: tile.minimised, icon: tile.icon.is_some(), light, k, text: text_key };
     let mut kept = tile.kept.borrow_mut();
@@ -1090,7 +1141,7 @@ impl State {
             let usable = self.usable(output);
             let count = self.layout.count();
             let plus = self.layout.can_add();
-            let (mut strip, grid) = split(usable, count + usize::from(plus), band);
+            let (mut strip, grid) = split(usable, count + usize::from(plus), band, self.config.desktops.overview_strip);
             let add = if plus { strip.pop() } else { None };
             let shown = self.desktop;
             let busy = self.occupied();
@@ -1313,7 +1364,7 @@ impl State {
         }
         if pressed {
             let aim = o.aim(at);
-            o.press = Some(Press { code, at, aim, moved: false });
+            o.press = Some(Press { code, at, aim, moved: false, since: Instant::now() });
             return true;
         }
         let Some(press) = o.press.filter(|p| p.code == code) else { return true };
@@ -1390,6 +1441,7 @@ impl State {
         if let Some(p) = self.overview.as_mut().and_then(|o| o.press.as_mut()) {
             if !p.moved && (at.x - p.at.x).hypot(at.y - p.at.y) > DRAG {
                 p.moved = true;
+                p.since = Instant::now();
             }
         }
     }
@@ -1496,6 +1548,26 @@ mod tests {
     }
 
     #[test]
+    fn the_desktops_stand_down_the_left_and_the_windows_beside_them() {
+        let usable = rect(0, 0, 1920, 1032);
+        for count in [1, 4, 12] {
+            let (strip, grid) = split(usable, count, Band::at(1.0), StripAt::Side);
+            assert_eq!(strip.len(), count);
+            assert!(strip.iter().all(|r| inside_rect(usable, *r) && r.size.h > 0 && r.loc.x + r.size.w <= grid.loc.x), "{strip:?} {grid:?}");
+            assert!(strip.windows(2).all(|w| w[0].loc.y + w[0].size.h <= w[1].loc.y), "{strip:?}");
+            assert!(inside_rect(usable, grid));
+        }
+    }
+
+    #[test]
+    fn a_carried_window_is_small_and_keeps_its_shape() {
+        let picture = size(800, 500);
+        let small = carried(picture, Band::at(1.0));
+        assert!(small.w <= STRIP_TILE * 3 / 5 && small.h < picture.h / 3, "{small:?}");
+        assert!((f64::from(small.w) / f64::from(small.h) - 1.6).abs() < 0.1, "{small:?}");
+    }
+
+    #[test]
     fn no_window_no_grid() {
         let a = arrange(rect(0, 0, 1280, 800), &[], Band::at(1.0)).expect("nothing to place");
         assert!(a.cells.is_empty());
@@ -1533,7 +1605,7 @@ mod tests {
     #[test]
     fn a_grid_inside_a_screen_with_a_bar_and_a_strip_keeps_to_its_room() {
         let usable = rect(0, 44, 1280, 756);
-        let (strip, grid) = split(usable, desktops::DEFAULT, Band::at(1.0));
+        let (strip, grid) = split(usable, desktops::DEFAULT, Band::at(1.0), StripAt::Top);
         assert_eq!(strip.len(), desktops::DEFAULT);
         assert!(strip.iter().all(|r| inside_rect(usable, *r)));
         assert!(inside_rect(usable, grid));
