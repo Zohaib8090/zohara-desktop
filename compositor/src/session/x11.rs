@@ -201,7 +201,7 @@ impl State {
         let started = Command::new(&program)
             .arg(format!(":{number}"))
             .env("WAYLAND_DISPLAY", &self.x11.socket)
-            .env("XCURSOR_SIZE", self.cursors.borrow().size().to_string())
+            .envs(self.cursors.borrow().env())
             .env_remove("WAYLAND_SOCKET")
             .env_remove("DISPLAY")
             .stdin(Stdio::null())

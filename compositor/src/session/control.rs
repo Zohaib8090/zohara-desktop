@@ -8,8 +8,10 @@
 //! `layout next`, `stay-awake on` or `off` (our own shell alone when we started one; held while the asker runs),
 //! `text-scale 1.25` (the text size of quick settings), or an accessibility switch (`sticky-keys on`, `magnifier in`,
 //! `colour-filter next`, see `access::Change`), `tablet on`, `off`, `auto` or `toggle`, `rotation-lock on`, `off` or
-//! `toggle`, `touchscreen on`, `off` or `toggle` (the touch screen, see touch_switch.rs). Those change what the keys and
-//! the settings change, nothing else. The
+//! `toggle`, `touchscreen on`, `off` or `toggle` (the touch screen, see touch_switch.rs), or a wallpaper (`wallpaper * fit
+//! /a/picture.png`, `wallpaper reset`, see `wallpaper_choice::Ask`). Those change what the keys and
+//! the settings change, nothing else. `share-pick`, `share-answer` and `share-stop` belong to screen sharing
+//! (`share.rs`). The
 //! compositor writes the night light state and whether
 //! the screen is locked back to files there (`on` or `off`), and the keyboard layout in use (`layout_text`), which the
 //! shell reads. Only programs of this person can reach the directory. The shell's side is `shell-services/src/control.rs`:
@@ -32,7 +34,7 @@ use smithay::{
     utils::IsAlive,
 };
 
-use crate::{access, shots, state::State, tablet, text_size, thumbs, windows};
+use crate::{access, share, shots, state::State, tablet, text_size, thumbs, windows};
 
 /// Windows listed as asking for attention, and the longest program id or title written. The shell caps the same way
 /// (`shell_model::marks`).
@@ -52,7 +54,7 @@ fn named(dir: &Path, name: &str, display: &OsStr) -> PathBuf {
     dir.join(file)
 }
 
-fn runtime_file(name: &str, display: &OsStr) -> Option<PathBuf> {
+pub(crate) fn runtime_file(name: &str, display: &OsStr) -> Option<PathBuf> {
     Some(named(Path::new(&std::env::var_os("XDG_RUNTIME_DIR")?), name, display))
 }
 
@@ -80,6 +82,8 @@ pub enum Request {
     StayAwake(bool),
     /// Animations on or off, as the accessibility page has them (kept for the next start).
     Animations(bool),
+    /// Another wallpaper, or another place for it (the shell's wallpaper window). Kept for the next start.
+    Wallpaper(crate::wallpaper_choice::Ask),
     /// Tablet mode on, off, the other way, or as the settings and the lid switch say.
     Tablet(tablet::Ask),
     /// The window overview opens or closes, as Super+W does (the taskbar's Task View button).
@@ -93,6 +97,17 @@ pub enum Request {
     /// Ends the program of the windows with this id, or of the one with this title too (the taskbar's End task). Our own
     /// shell alone.
     EndTask(String, Option<String>),
+    /// The screen sharing program asks what to share: the picker is shown (`share`).
+    SharePick(share::Types),
+    /// The picker's answer, by its number. Our own shell alone.
+    ShareAnswer(u64, share::Reply),
+    /// The person stops every share. Our own shell alone.
+    ShareStop,
+    /// Screen recording, from our own shell alone: the toolbar to choose it, stop, save the replay, replay on or off.
+    RecordPick,
+    RecordStop,
+    ReplaySave,
+    Replay(Option<bool>),
 }
 
 /// The longest program id and title an end-task request carries. A datagram cut off by the 256 byte buffer is longer
@@ -122,6 +137,26 @@ pub fn parse(line: &str) -> Option<Request> {
     }
     if let Some(rest) = line.trim_start().strip_prefix("peek ") {
         return thumbs::parse_peek(rest).map(Request::Peek);
+    }
+    if let Some(rest) = line.trim_start().strip_prefix("wallpaper ") {
+        return crate::wallpaper_choice::Ask::parse(rest).map(Request::Wallpaper);
+    }
+    if let Some(rest) = line.trim_start().strip_prefix("share-answer ") {
+        return share::parse_answer(rest).map(|(serial, reply)| Request::ShareAnswer(serial, reply));
+    }
+    if let Some(rest) = line.trim_start().strip_prefix("share-pick ") {
+        return share::Types::parse(rest).map(Request::SharePick);
+    }
+    if line.trim() == "share-stop" {
+        return Some(Request::ShareStop);
+    }
+    match line.trim() {
+        "record-pick" => return Some(Request::RecordPick),
+        "record-stop" => return Some(Request::RecordStop),
+        "replay-save" => return Some(Request::ReplaySave),
+        "replay on" => return Some(Request::Replay(Some(true))),
+        "replay off" => return Some(Request::Replay(Some(false))),
+        _ => {}
     }
     if let Some(change) = access::Change::parse(line) {
         return Some(Request::Access(change));
@@ -215,6 +250,10 @@ impl State {
     /// Opens the socket. A socket left by an earlier compositor is replaced. Without a runtime directory there is none.
     pub fn listen_control(&mut self) {
         let Some(path) = runtime_file("zohara-control", &self.socket_name) else { return };
+        // an instant replay's pieces are pictures of the screen: what a session that was killed left under this name goes
+        if let Some(pieces) = runtime_file("zohara-replay", &self.socket_name) {
+            let _ = fs::remove_dir_all(pieces);
+        }
         let _ = fs::remove_file(&path);
         let Ok(socket) = UnixDatagram::bind(&path) else {
             eprintln!("control: cannot open {}", path.display());
@@ -227,25 +266,38 @@ impl State {
         }
         let source = Generic::new(socket, Interest::READ, Mode::Level);
         let _ = self.handle.insert_source(source, |_, socket, state| {
-            let mut buffer = [0u8; 256];
+            // room for the path of a wallpaper
+            let mut buffer = [0u8; 5 * 1024];
             // what is left wakes the loop again
             for _ in 0..MOST_AT_ONCE {
                 let Some((n, sender)) = receive(&**socket, &mut buffer) else { break };
-                match std::str::from_utf8(&buffer[..n]).ok().and_then(parse) {
-                    Some(Request::Screenshot(_)) if !shots::may_ask(sender, state.shell.pid()) => {
-                        eprintln!("control: a screenshot asked for by another program than our shell");
-                    }
-                    Some(Request::EndTask(..)) if !shots::may_ask(sender, state.shell.pid()) => {
-                        eprintln!("control: ending a program asked for by another program than our shell");
-                    }
-                    // who asks is part of it: it is held only while that process runs
-                    Some(Request::StayAwake(on)) => state.stay_awake(on, sender),
-                    Some(request) => state.control(request),
-                    None => eprintln!("control: a request was not understood"),
-                }
+                state.request_from(&buffer[..n], sender);
             }
             Ok(PostAction::Continue)
         });
+    }
+
+    /// One request, from the socket or the shell's private line, and the process that sent it.
+    pub(crate) fn request_from(&mut self, line: &[u8], sender: Option<u32>) {
+        match std::str::from_utf8(line).ok().and_then(parse) {
+            Some(Request::Screenshot(_)) if !shots::may_ask(sender, self.shell.pid()) => {
+                eprintln!("control: a screenshot asked for by another program than our shell");
+            }
+            Some(Request::EndTask(..)) if !shots::may_ask(sender, self.shell.pid()) => {
+                eprintln!("control: ending a program asked for by another program than our shell");
+            }
+            // only the person starts a recording: no program may, through this socket
+            Some(Request::RecordPick | Request::RecordStop | Request::ReplaySave | Request::Replay(_)) if !shots::may_ask(sender, self.shell.pid()) => {
+                eprintln!("control: a recording asked for by another program than our shell");
+            }
+            // who asks is part of it: it is held only while that process runs
+            Some(Request::StayAwake(on)) => self.stay_awake(on, sender),
+            Some(Request::SharePick(types)) => self.share_pick(sender, types),
+            Some(Request::ShareAnswer(serial, reply)) => self.share_answer(sender, serial, reply),
+            Some(Request::ShareStop) => self.share_stop(sender),
+            Some(request) => self.control(request),
+            None => eprintln!("control: a request was not understood"),
+        }
     }
 
     /// Does what the key of the same name does.
@@ -275,6 +327,14 @@ impl State {
             }
             // start_pick does nothing behind the lock
             Request::ScreenshotArea => self.start_pick(),
+            Request::RecordPick => {
+                if !self.record.busy() {
+                    self.start_record_pick();
+                }
+            }
+            Request::RecordStop => self.record_stop(),
+            Request::ReplaySave => self.replay_save(),
+            Request::Replay(on) => self.set_replay(on),
             // nor does the colour picker open there
             Request::PickColour => self.start_colour_pick(),
             Request::Screenshot(seconds) => {
@@ -295,12 +355,13 @@ impl State {
                 self.animations_hand = Some(on);
                 self.remember_access(crate::access_memory::Pick::Animations);
             }
+            Request::Wallpaper(ask) => self.choose_wallpaper(ask),
             Request::Tablet(ask) => self.tablet.ask(ask),
             Request::ScreenDim(ask) => self.set_software_dim(ask),
             Request::RotationLock(on) => self.set_rotation_lock(on),
             Request::Touchscreen(on) => self.set_touchscreen(on),
             // taken where the sender is known (`listen_control`)
-            Request::StayAwake(_) => {}
+            Request::StayAwake(_) | Request::SharePick(_) | Request::ShareAnswer(..) | Request::ShareStop => {}
         }
     }
 
@@ -595,6 +656,28 @@ mod tests {
         assert_eq!(parse("screenshot 10\n"), Some(Request::Screenshot(10)));
         assert_eq!(parse("screenshot 5"), None, "not an offered delay");
         assert_eq!(parse("screenshot 3 now"), None, "one word too many");
+    }
+
+    #[test]
+    fn the_screen_sharing_requests_are_read() {
+        let both = share::Types { screens: true, windows: true };
+        assert_eq!(parse("share-pick screen window"), Some(Request::SharePick(both)));
+        assert_eq!(parse("share-pick"), None, "what may be given is said");
+        assert_eq!(parse("share-pick now"), None);
+        assert_eq!(parse("share-answer 2 none"), Some(Request::ShareAnswer(2, share::Reply::No)));
+        assert_eq!(parse("share-answer 2 area"), Some(Request::ShareAnswer(2, share::Reply::Area)));
+        let screen = share::Target::Screen("eDP-1".to_owned());
+        assert_eq!(parse("share-answer 2 screen eDP-1\n"), Some(Request::ShareAnswer(2, share::Reply::Chosen(screen))));
+        assert_eq!(parse("share-answer 2"), None);
+        assert_eq!(parse("share-stop\n"), Some(Request::ShareStop));
+        assert_eq!(parse("share-stop all"), None);
+        assert_eq!(parse("record-pick\n"), Some(Request::RecordPick));
+        assert_eq!(parse("record-stop"), Some(Request::RecordStop));
+        assert_eq!(parse("replay-save"), Some(Request::ReplaySave));
+        assert_eq!(parse("replay off"), Some(Request::Replay(Some(false))));
+        for bad in ["record-start", "record-pick screen", "replay", "replay maybe", "replay-save /tmp/x.mp4"] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
     }
 
     #[test]

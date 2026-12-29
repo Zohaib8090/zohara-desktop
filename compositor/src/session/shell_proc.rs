@@ -7,20 +7,35 @@
 //! (`shell-parts/src/guard.rs`), so no program the shell starts inherits it. The shell starts again when it stops, at
 //! most a few times a minute. The rules here are pure and tested; the spawn is `State::start_shell`.
 //!
+//! The shell also gets a private line to the compositor (`--link-with-pictures`): a pair of datagram sockets made here,
+//! whose one end goes to it over the picture connection before anything else is said there. On it the compositor says
+//! what is shared and recorded, for the shell's signs, and the shell sends what it asks for. No other program can write
+//! or listen there, as it could with a file or a socket in the runtime folder.
+//!
 //! The shell does not get the variables that can load code into it (`held`). They reach it under another name, which no
 //! library reads, and it gives them back to the programs it starts (`shell-services/src/child_env.rs`).
 
 use std::{
     collections::VecDeque,
     ffi::{OsStr, OsString},
-    os::{fd::OwnedFd, unix::net::UnixStream},
+    io::IoSlice,
+    mem::MaybeUninit,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::{UnixDatagram, UnixStream},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
-use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+use smithay::reexports::calloop::{
+    Interest, Mode, PostAction, RegistrationToken,
+    generic::Generic,
+    timer::{TimeoutAction, Timer},
+};
 
 use crate::state::{ClientState, State};
 
@@ -42,6 +57,32 @@ const PICTURES_ARG: &str = "--pictures-on-stdin";
 
 /// The argument that tells the shell its standard output is the keys connection (the on-screen keyboard's keys).
 pub const KEYS_ARG: &str = "--keys-on-stdout";
+
+/// The argument that says the private line's end comes over the picture connection (`shell-parts/src/guard.rs`).
+const LINK_ARG: &str = "--link-with-pictures";
+
+/// The longest request the shell sends on the line.
+const MOST_ASKED: usize = 256;
+/// The most of them read at once.
+const MOST_AT_ONCE: usize = 16;
+
+/// The compositor's end of the private line.
+struct Link {
+    socket: UnixDatagram,
+    token: Option<RegistrationToken>,
+    /// What the shell was last told, a datagram each.
+    told: Vec<String>,
+}
+
+/// Puts one descriptor on a stream, beside one byte: the other end takes both before it reads anything else.
+fn send_descriptor(stream: &UnixStream, descriptor: impl AsFd) -> std::io::Result<()> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary = SendAncillaryBuffer::new(&mut space);
+    let descriptors = [descriptor.as_fd()];
+    ancillary.push(SendAncillaryMessage::ScmRights(&descriptors));
+    sendmsg(stream, &[IoSlice::new(&[0])], &mut ancillary, SendFlags::NOSIGNAL)?;
+    Ok(())
+}
 
 /// The name a held variable reaches the shell under, and the list of variables set for the shell alone. Both are read in
 /// `shell-services/src/child_env.rs`: keep them the same there.
@@ -130,6 +171,7 @@ pub struct ShellRun {
     child: Option<Child>,
     starts: VecDeque<Instant>,
     given_up: bool,
+    link: Option<Link>,
 }
 
 impl ShellRun {
@@ -164,6 +206,12 @@ impl ShellRun {
         self.given_up = true;
     }
 
+    /// Whether a shell of our own was wanted and none will run any more: nothing could show that the screen is shared
+    /// or recorded.
+    pub fn lost(&self) -> bool {
+        self.wanted && self.given_up
+    }
+
     pub fn set_child(&mut self, child: Child) {
         self.child = Some(child);
     }
@@ -190,6 +238,7 @@ impl State {
         if self.shell.reap() {
             // the shell that asked for a peek cannot end it any more
             self.peek = None;
+            self.drop_shell_link();
         }
         if !self.shell.due() || !self.shell.rested(now) || self.space.outputs().next().is_none() {
             return;
@@ -198,17 +247,74 @@ impl State {
         if !self.pending_run.is_empty() || self.x11.to_start() || self.x11.holds_programs() {
             return;
         }
+        // the portal service refuses a shell older than itself, and may have to be started again for screen sharing
+        if !self.share.settled(now) {
+            return;
+        }
         if self.shell.program.is_none() {
             eprintln!("zohara-session: no {SHELL} found; the shell is not started");
-            self.shell.give_up();
+            self.lose_the_shell();
             return;
         }
         if !may_start(&mut self.shell.starts, now) {
             eprintln!("zohara-session: the shell stopped {MOST_STARTS} times in {} seconds; not starting it again", START_WINDOW.as_secs());
-            self.shell.give_up();
+            self.lose_the_shell();
             return;
         }
         self.start_shell();
+    }
+
+    /// No shell of ours runs again this session: what would go on with no sign of it ends.
+    fn lose_the_shell(&mut self) {
+        self.shell.give_up();
+        self.share_end_all();
+        self.record_end_all();
+    }
+
+    /// The end of the line the shell is given, with our end kept and listened to.
+    fn link_shell(&mut self, pictures: &UnixStream) -> std::io::Result<()> {
+        let (ours, theirs) = UnixDatagram::pair()?;
+        ours.set_nonblocking(true)?;
+        send_descriptor(pictures, &theirs)?;
+        let source = Generic::new(ours.try_clone()?, Interest::READ, Mode::Level);
+        let added = self.handle.insert_source(source, |_, socket, state| {
+            let mut buffer = [0u8; MOST_ASKED];
+            for _ in 0..MOST_AT_ONCE {
+                let Ok(n) = socket.recv(&mut buffer) else { break };
+                // only the shell has the other end
+                let shell = state.shell.pid();
+                state.request_from(&buffer[..n], shell);
+            }
+            Ok(PostAction::Continue)
+        });
+        let token = added.map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.shell.link = Some(Link { socket: ours, token: Some(token), told: Vec::new() });
+        Ok(())
+    }
+
+    fn drop_shell_link(&mut self) {
+        if let Some(token) = self.shell.link.take().and_then(|mut l| l.token.take()) {
+            self.handle.remove(token);
+        }
+    }
+
+    /// Called every round: tells the shell what is shared and recorded now, and whether another program's surface lies
+    /// over its bars, when that has changed. A shell that does not read is told at a later round.
+    pub fn sync_shell_link(&mut self) {
+        if self.shell.link.is_none() {
+            return;
+        }
+        let (sharing, recording) = (self.share.sharing_now(), self.record.recording_now());
+        let covered = !(sharing.is_empty() && recording.is_empty()) && self.bars_covered();
+        let now = vec![
+            format!("sharing\n{sharing}"),
+            format!("recording\n{recording}"),
+            format!("covered\n{}", if covered { "yes" } else { "no" }),
+        ];
+        let Some(link) = &mut self.shell.link else { return };
+        if link.told != now && now.iter().all(|line| link.socket.send(line.as_bytes()).is_ok()) {
+            link.told = now;
+        }
     }
 
     /// Starts the shell on a connection of its own that may ask for window pictures, with the environment of `shell_env`.
@@ -221,6 +327,12 @@ impl State {
                 return;
             }
         };
+        self.drop_shell_link();
+        // sent before the connection is served, so that it is the first thing on it
+        let linked = self.link_shell(&ours);
+        if let Err(e) = &linked {
+            eprintln!("zohara-session: the shell has no private line, so no signs: {e}");
+        }
         let data = ClientState { shell: AtomicBool::new(true), ..Default::default() };
         if let Err(e) = self.display_handle.insert_client(ours, Arc::new(data)) {
             eprintln!("zohara-session: could not start the shell: {e}");
@@ -245,10 +357,13 @@ impl State {
         };
         let mut command = Command::new(&program);
         command.args(&self.shell.args).arg(PICTURES_ARG).env_clear().envs(shell_env(std::env::vars_os()));
+        if linked.is_ok() {
+            command.arg(LINK_ARG);
+        }
         if keys.is_some() {
             command.arg(KEYS_ARG);
         }
-        command.env("WAYLAND_DISPLAY", &self.socket_name).env("XDG_SESSION_TYPE", "wayland").env("XCURSOR_SIZE", self.cursors.borrow().size().to_string());
+        command.env("WAYLAND_DISPLAY", &self.socket_name).env("XDG_SESSION_TYPE", "wayland").envs(self.cursors.borrow().env());
         match self.x11.display() {
             Some(display) => command.env("DISPLAY", display),
             None => command.env_remove("DISPLAY"),
