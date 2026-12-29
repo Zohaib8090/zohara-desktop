@@ -465,7 +465,7 @@ impl State {
             look.alpha *= solid;
         }
         // the desktop follows the fingers of a swipe
-        if let Some(drag) = self.gesture.drag.filter(|d| d.share != 0.0 && !windows::is_sticky(window) && !windows::is_still(window)) {
+        if let Some(drag) = self.gesture.drag.filter(|d| d.share != 0.0 && !self.cubes() && !windows::is_sticky(window) && !windows::is_still(window)) {
             if self.screen_of(window) != Some(area) {
                 return None;
             }
@@ -487,6 +487,7 @@ impl State {
     pub fn windows_moving(&self) -> bool {
         let length = duration();
         self.desktops_held()
+            || self.cube.is_some_and(|turn| turn.progress(length).is_some())
             || self.leaving.iter().any(|l| l.look(length).is_some())
             || self.closed.iter().any(|c| c.now(length).is_some())
             || self.flights.iter().any(|f| f.now(length).is_some())
