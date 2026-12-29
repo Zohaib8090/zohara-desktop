@@ -26,8 +26,8 @@ const PICTURE_SCALE: i32 = 2;
 const TEXT: f32 = 13.0;
 /// Space round the words, in points.
 const PAD: i32 = 7;
-/// No size has more letters than this: five digits a side and the cross.
-const MOST_LETTERS: usize = 24;
+/// The longest words put on a box: the line that says how to choose a part of the screen to share. A size is far shorter.
+const MOST_LETTERS: usize = 64;
 
 /// The label of the window being resized: its words, and the picture of them.
 pub struct SizeLabel {
@@ -85,6 +85,45 @@ fn write(state: &mut State, window: &Window, size: Size<i32, Logical>) {
     let Some(font) = state.frames.pictures.font.as_ref() else { return };
     let (picture, size) = picture(font, &words, LABEL, WORDS);
     state.size_label = Some(SizeLabel { window: window.clone(), text: words, picture, size });
+}
+
+/// Letters in a circle, large: the count before a recording. The circle is `across` points wide and `bg` is nearly
+/// solid; outside it nothing is drawn.
+pub fn round(font: &FontVec, words: &str, across: i32, text: f32, bg: [u8; 3], fg: [u8; 3]) -> (MemoryRenderBuffer, Size<i32, Logical>) {
+    let side = across * PICTURE_SCALE;
+    let pixels = paint_round(font, words, side, text * PICTURE_SCALE as f32, bg, fg);
+    let picture = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (side, side), PICTURE_SCALE, Transform::Normal, None);
+    (picture, Size::from((across, across)))
+}
+
+fn paint_round(font: &FontVec, words: &str, side: i32, text: f32, bg: [u8; 3], fg: [u8; 3]) -> Vec<u8> {
+    let mut pixels = vec![0u8; side.max(0) as usize * side.max(0) as usize * 4];
+    let half = side as f32 / 2.0;
+    for y in 0..side {
+        for x in 0..side {
+            let from_middle = ((x as f32 + 0.5 - half).powi(2) + (y as f32 + 0.5 - half).powi(2)).sqrt();
+            // the edge is smoothed over one pixel
+            blend(&mut pixels, side, x, y, bg, (half - from_middle).clamp(0.0, 1.0) * 0.92);
+        }
+    }
+    let size = PxScale::from(text);
+    let scaled = font.as_scaled(size);
+    let letters: Vec<char> = words.chars().take(MOST_LETTERS).collect();
+    let width: f32 = letters.iter().map(|c| scaled.h_advance(font.glyph_id(*c))).sum();
+    let baseline = half + (scaled.ascent() + scaled.descent()) / 2.0;
+    let mut x = half - width / 2.0;
+    for c in letters {
+        let id = font.glyph_id(c);
+        let glyph = id.with_scale_and_position(size, point(x, baseline));
+        x += scaled.h_advance(id);
+        if let Some(outline) = font.outline_glyph(glyph) {
+            let bounds = outline.px_bounds();
+            outline.draw(|gx, gy, coverage| {
+                blend(&mut pixels, side, bounds.min.x as i32 + gx as i32, bounds.min.y as i32 + gy as i32, fg, coverage);
+            });
+        }
+    }
+    pixels
 }
 
 /// The picture of some words on a box, in pixels: premultiplied, blue first, and the size in pixels.

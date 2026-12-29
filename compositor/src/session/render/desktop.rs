@@ -19,7 +19,7 @@ use smithay::{
     wayland::shell::wlr_layer::Layer,
 };
 
-use super::{Drawn, Elements, Screen, closing::Closing, rounded};
+use super::{Drawn, Elements, Screen, closing::Closing, rounded, shadow};
 use crate::{animation, frame, state::State, windows};
 
 /// The plain bar left of a title bar whose window has closed, moved by `by`.
@@ -125,15 +125,21 @@ where
         let first = out.len();
         push_window(renderer, state, window, screen, state.frame_of(window).as_ref(), parts, out);
         frame::elements(renderer, state, window, screen, under_pointer.as_ref(), look, out);
-        if let Some(seen) = seen {
+        let stretch = |out: &mut Drawn<R>, first: usize| {
+            let Some(seen) = seen else { return };
             let by = Scale::from((f64::from(seen.size.w) / f64::from(size.w), f64::from(seen.size.h) / f64::from(size.h)));
             let origin = (seen.loc - screen.area.loc).to_f64().to_physical(scale).to_i32_round();
             let parts: Vec<_> = out.drain(first..).collect();
             out.extend(parts.into_iter().map(|part| stretched(part, origin, by)));
-        }
+        };
+        stretch(out, first);
         if screen.capture && windows::hidden_from_capture(window) {
             super::blank(out, first, screen.scale);
         }
+        // behind the window and its frame; after the blanking, which would make it a block larger than the window
+        let first = out.len();
+        shadow::draw(renderer, state, window, screen, state.frame_of(window).as_ref(), look, out);
+        stretch(out, first);
         // behind the window being dragged, over all the others
         if from_front == 0 {
             if let Some(rect) = state.snap_hint.rect {
@@ -159,19 +165,17 @@ where
     let parts: Vec<WaylandSurfaceRenderElement<R>> = window.render_elements(renderer, drawn.to_physical_precise_round(scale), scale, look.alpha);
     let layout = state.frame_at_place(window, at);
     push_window(renderer, state, window, screen, layout.as_ref(), parts, out);
-    if let Some(layout) = layout {
+    if let Some(layout) = layout.clone() {
         frame::elements_of(renderer, state, window, screen, layout, None, look, out);
     }
     if screen.capture && windows::hidden_from_capture(window) {
         super::blank(out, first, screen.scale);
     }
+    shadow::draw(renderer, state, window, screen, layout.as_ref(), look, out);
 }
 
-/// How dark a parent is behind its modal dialog: black this solid.
-const DIM: f32 = 0.4;
-
-/// The two round corners of a dim, kept for the radius and pixel size they were drawn with.
-type Corners = Option<((i32, i32), [MemoryRenderBuffer; 2])>;
+/// The two round corners of a dim, kept for the radius, pixel size and strength they were drawn with.
+type Corners = Option<((i32, i32, u8), [MemoryRenderBuffer; 2])>;
 
 /// What dims one window behind its modal dialog: two rectangles and, under a frame of ours, two round corners.
 struct Dim {
@@ -189,14 +193,14 @@ fn dim_pieces(body: Rectangle<i32, Physical>, radius: i32) -> [Rectangle<i32, Ph
 }
 
 /// A bottom corner of the dim, `side` pixels square: black inside the arc, nothing outside it. Premultiplied, blue first.
-fn dim_corner(side: usize, right: bool) -> Vec<u8> {
+fn dim_corner(side: usize, right: bool, percent: u8) -> Vec<u8> {
     let outer = side as f32;
     let mut pixels = vec![0u8; side * side * 4];
     for y in 0..side {
         for x in 0..side {
             let dx = if right { x as f32 + 0.5 } else { outer - (x as f32 + 0.5) };
             let covered = (outer - dx.hypot(y as f32 + 0.5) + 0.5).clamp(0.0, 1.0);
-            pixels[(y * side + x) * 4 + 3] = (covered * DIM * 255.0).round() as u8;
+            pixels[(y * side + x) * 4 + 3] = (covered * f32::from(percent) * 2.55).round() as u8;
         }
     }
     pixels
@@ -210,9 +214,10 @@ where
 {
     let radius = ((f64::from(inner) * scale).round() as i32).min(body.size.h).min(body.size.w / 2).max(0);
     let kept = window.user_data().get_or_insert(|| Dim { ids: std::array::from_fn(|_| Id::new()), corners: RefCell::default() });
-    let colour = Color32F::new(0.0, 0.0, 0.0, DIM * alpha);
+    let percent = crate::dim::window_percent();
+    let colour = Color32F::new(0.0, 0.0, 0.0, f32::from(percent) / 100.0 * alpha);
     // a change of strength (a fade) is a change to draw again
-    let strength = smithay::backend::renderer::utils::CommitCounter::from((alpha * 1000.0) as usize);
+    let strength = smithay::backend::renderer::utils::CommitCounter::from((alpha * 1000.0) as usize * 101 + usize::from(percent));
     for (id, piece) in kept.ids.iter().zip(dim_pieces(body, radius)) {
         if piece.size.w > 0 && piece.size.h > 0 {
             out.push(Elements::Solid(SolidColorRenderElement::new(id.clone(), piece, strength, colour, Kind::Unspecified)));
@@ -221,11 +226,11 @@ where
     if radius == 0 {
         return;
     }
-    let key = (inner, scale.ceil() as i32);
+    let key = (inner, scale.ceil() as i32, percent);
     let mut corners = kept.corners.borrow_mut();
     if corners.as_ref().is_none_or(|(old, _)| *old != key) {
         let side = key.0 * key.1;
-        let picture = |right| MemoryRenderBuffer::from_slice(&dim_corner(side as usize, right), Fourcc::Argb8888, (side, side), key.1, Transform::Normal, None);
+        let picture = |right| MemoryRenderBuffer::from_slice(&dim_corner(side as usize, right, percent), Fourcc::Argb8888, (side, side), key.1, Transform::Normal, None);
         *corners = Some((key, [picture(false), picture(true)]));
     }
     let Some((_, pictures)) = corners.as_ref() else { return };
@@ -275,6 +280,7 @@ where
         Elements::Solid(e) => Elements::StretchedSolid(RescaleRenderElement::from_element(e, origin, by)),
         Elements::Surface(e) => Elements::StretchedSurface(RescaleRenderElement::from_element(e, origin, by)),
         Elements::Rounded(e) => Elements::StretchedRounded(RescaleRenderElement::from_element(e, origin, by)),
+        Elements::Shadow(e) => Elements::StretchedShadow(RescaleRenderElement::from_element(e, origin, by)),
         other => other,
     }
 }
@@ -310,10 +316,10 @@ where
 {
     let scale = Scale::from(screen.scale);
     // first: the map of layers is locked while it is held
-    let dialog = state.admin_dialog();
+    let dialog = state.guarded_dialog();
     let map = layer_map_for_output(screen.output);
     for &layer in wanted {
-        for surface in map.layers_on(layer).rev() {
+        for surface in &state.front_to_back(&map, layer) {
             let Some(at) = map.layer_geometry(surface) else { continue };
             if state.barred_by_dialog(dialog.as_ref(), surface) {
                 continue;
@@ -327,7 +333,7 @@ where
                 Some(mark) if layer == Layer::Overlay && state.animations_on() => mark.get().look(animation::duration()),
                 _ => animation::Look::RESTING,
             };
-            let at = at.loc + Point::from((0, look.down));
+            let at = at.loc + Point::from((look.across, look.down));
             let parts: Vec<WaylandSurfaceRenderElement<R>> = surface.render_elements(renderer, at.to_physical_precise_round(scale), scale, look.alpha);
             out.extend(parts.into_iter().map(Elements::Surface));
         }
@@ -349,7 +355,7 @@ mod tests {
 
     #[test]
     fn a_dim_corner_is_round_and_as_dark_as_the_rest() {
-        let (left, right) = (dim_corner(8, false), dim_corner(8, true));
+        let (left, right) = (dim_corner(8, false, 40), dim_corner(8, true, 40));
         let alpha = |p: &[u8], x: usize, y: usize| p[(y * 8 + x) * 4 + 3];
         assert_eq!(alpha(&left, 7, 0), 102, "inside the arc");
         assert_eq!(alpha(&left, 0, 7), 0, "outside it, the desktop behind stays");

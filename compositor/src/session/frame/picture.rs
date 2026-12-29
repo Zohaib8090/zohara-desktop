@@ -46,16 +46,20 @@ struct Colours {
     text_alpha: f32,
 }
 
-/// A colour in the shade a dimmed parent has: black at 40 per cent over it (`dim_parent`), the same as the body's dim.
-pub(super) fn dimmed_rgb(c: Rgb) -> Rgb {
-    c.map(|v| (u16::from(v) * 3 / 5) as u8)
+/// A colour in the shade a dimmed window has: black at `percent` per cent over it, the same as the body's dim.
+pub(super) fn dimmed_rgb(c: Rgb, percent: u8) -> Rgb {
+    c.map(|v| shade(v, percent))
 }
 
-/// The same shade for pixels that are premultiplied, blue first: the colour channels go to three fifths, the alpha stays.
-pub(super) fn darken_pixels(pixels: &mut [u8]) {
+fn shade(v: u8, percent: u8) -> u8 {
+    (u16::from(v) * u16::from(100 - percent.min(100)) / 100) as u8
+}
+
+/// The same shade for pixels that are premultiplied, blue first: the colour channels are shaded, the alpha stays.
+pub(super) fn darken_pixels(pixels: &mut [u8], percent: u8) {
     for px in pixels.chunks_exact_mut(4) {
         for c in &mut px[..3] {
-            *c = (u16::from(*c) * 3 / 5) as u8;
+            *c = shade(*c, percent);
         }
     }
 }
@@ -72,8 +76,9 @@ fn colours(light: bool, active: bool) -> Colours {
 
 impl Colours {
     /// The bar, border and text as they are behind a modal dialog: one even shade, so the corners match the bar.
-    fn dimmed(self) -> Colours {
-        Colours { bar: dimmed_rgb(self.bar), border: dimmed_rgb(self.border), text: dimmed_rgb(self.text), ..self }
+    fn dimmed(self, percent: u8) -> Colours {
+        let shade = |c| dimmed_rgb(c, percent);
+        Colours { bar: shade(self.bar), border: shade(self.border), text: shade(self.text), ..self }
     }
 }
 
@@ -83,8 +88,8 @@ struct ButtonKey {
     button: &'static str,
     under_pointer: bool,
     light: bool,
-    /// Behind a modal dialog, or not in use.
-    dim: bool,
+    /// Behind a modal dialog, or not in use: how dark, in percent; 0 for not dimmed.
+    dim: u8,
     pixels: i32,
     scale: i32,
 }
@@ -115,8 +120,8 @@ impl Pictures {
             .or_insert_with(|| {
                 let side = key.pixels * key.scale;
                 let mut pixels = draw_button(button, key.under_pointer, key.light, side);
-                if key.dim {
-                    darken_pixels(&mut pixels);
+                if key.dim > 0 {
+                    darken_pixels(&mut pixels, key.dim);
                 }
                 MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (side, side), key.scale, Transform::Normal, None)
             })
@@ -236,8 +241,8 @@ where
     // a flashed title bar (the program rang the bell) shows the other colours for a moment
     let colour = colours(metrics.light, active != state.bell_flashing(window));
     // a dimmed window is dimmed as a whole, title bar and border too
-    let dim = state.dims(window);
-    let colour = if dim { colour.dimmed() } else { colour };
+    let dim = if state.dims(window) { crate::dim::window_percent() } else { 0 };
+    let colour = if dim > 0 { colour.dimmed(dim) } else { colour };
     let scale = screen.scale;
     // both corners are rounded to pixels on their own, so neighbouring rectangles leave no gap at 125 per cent
     let pixel = |x: i32, y: i32| -> Point<i32, Physical> {
@@ -524,14 +529,14 @@ mod corner_tests {
 
     #[test]
     fn a_dimmed_frame_is_black_at_forty_per_cent_in_one_shade() {
-        assert_eq!(dimmed_rgb([255, 255, 255]), [153, 153, 153]);
-        assert_eq!(dimmed_rgb([0, 0, 0]), [0, 0, 0]);
-        let dim = colours(false, true).dimmed();
-        assert_eq!(dim.bar, dimmed_rgb(colours(false, true).bar));
+        assert_eq!(dimmed_rgb([255, 255, 255], 40), [153, 153, 153]);
+        assert_eq!(dimmed_rgb([0, 0, 0], 40), [0, 0, 0]);
+        let dim = colours(false, true).dimmed(40);
+        assert_eq!(dim.bar, dimmed_rgb(colours(false, true).bar, 40));
         assert_eq!(dim.text_alpha, 1.0, "the alpha of the text is not dimmed");
         // the same as the body's dim: a pixel is 60 per cent of itself
         let mut pixels = vec![200u8, 100, 50, 255, 10, 10, 10, 0];
-        darken_pixels(&mut pixels);
+        darken_pixels(&mut pixels, 40);
         assert_eq!(pixels, vec![120, 60, 30, 255, 6, 6, 6, 0]);
     }
 }

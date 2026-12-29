@@ -20,6 +20,8 @@ use crate::{
 
 /// The toolbar boxes: the words' box colour, and the one of the chosen buttons.
 const CHOSEN: [u8; 3] = [44, 96, 196];
+/// Record, once there is something to record.
+const RECORD: [u8; 3] = [190, 38, 48];
 /// Side of a handle's square, in points.
 const HANDLE: i32 = 8;
 
@@ -88,11 +90,21 @@ where
             words(out, &left.to_string(), size_label::LABEL, &|size| middle(area, size));
         } else {
             // a toolbar on every screen: a finger may be on another one than the pointer
-            for (i, (button, rect)) in region::toolbar(area).into_iter().enumerate() {
-                let on = region::chosen(button, pick.source, pick.delay, pick.pointer);
-                let box_colour = if on { CHOSEN } else { size_label::LABEL };
-                words(out, region::label(button, pick.pointer), box_colour, &|size| middle(rect, size));
+            let buttons = region::toolbar(area, pick.tools());
+            let below = buttons.iter().map(|(_, r)| r.loc.y + r.size.h).max().unwrap_or(area.loc.y);
+            for (i, (button, rect)) in buttons.into_iter().enumerate() {
+                // sharing's and recording's own light up once there is something to take
+                let box_colour = match (pick.lit(button), button) {
+                    (true, region::Button::Record) => RECORD,
+                    (true, _) => CHOSEN,
+                    (false, _) => size_label::LABEL,
+                };
+                words(out, pick.label(button), box_colour, &|size| middle(rect, size));
                 solid(out, 16 + i, rect, colour(box_colour, 1.0));
+            }
+            // under the buttons, not in the middle: the pointer is often there
+            if let Some(hint) = pick.hint() {
+                words(out, hint, size_label::LABEL, &|size| Point::from((area.loc.x + (area.size.w - size.w) / 2, below + 10)));
             }
             if let Some(a) = pick.area.filter(|r| pick.source == Source::Area && r.size.w > 0 && r.size.h > 0) {
                 // above the top-left corner, or inside it when there is no room above; in the pixels of the screen it starts on

@@ -7,9 +7,11 @@
 //! | `lock`       | the lock program, instead of everything else    | yes                        |
 //! | `fullscreen` | a full-screen window and what may lie over it   | yes                        |
 //! | `desktop`    | the windows, their frames, bars, menus and dock | yes                        |
+//! | `shadow`     | the shadow round a window's frame               | yes                        |
 //! | `wallpaper`  | the picture behind everything                   | **no**: screen pixels      |
 
 pub mod closing;
+mod count;
 mod desktop;
 mod fullscreen;
 pub mod filter;
@@ -20,6 +22,7 @@ pub mod touch_marks;
 mod pointer;
 pub mod rounded;
 use rounded::Shade;
+pub mod shadow;
 mod wallpaper;
 pub mod zoom;
 
@@ -54,12 +57,14 @@ smithay::backend::renderer::element::render_elements! {
     Surface=WaylandSurfaceRenderElement<R>,
     Rounded=rounded::Rounded<R>,
     Closing=closing::Closing,
+    Shadow=shadow::Shadow,
     // the wallpaper, and the pictures of a window's frame while it stretches
     Wallpaper=RescaleRenderElement<MemoryRenderBufferRenderElement<R>>,
     // the other parts of a window while it stretches to a new size
     StretchedSolid=RescaleRenderElement<SolidColorRenderElement>,
     StretchedSurface=RescaleRenderElement<WaylandSurfaceRenderElement<R>>,
     StretchedRounded=RescaleRenderElement<rounded::Rounded<R>>,
+    StretchedShadow=RescaleRenderElement<shadow::Shadow>,
     // the whole screen drawn through a colour filter (`filter`)
     Filtered=filter::Filtered<R>,
     // the parts above, drawn larger by the magnifier (`magnify`, `zoom`)
@@ -69,10 +74,12 @@ smithay::backend::renderer::element::render_elements! {
     ZoomSurface=zoom::Zoomed<WaylandSurfaceRenderElement<R>>,
     ZoomRounded=zoom::Zoomed<rounded::Rounded<R>>,
     ZoomClosing=zoom::Zoomed<closing::Closing>,
+    ZoomShadow=zoom::Zoomed<shadow::Shadow>,
     ZoomWallpaper=zoom::Zoomed<RescaleRenderElement<MemoryRenderBufferRenderElement<R>>>,
     ZoomStretchedSolid=zoom::Zoomed<RescaleRenderElement<SolidColorRenderElement>>,
     ZoomStretchedSurface=zoom::Zoomed<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>,
     ZoomStretchedRounded=zoom::Zoomed<RescaleRenderElement<rounded::Rounded<R>>>,
+    ZoomStretchedShadow=zoom::Zoomed<RescaleRenderElement<shadow::Shadow>>,
 }
 
 /// What the parts fill, front to back.
@@ -141,10 +148,12 @@ where
         Elements::Surface(e) => Elements::ZoomSurface(z(e, origin, factor)),
         Elements::Rounded(e) => Elements::ZoomRounded(z(e, origin, factor)),
         Elements::Closing(e) => Elements::ZoomClosing(z(e, origin, factor)),
+        Elements::Shadow(e) => Elements::ZoomShadow(z(e, origin, factor)),
         Elements::Wallpaper(e) => Elements::ZoomWallpaper(z(e, origin, factor)),
         Elements::StretchedSolid(e) => Elements::ZoomStretchedSolid(z(e, origin, factor)),
         Elements::StretchedSurface(e) => Elements::ZoomStretchedSurface(z(e, origin, factor)),
         Elements::StretchedRounded(e) => Elements::ZoomStretchedRounded(z(e, origin, factor)),
+        Elements::StretchedShadow(e) => Elements::ZoomStretchedShadow(z(e, origin, factor)),
         zoomed => zoomed,
     }
 }
@@ -166,6 +175,17 @@ where
     R::TextureId: Clone + Send + 'static,
 {
     draw(renderer, state, output, with_pointer, true)
+}
+
+/// The pointer alone, for a program's picture of one window: `place` is where the window lies on the screens.
+#[cfg(feature = "drm")]
+pub fn pointer_in<R>(renderer: &mut R, state: &State, output: &Output, place: Rectangle<i32, Logical>, scale: f64, out: &mut Drawn<R>)
+where
+    R: rounded::Shade + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
+    let pixels = place.size.to_physical_precise_round(scale);
+    pointer::draw(renderer, state, &Screen { output, area: place, pixels, scale, capture: true }, out);
 }
 
 fn draw<R>(renderer: &mut R, state: &State, output: &Output, with_pointer: bool, capture: bool) -> Drawn<R>
@@ -228,12 +248,21 @@ where
     if with_pointer {
         pointer = pointer::draw(renderer, state, &screen, &mut out);
     }
+    // the frame round a shared part of the screen, for the person alone
+    #[cfg(feature = "drm")]
+    if !state.lock.locked && !capture {
+        crate::share_draw::outline(state, &screen, &mut out);
+    }
     // the ring that finds the pointer: under the pointer, over the windows
     locate::draw(state, &screen, &mut out);
     touch_marks::draw(state, &screen, &mut out);
     // the shade and outline of a part of the screen being chosen
     if !state.lock.locked {
         pick::draw(renderer, state, &screen, &mut out);
+    }
+    // the count before a recording, for the person alone
+    if !state.lock.locked && !capture {
+        count::draw(renderer, state, &screen, &mut out);
     }
     // the size of a window being resized: not in a capture, and never while locked
     if !state.lock.locked && !capture {
