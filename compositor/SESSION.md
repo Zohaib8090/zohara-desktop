@@ -1463,6 +1463,10 @@ VM test 111 (`compositor/vm/tests/111-notifications-more.py`) is written and has
 * Emoji whose name begins with what is typed (three letters or more: `rocket`, `thumbs up`) are listed under the
   results, at most eight; pressing one copies it and closes the menu, and Enter takes the first when nothing else
   matches. `emoji = false` under `[launcher]` leaves them out.
+* Quicklinks: `links = ["yt=https://…?q={q}"]` under `[launcher]`; typing `yt cats` lists that address first and Enter
+  opens it. An address without `{q}` is opened by its word alone. Only `http` and `https` addresses are accepted.
+* When no program, settings page or sum matches, "Search DuckDuckGo for …" is offered (`web_search`: duckduckgo,
+  google, bing, brave, startpage or off). Nothing is sent before it is pressed. VM test 208.
 * From the search box, Down moves into the results, the arrows move among them and Enter starts one.
 * Code: `crates/shell-model/src/search.rs`, `settings_pages.rs`, `crates/shell-services/src/app_use.rs`. VM test 142:
   passes (2026-12-26).
