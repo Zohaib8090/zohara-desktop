@@ -211,6 +211,7 @@ pub fn build_start_menu(
     let refresh_slot: RefreshSlot = Rc::downgrade(&slot);
 
     let show_recommended = cfg.recommended;
+    let offer_emoji = cfg.emoji;
     // where the programs' start counts are kept; none when the preset says not to
     let record = cfg.rank_by_use.then(app_use::default_path).flatten();
     let on_event = match record.clone() {
@@ -275,6 +276,10 @@ pub fn build_start_menu(
                     for page in &pages {
                         body.append(&settings_row(page, &on_event, &on_close));
                     }
+                }
+                let emoji = if offer_emoji { shell_model::emoji::suggest(&q, EMOJI_MOST) } else { Vec::new() };
+                if !emoji.is_empty() {
+                    body.append(&emoji_row(&emoji, &on_close));
                 }
                 if !uses.is_empty()
                     && let Some(record) = record.clone()
@@ -390,6 +395,12 @@ pub fn build_start_menu(
                 open_page(page, &on_event, &on_close);
             } else if let Some(first) = apps.first() {
                 launch(&*apps_service, &first.id, &on_event, &on_close);
+            } else if offer_emoji
+                && settings_pages::find(&typed).is_empty()
+                && let Some(first) = shell_model::emoji::suggest(&typed, 1).first()
+            {
+                // nothing else was found: Enter takes the first emoji
+                copy_and_close(first.glyph, &on_close);
             }
         });
     }
@@ -590,6 +601,39 @@ fn settings_row(page: &'static str, on_event: &Option<PartEventCallback>, on_clo
     let (on_event, on_close) = (on_event.clone(), on_close.clone());
     row.connect_clicked(move |_| open_page(page, &on_event, &on_close));
     row
+}
+
+/// Emoji offered under the search results, on one line.
+const EMOJI_MOST: usize = 8;
+
+fn copy_and_close(text: &str, on_close: &Option<Rc<dyn Fn()>>) {
+    if let Some(display) = gtk4::gdk::Display::default() {
+        display.clipboard().set_text(text);
+    }
+    if let Some(close) = on_close {
+        close();
+    }
+}
+
+/// The emoji found by a search: pressing one copies it.
+fn emoji_row(found: &[&'static shell_model::emoji::Emoji], on_close: &Option<Rc<dyn Fn()>>) -> GtkBox {
+    let column = GtkBox::new(Orientation::Vertical, 4);
+    let title = Label::new(Some("Emoji (press to copy)"));
+    title.set_xalign(0.0);
+    title.add_css_class("zohara-menu-section");
+    column.append(&title);
+    let row = GtkBox::new(Orientation::Horizontal, 4);
+    for emoji in found {
+        let button = Button::with_label(emoji.glyph);
+        button.set_has_frame(false);
+        button.set_tooltip_text(Some(emoji.name));
+        button.add_css_class("zohara-menu-emoji");
+        let (glyph, on_close) = (emoji.glyph, on_close.clone());
+        button.connect_clicked(move |_| copy_and_close(glyph, &on_close));
+        row.append(&button);
+    }
+    column.append(&row);
+    column
 }
 
 /// The first button under `widget`, in the order shown. "Forget what I use" is not one of the results: with nothing
