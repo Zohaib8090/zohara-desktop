@@ -32,10 +32,14 @@ fn copied() -> String {
 #[ignore = "needs a display; run under xvfb-run"]
 fn enter_copies_the_answer_to_what_is_in_the_box() {
     gtk4::init().unwrap();
+    let events = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let seen = Rc::clone(&events);
     let menu = build_start_menu(
         &LauncherConfig {
             rank_by_use: false,
             emoji: true,
+            web_search: "duckduckgo".into(),
+            links: vec!["yt=https://example.org/s?q={q}".to_owned()],
             style: "grid".to_owned(),
             width: 520,
             recommended: true,
@@ -43,7 +47,7 @@ fn enter_copies_the_answer_to_what_is_in_the_box() {
         &Default::default(),
         Rc::new(FakeAppsService::new(Vec::new())),
         Rc::new(shell_services::start_pins::StartPins::in_memory()),
-        None,
+        Some(Rc::new(move |event: &str| seen.borrow_mut().push(event.to_owned()))),
         None,
     );
     let win = gtk4::Window::new();
@@ -66,4 +70,18 @@ fn enter_copies_the_answer_to_what_is_in_the_box() {
     entry.emit_activate();
     pump(100);
     assert_eq!(copied(), "🚀");
+
+    // the person's own word opens its address
+    entry.set_text("yt two cats");
+    pump(500);
+    entry.emit_activate();
+    pump(100);
+    assert!(events.borrow().contains(&"url:https://example.org/s?q=two+cats".to_owned()), "{:?}", events.borrow());
+
+    // nothing on the computer matches: the web is searched
+    entry.set_text("qzxv plm");
+    pump(500);
+    entry.emit_activate();
+    pump(100);
+    assert!(events.borrow().contains(&"url:https://duckduckgo.com/?q=qzxv+plm".to_owned()), "{:?}", events.borrow());
 }
