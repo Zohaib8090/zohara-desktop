@@ -45,6 +45,7 @@ fn all_apps_starts_at_the_top_with_the_keyboard_on_back() {
             name: format!("Program {i}"),
             icon: None,
             categories: vec![format!("Kind{}", i % 20)],
+            wm_class: None,
         })
         .collect();
     let events: Rc<RefCell<Vec<String>>> = Rc::default();
