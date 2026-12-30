@@ -425,6 +425,7 @@ fn parse_desktop_file(path: &Path, id: AppId) -> Option<StoredApp> {
             name: name?,
             icon,
             categories,
+            wm_class: wm_class.clone(),
         },
         exec: exec?,
         try_exec,

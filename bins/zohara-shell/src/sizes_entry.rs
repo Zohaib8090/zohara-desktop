@@ -59,6 +59,7 @@ impl AppsService for WithSizes {
             name: "Desktop sizes".to_owned(),
             icon: Some("preferences-desktop".to_owned()),
             categories: vec!["Settings".to_owned()],
+            wm_class: None,
         });
         apps.sort_by_key(|a| a.name.to_lowercase());
         apps
@@ -114,6 +115,7 @@ mod tests {
                 name: "Zed".to_owned(),
                 icon: None,
                 categories: vec![],
+                wm_class: None,
             }]
         }
 
