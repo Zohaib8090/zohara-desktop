@@ -58,6 +58,7 @@ fn entry(id: &str) -> AppEntry {
         name: id.to_owned(),
         icon: None,
         categories: Vec::new(),
+        wm_class: None,
     }
 }
 
