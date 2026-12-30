@@ -103,6 +103,9 @@ pub enum Request {
     ShareAnswer(u64, share::Reply),
     /// The person stops every share. Our own shell alone.
     ShareStop,
+    /// Sign out: the desktop ends, and the sign-in screen's own program sees it end. Any program of the person may ask,
+    /// as any of them can end the compositor anyway.
+    SessionEnd,
     /// Screen recording, from our own shell alone: the toolbar to choose it, stop, save the replay, replay on or off.
     RecordPick,
     RecordStop,
@@ -151,6 +154,7 @@ pub fn parse(line: &str) -> Option<Request> {
         return Some(Request::ShareStop);
     }
     match line.trim() {
+        "session-end" => return Some(Request::SessionEnd),
         "record-pick" => return Some(Request::RecordPick),
         "record-stop" => return Some(Request::RecordStop),
         "replay-save" => return Some(Request::ReplaySave),
@@ -333,6 +337,10 @@ impl State {
                 }
             }
             Request::RecordStop => self.record_stop(),
+            Request::SessionEnd => {
+                eprintln!("zohara-session: signing out");
+                self.loop_signal.stop();
+            }
             Request::ReplaySave => self.replay_save(),
             Request::Replay(on) => self.set_replay(on),
             // nor does the colour picker open there
@@ -653,6 +661,8 @@ mod tests {
         assert_eq!(parse("screenshot-area now"), None, "one word too many");
         assert_eq!(parse("screenshot"), None);
         assert_eq!(parse("screenshot 0"), Some(Request::Screenshot(0)));
+        assert_eq!(parse("session-end"), Some(Request::SessionEnd));
+        assert_eq!(parse("session-end now"), None);
         assert_eq!(parse("screenshot 10\n"), Some(Request::Screenshot(10)));
         assert_eq!(parse("screenshot 5"), None, "not an offered delay");
         assert_eq!(parse("screenshot 3 now"), None, "one word too many");
