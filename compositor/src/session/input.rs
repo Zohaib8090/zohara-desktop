@@ -72,7 +72,7 @@ impl State {
     /// Tells the program under the pointer which modifier keys are held, for Shift+click and Ctrl+scroll. The program
     /// with the keyboard knows already; another, such as the bar, is only told here, so each click and scroll says it
     /// anew: what it heard last may have changed since.
-    fn tell_modifiers(&self) {
+    pub(crate) fn tell_modifiers(&self) {
         let (Some(pointer), Some(keyboard)) = (self.seat.get_pointer(), self.seat.get_keyboard()) else { return };
         let Some(surface) = pointer.current_focus() else { return };
         if keyboard.client_of_object_has_focus(&surface.id()) {
