@@ -474,6 +474,7 @@ impl State {
         let serial = SERIAL_COUNTER.next_serial();
         let keyboard = self.seat.get_keyboard().unwrap();
         self.restore_keymap();
+        self.say_key(code, key_state, false);
         // an input method may have taken hold of the keyboard again since the screen locked
         if self.lock.locked && keyboard.is_grabbed() {
             keyboard.unset_grab(self);

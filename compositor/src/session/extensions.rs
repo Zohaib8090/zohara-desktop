@@ -11,7 +11,8 @@
 
 use std::{
     collections::VecDeque,
-    process::{Child, Command},
+    os::fd::OwnedFd,
+    process::{Child, Command, Stdio},
     time::Instant,
 };
 
@@ -26,6 +27,8 @@ const PROGRAM: &str = "zohara-extensions";
 pub struct Extensions {
     child: Option<Child>,
     starts: VecDeque<Instant>,
+    /// Where it is told that a key was pressed, for the sounds of keys.
+    pub key_line: crate::key_line::KeyLine,
 }
 
 impl Extensions {
@@ -59,6 +62,11 @@ impl State {
             if name.to_str().is_some_and(held) {
                 command.env_remove(name);
             }
+        }
+        // its standard output; what it prints goes to standard error
+        if let Some(line) = self.new_key_line() {
+            let (name, value) = crate::key_line::SAID_BY;
+            command.stdout(Stdio::from(OwnedFd::from(line))).env(name, value);
         }
         let data = ClientState { extensions: true, ..Default::default() };
         self.extensions.child = self.start_on_own_connection(command, data, false, "start the extensions");

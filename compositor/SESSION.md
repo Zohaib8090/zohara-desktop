@@ -859,6 +859,12 @@ It gets a mouse too, for a trackpad and click buttons on the touch screen: `wlr-
 pointer. Behind the lock it does nothing, and it cannot press while the password dialog or the picker of a screen share is
 open. A button still down is let go when the program goes or the screen locks. `motion_absolute` is ignored.
 
+An extension can give the keys a sound. For that the program is told that a key went down or up, and whether it was Space,
+Enter or another one, on a real keyboard or the on-screen one (`session/key_line.rs`). Never which key, and only while it has
+asked. Nothing is said behind the lock, while a password or PIN field that says so is in focus (`text-input-v3`), and while the
+password dialog is up. A field in a terminal or an X11 program does not say so. The keys an extension presses itself are not
+told either.
+
 Tested with the real `zohara-extensions` in a nested session (its repository, `tests/on-desktop.sh zohara`). Not tested: a
 real touch screen, the DRM session.
 

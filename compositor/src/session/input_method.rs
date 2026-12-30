@@ -291,6 +291,10 @@ impl State {
             return;
         }
         self.use_keymap_of(&device);
+        // the on-screen keyboard's keys can have a sound; those an extension presses, or an input method hands back, have not
+        if device.client().is_some_and(|c| c.get_data::<ClientState>().is_some_and(|d| d.keys.load(Ordering::Relaxed))) {
+            self.say_key(code, key_state, true);
+        }
         // an input method holding the keyboard hands back the keys it does not want: not to itself again
         let holder = self.seat.input_method().keyboard_grab_client();
         if holder.is_some() && holder == device.client() {

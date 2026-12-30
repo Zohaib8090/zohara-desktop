@@ -46,6 +46,7 @@ mod power_keys;
 mod idle;
 mod input;
 mod key_hints;
+mod key_line;
 mod keyboard_room;
 mod text_field;
 mod edid;
