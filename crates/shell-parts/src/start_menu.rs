@@ -185,7 +185,7 @@ pub fn build_start_menu(
     };
     let root = GtkBox::new(Orientation::Vertical, sizes.spacing);
     root.add_css_class("zohara-start-menu");
-    root.set_width_request(i32::from(cfg.width.clamp(320, 1600)));
+    root.set_width_request(i32::from(cfg.width.max(320)));
     root.set_height_request(set.height.map_or(520, i32::from));
     root.set_margin_top(12);
     root.set_margin_bottom(12);
