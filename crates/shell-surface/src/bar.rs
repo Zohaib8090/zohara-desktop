@@ -16,7 +16,7 @@ use shell_model::choices::BarWheel;
 use shell_model::marks::TaskMarks;
 use shell_model::preset::{
     BarAlign, BarConfig, BarLength, BarScreen, BarVisibility, Edge, LookConfig, PART_NAMES, with_drive_button, with_record_sign, with_share_sign,
-    with_task_view,
+    centred, with_task_view,
 };
 
 use crate::apply_kwin_blur;
@@ -442,7 +442,11 @@ impl SurfaceManager {
         };
 
         let mut new_active = Vec::new();
-        for cfg in &with_task_view(&with_record_sign(&with_share_sign(&with_drive_button(&self.bars)))) {
+        let mut built = with_task_view(&with_record_sign(&with_share_sign(&with_drive_button(&self.bars))));
+        if shell_parts::choices::get().taskbar.centred {
+            built = centred(&built);
+        }
+        for cfg in &built {
             let cfg = &grown_bar(cfg, self.text);
             match cfg.screen {
                 BarScreen::Primary => {
@@ -507,6 +511,43 @@ impl SurfaceManager {
         }
         *self.active.borrow_mut() = new_active;
     }
+}
+
+/// With the start button and programs between two flexible spaces (`centred`), they stand in the middle of what the
+/// other parts leave. The first space is widened by what the far end takes more than the near one, which puts them in
+/// the middle of the bar.
+fn keep_in_middle(content: &GtkBox, vertical: bool) {
+    let flexes = |w: &gtk4::Widget| w.has_css_class("zohara-part-spacer") && if vertical { w.vexpands() } else { w.hexpands() };
+    let mut parts = Vec::new();
+    let mut child = content.first_child();
+    while let Some(c) = child {
+        child = c.next_sibling();
+        parts.push(c);
+    }
+    let spaces: Vec<usize> = parts.iter().enumerate().filter(|(_, p)| flexes(p)).map(|(i, _)| i).collect();
+    let [near, far] = spaces[..] else { return };
+    let lead = parts[near].clone();
+    lead.add_css_class(shell_parts::CENTRING);
+    let spacing = content.spacing();
+    let along = if vertical { gtk4::Orientation::Vertical } else { gtk4::Orientation::Horizontal };
+    let content = content.downgrade();
+    let balance = move || {
+        let Some(_bar) = content.upgrade() else { return false };
+        let taken = |parts: &[gtk4::Widget]| -> i32 {
+            parts.iter().filter(|p| p.is_visible() && !p.is::<gtk4::Popover>()).map(|p| p.measure(along, -1).1 + spacing).sum()
+        };
+        let more = (taken(&parts[far + 1..]) - taken(&parts[..near])).max(0);
+        if vertical && lead.margin_top() != more {
+            lead.set_margin_top(more);
+        } else if !vertical && lead.margin_start() != more {
+            lead.set_margin_start(more);
+        }
+        true
+    };
+    // the clock's words and the tray's icons change while the bar stands
+    gtk4::glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
+        if balance() { gtk4::glib::ControlFlow::Continue } else { gtk4::glib::ControlFlow::Break }
+    });
 }
 
 fn find_popover_under(
@@ -889,6 +930,9 @@ fn spawn_bar(
     for part_spec in &cfg.part {
         let widget = build_part_with_context(part_spec, &part_ctx);
         content.append(&widget);
+    }
+    if shell_parts::choices::get().taskbar.centred {
+        keep_in_middle(&content, !horiz);
     }
 
     // before the parts: the scrolled list of the task buttons takes every wheel that reaches it
