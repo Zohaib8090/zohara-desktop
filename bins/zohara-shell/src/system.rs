@@ -724,6 +724,10 @@ fn power_command(action: &str, session: Option<&str>, over: bool, then_hibernate
 
 /// Runs one entry of the power menu now (sign_out calls it once the programs have closed, or at once).
 pub fn run_power(action: &str, over: bool) {
+    let zohara = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d == "Zohara");
+    if action == "logout" && zohara && shell_services::control::end_session() {
+        return;
+    }
     let session = std::env::var("XDG_SESSION_ID").ok();
     let then_hibernate = action == "sleep" && shell_services::control::sleep_then_hibernates();
     match power_command(action, session.as_deref(), over, then_hibernate) {
