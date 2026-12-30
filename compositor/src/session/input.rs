@@ -89,7 +89,9 @@ impl State {
     /// screen is turned alike its points are in the screens' own frame, so they are taken back through that turn.
     pub fn absolute_location<B: InputBackend, E: AbsolutePositionEvent<B>>(&self, event: &E) -> Point<f64, Logical> {
         let bounds = self.bounds();
-        let turns: Vec<_> = self.space.outputs().map(|o| o.current_transform()).collect();
+        // the window of the nested session says it is upside down only for its picture (`nested.rs`): its pointer is not
+        let turns: Vec<_> =
+            self.space.outputs().map(|o| if o.name() == "nested" { smithay::utils::Transform::Normal } else { o.current_transform() }).collect();
         let turn = crate::screens::shared_turn(&turns);
         let panel = turn.transform_size(bounds.size);
         let at = event.position_transformed(panel);
