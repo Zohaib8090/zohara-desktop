@@ -134,7 +134,7 @@ fn fallback_preset() -> Preset {
                     thumbnails: true,
                 },
                 PartSpec::Spacer { flex: true },
-                PartSpec::Tray { max_visible: None },
+                PartSpec::Tray { max_visible: None, hidden: Vec::new(), spacing: None, hover: false },
                 PartSpec::QuickSettings { compact: false },
                 PartSpec::Notifications { show_count: true },
                 PartSpec::Drives,

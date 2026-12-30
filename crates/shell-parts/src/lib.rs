@@ -172,7 +172,9 @@ pub fn build_part_with_context(spec: &PartSpec, ctx: &PartContext) -> Widget {
         PartSpec::KeyboardLayout => keyboard_layout::build(ctx),
         PartSpec::Spacer { flex } => build_spacer(*flex, ctx.vertical),
         PartSpec::Separator => build_separator(ctx.vertical),
-        PartSpec::Tray { max_visible } => tray::build(*max_visible, ctx),
+        PartSpec::Tray { max_visible, hidden, spacing, hover } => {
+            tray::build(*max_visible, hidden, *spacing, *hover, ctx)
+        }
         PartSpec::Island { .. } => build_island(ctx),
         PartSpec::Notifications { show_count } => build_notifications(*show_count, ctx),
         PartSpec::Drives => drives::build(ctx),
@@ -1666,7 +1668,7 @@ mod tests {
             "launcher-button"
         );
         assert_eq!(
-            part_type_name(&PartSpec::Tray { max_visible: None }),
+            part_type_name(&PartSpec::Tray { max_visible: None, hidden: Vec::new(), spacing: None, hover: false }),
             "tray"
         );
         assert_eq!(part_type_name(&PartSpec::Separator), "separator");

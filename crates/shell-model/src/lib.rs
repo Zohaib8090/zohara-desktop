@@ -258,6 +258,9 @@ mod tests {
             },
             PartSpec::Tray {
                 max_visible: Some(8),
+                hidden: Vec::new(),
+                spacing: None,
+                hover: false,
             },
             PartSpec::QuickSettings { compact: false },
             PartSpec::Volume {
