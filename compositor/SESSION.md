@@ -534,6 +534,12 @@ been run.
 
 ## Wallpaper
 
+* **Slideshow.** `[appearance] slideshow = "/full/path/to/a/folder"` makes the folder's PNG and JPEG pictures take turns
+  as the wallpaper of every screen: every `slideshow_every` seconds (5 to 86400, half an hour when not said), in the
+  order of their names, or in no order with `slideshow_shuffle = true`. The folder is read again at each turn. A screen
+  with a picture of its own in `[wallpapers]` keeps it, and so does a picture chosen by hand in the wallpaper window
+  until the settings say something else about the wallpaper. VM test 207.
+
 `wallpaper_fit` is `fill` (covers the screen, the edges cut away), `fit` (all of it, a colour beside it), `stretch`,
 `center` (its own size) or `tile`. `[wallpapers."SCREEN"]` says it for one screen. A picture that cannot be used leaves
 the old one on that screen. One chosen by hand that cannot be read is also taken back (the choice before it stays, and the
