@@ -547,6 +547,39 @@ fn default_celsius() -> WeatherUnit {
     WeatherUnit::Celsius
 }
 
+/// The bars with the start button and the programs in the middle: they are taken together, in the order they have,
+/// and put between two flexible spaces in place of the bar's own. What stood before the first of them stays at the start,
+/// all else at the end. A bar without a start button or a list of programs is left as it is.
+pub fn centred(bars: &[BarConfig]) -> Vec<BarConfig> {
+    let middle = |p: &PartSpec| {
+        matches!(
+            p,
+            PartSpec::LauncherButton { .. }
+                | PartSpec::TaskView
+                | PartSpec::Search { .. }
+                | PartSpec::Workspaces { .. }
+                | PartSpec::Tasks { .. }
+                | PartSpec::PinnedApps { .. }
+        )
+    };
+    let mut bars = bars.to_vec();
+    for bar in &mut bars {
+        if !bar.part.iter().any(|p| matches!(p, PartSpec::LauncherButton { .. } | PartSpec::Tasks { .. })) {
+            continue;
+        }
+        let flex = |p: &PartSpec| matches!(p, PartSpec::Spacer { flex: true });
+        let first = bar.part.iter().position(middle).unwrap_or(0);
+        let (before, rest) = bar.part.split_at(first);
+        let mut built: Vec<PartSpec> = before.iter().filter(|p| !flex(p)).cloned().collect();
+        built.push(PartSpec::Spacer { flex: true });
+        built.extend(rest.iter().filter(|p| middle(p)).cloned());
+        built.push(PartSpec::Spacer { flex: true });
+        built.extend(rest.iter().filter(|p| !middle(p) && !flex(p)).cloned());
+        bar.part = built;
+    }
+    bars
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LauncherConfig {
@@ -662,6 +695,18 @@ mod drive_button_tests {
         // no start button on the bar: none is added
         let plain = [bar(vec![PartSpec::Spacer { flex: true }])];
         assert_eq!(with_task_view(&plain), plain.to_vec());
+    }
+
+    #[test]
+    fn the_start_button_and_programs_go_to_the_middle() {
+        let start = PartSpec::LauncherButton { icon: None };
+        let tasks = PartSpec::Tasks { pinned: vec![], group: true, thumbnails: true };
+        let (flex, status) = (PartSpec::Spacer { flex: true }, PartSpec::QuickSettings { compact: false });
+        let built = centred(&[bar(vec![PartSpec::Separator, start.clone(), tasks.clone(), flex.clone(), status.clone()])]);
+        assert_eq!(built[0].part, vec![PartSpec::Separator, flex.clone(), start, tasks, flex.clone(), status.clone()]);
+        assert_eq!(centred(&built), built, "once or twice is the same");
+        let plain = [bar(vec![flex, status])];
+        assert_eq!(centred(&plain), plain.to_vec());
     }
 
     #[test]
