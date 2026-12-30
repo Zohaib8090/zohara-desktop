@@ -9,6 +9,7 @@ pub mod lock_notes;
 pub mod choices;
 pub mod clipboard;
 pub mod emoji;
+pub mod links;
 pub mod focus;
 pub mod launching;
 pub mod marks;
@@ -349,6 +350,8 @@ mod tests {
             launcher: LauncherConfig {
                 rank_by_use: true,
                 emoji: true,
+                web_search: "duckduckgo".into(),
+                links: Vec::new(),
                 style: "grid-with-folders".into(),
                 width: 720,
                 recommended: true,

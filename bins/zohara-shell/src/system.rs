@@ -768,6 +768,11 @@ pub fn menu_event(event: &str) {
         if shell_model::settings_pages::is_page(page) {
             start(&["zohara-settings".to_owned(), "--page".to_owned(), page.to_owned()]);
         }
+    } else if let Some(url) = event.strip_prefix("url:") {
+        // the menu makes web addresses only; anything else is not handed on
+        if url.starts_with("https://") || url.starts_with("http://") {
+            start(&["xdg-open".to_owned(), url.to_owned()]);
+        }
     } else if event == "terminal:open" {
         // the same choice as the other terminal entries: ZOHARA_TERMINAL, else the first one installed
         let path = std::env::var_os("PATH");
