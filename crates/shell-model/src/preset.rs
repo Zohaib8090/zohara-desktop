@@ -560,6 +560,20 @@ pub struct LauncherConfig {
     /// Emoji whose name starts with what is typed are offered under the search results. Written only when off.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub emoji: bool,
+    /// The search of the web offered when nothing on this computer matches: a name `links::search` knows, or "off".
+    #[serde(default = "default_search", skip_serializing_if = "is_default_search")]
+    pub web_search: String,
+    /// The person's own words for addresses, each `word=https://…`, with `{q}` for what follows the word.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
+}
+
+fn default_search() -> String {
+    "duckduckgo".to_owned()
+}
+
+fn is_default_search(engine: &str) -> bool {
+    engine == "duckduckgo"
 }
 
 fn is_true(on: &bool) -> bool {
