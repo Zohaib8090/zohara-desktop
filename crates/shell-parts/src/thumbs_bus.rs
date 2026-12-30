@@ -266,6 +266,7 @@ impl Capturer {
         }
         if let Ok(mut shared) = self.shared.lock() {
             shared.identifiers = self.pairs.iter().map(|(w, i)| (w.clone(), i.clone())).collect();
+            // a picture is not kept past its card: its window may be kept out of captures by the next opening
             shared.pictures.retain(|w, _| self.pairs.iter().any(|(p, _)| p == w));
         }
     }

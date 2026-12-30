@@ -25,6 +25,9 @@ use crate::{PartContext, icons, task_title, thumbs_bus::ThumbBus};
 /// How long the pointer must rest on the button before the card opens, and on a picture before the peek.
 const OPEN_AFTER: Duration = Duration::from_millis(350);
 /// The icon shown for a window without a picture.
+/// How often, and how many times, an opening card looks for its first pictures.
+const FIRST_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+const FIRST_LOOKS: u32 = 20;
 const ICON: i32 = 48;
 
 /// One window's row on the card: its picture, and the program's icon for when there is none.
@@ -244,6 +247,18 @@ impl Inner {
             }
         });
         self.replace_timer(|t| &mut t.refresh, id);
+        // the first pictures come a moment after they are asked for: they are looked for often until all are in
+        let weak = Rc::downgrade(self);
+        let mut looks = 0;
+        glib::timeout_add_local(FIRST_LOOK, move || {
+            let Some(inner) = weak.upgrade() else { return ControlFlow::Break };
+            looks += 1;
+            // a card closed meanwhile is left alone: the pictures may be being made for another button's card
+            if looks > FIRST_LOOKS || !inner.popover.is_visible() || !inner.refresh() {
+                return ControlFlow::Break;
+            }
+            if inner.rows.borrow().iter().all(|row| row.told.get()) { ControlFlow::Break } else { ControlFlow::Continue }
+        });
     }
 
     /// Lets the button's name tag show, or keeps it away.
