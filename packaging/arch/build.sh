@@ -4,13 +4,15 @@ set -e
 cd "$(dirname "$0")/../.."
 mkdir -p compositor/vm/out
 podman start zd-build >/dev/null 2>&1 || true
+# in a worktree (.worktrees/NAME) that copy is packaged, not the main one
+case "$PWD" in */.worktrees/*) SRC=/src/.worktrees/${PWD##*/.worktrees/} ;; *) SRC=/src ;; esac
 stamp=$(git log -1 --format=%ct)
 version="0.1.0.$(date -u -d "@$stamp" +%Y%m%d%H%M)"
 # makepkg refuses to run as root; the build happens outside the repository, as a user of its own
-podman exec -e ZOHARA_PKGVER="$version" zd-build bash -c '
+podman exec -e ZOHARA_PKGVER="$version" -e SRC="$SRC" zd-build bash -c '
     id builder >/dev/null 2>&1 || useradd -m builder
     rm -rf /tmp/pkg && mkdir -p /tmp/pkg/tree /tmp/pkg/out /tmp/pkg/work
-    cd /src && tar -c --exclude=target --exclude=out compositor packaging crates bins docs/PRESETS.md Cargo.toml Cargo.lock THIRD-PARTY-LICENSES.md | tar -x -C /tmp/pkg/tree
+    cd "$SRC" && tar -c --exclude=target --exclude=out compositor packaging crates bins docs/PRESETS.md Cargo.toml Cargo.lock THIRD-PARTY-LICENSES.md | tar -x -C /tmp/pkg/tree
     cp -r /root/.cargo /tmp/pkg/cargo 2>/dev/null; cp -r /root/.rustup /tmp/pkg/rustup 2>/dev/null
     chown -R builder /tmp/pkg
     cd /tmp/pkg/tree/packaging/arch
