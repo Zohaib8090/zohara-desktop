@@ -288,6 +288,8 @@ pub enum Action {
     ShowDesktop,
     Files,
     Run,
+    /// Zohara's voice typing: once starts listening, again stops (Super+H).
+    VoiceTyping,
     ScreenLeft,
     ScreenRight,
     DesktopLeft,
@@ -457,6 +459,7 @@ impl Action {
             "show-desktop" => Self::ShowDesktop,
             "files" => Self::Files,
             "run" => Self::Run,
+            "voice-typing" => Self::VoiceTyping,
             "screen-left" => Self::ScreenLeft,
             "screen-right" => Self::ScreenRight,
             "desktop-left" => Self::DesktopLeft,
@@ -562,6 +565,7 @@ const USUAL: &[(Action, &str)] = &[
     (Action::ShowDesktop, "Super+D"),
     (Action::Files, "Super+E"),
     (Action::Run, "Super+R"),
+    (Action::VoiceTyping, "Super+H"),
     (Action::ScreenLeft, "Super+Shift+Left"),
     (Action::ScreenRight, "Super+Shift+Right"),
     (Action::DesktopLeft, "Super+Ctrl+Left"),
@@ -2645,7 +2649,7 @@ mod tests {
     #[test]
     fn the_recording_keys_are_bound_and_clash_with_nothing() {
         let config = Config::default();
-        for (keys, action) in [("Super+Shift+R", Action::Record), ("Super+Alt+R", Action::RecordScreen), ("Super+Alt+G", Action::ReplaySave), ("Super+R", Action::Run)] {
+        for (keys, action) in [("Super+Shift+R", Action::Record), ("Super+Alt+R", Action::RecordScreen), ("Super+Alt+G", Action::ReplaySave), ("Super+R", Action::Run), ("Super+H", Action::VoiceTyping)] {
             let chord = Chord::parse(keys).unwrap();
             let bound: Vec<Action> = config.shortcuts.iter().filter(|(c, _)| *c == chord).map(|(_, a)| *a).collect();
             assert_eq!(bound, [action], "{keys}");

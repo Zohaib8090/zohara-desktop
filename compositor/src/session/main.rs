@@ -60,6 +60,7 @@ mod picture;
 mod pip;
 mod portal_relay;
 mod cube;
+mod cube_browse;
 mod programs;
 mod protocols;
 mod record;
