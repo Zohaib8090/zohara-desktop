@@ -47,6 +47,20 @@ pub enum TaskLabels {
     None,
 }
 
+/// The mark under a taskbar button that says its program has a window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Indicator {
+    /// A short bar, longer for the window in use.
+    #[default]
+    Pill,
+    /// A dot, larger for the window in use.
+    Dot,
+    /// A line as long as the button, thicker for the window in use.
+    Line,
+    None,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct TaskbarConfig {
@@ -54,6 +68,7 @@ pub struct TaskbarConfig {
     pub active_click: ActiveClick,
     pub wheel: BarWheel,
     pub labels: TaskLabels,
+    pub indicator: Indicator,
     /// A hiding bar: how long the pointer rests at the edge before the bar comes, and how long the bar stays after it left.
     pub show_after_ms: u16,
     pub hide_after_ms: u16,
@@ -66,6 +81,7 @@ impl Default for TaskbarConfig {
             active_click: ActiveClick::default(),
             wheel: BarWheel::default(),
             labels: TaskLabels::default(),
+            indicator: Indicator::default(),
             show_after_ms: 0,
             hide_after_ms: 250,
         }
