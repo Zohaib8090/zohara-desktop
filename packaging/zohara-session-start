@@ -67,8 +67,10 @@ if [ -r "$appletsrc" ]; then
             }
             if (other != "") print other
         }' "$appletsrc" 2>/dev/null)
-    [ -n "$picture" ] && export ZOHARA_WALLPAPER="$picture"
 fi
+# none chosen there (the usual picture, a slideshow or a video): Plasma's usual picture, not a bare screen
+[ -z "${picture:-}" ] && [ -d /usr/share/wallpapers/Next ] && picture=/usr/share/wallpapers/Next
+[ -n "${picture:-}" ] && export ZOHARA_WALLPAPER="$picture"
 
 # what to start inside the session: ~/.config/zohara/autostart (one command per line), else the shell, else a terminal.
 # The usual autostart folders come on top of it (--autostart below)
