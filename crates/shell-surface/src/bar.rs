@@ -584,6 +584,11 @@ fn bar_css(look: &LookConfig, bars: &[BarConfig]) -> String {
         " popover.zohara-task-menu button:focus {{ outline: 2px solid {}; outline-offset: -2px; }}",
         look.accent
     ));
+    // in the card of window pictures, the window in use
+    css.push_str(&format!(
+        " .zohara-thumb-card.zohara-thumb-active {{ outline: 2px solid {}; outline-offset: 1px; border-radius: 6px; }}",
+        look.accent
+    ));
     // the desktop shown; the colour is checked when the preset is read
     css.push_str(&format!(
         " window.zohara-bar .zohara-workspaces button.active {{ background: {}; color: #ffffff; }}",
@@ -596,7 +601,7 @@ fn bar_css(look: &LookConfig, bars: &[BarConfig]) -> String {
           window.zohara-bar .zohara-task-progress trough {{ min-height: 3px; min-width: 0; background: rgba(127, 127, 127, 0.3); }} \
           window.zohara-bar .zohara-task-progress progress {{ min-height: 3px; min-width: 0; background: {accent}; }} \
           window.zohara-bar button.zohara-task-attention {{ box-shadow: inset 0 -3px 0 {accent}; }} \
-          window.zohara-bar .zohara-task-run {{ background: {accent}; border-radius: 2px; min-width: 0; min-height: 0; }}",
+          window.zohara-bar .zohara-task-run {{ background: {accent}; border-radius: 3px; min-width: 0; min-height: 0; }}",
         accent = look.accent
     ));
     // tray icons stand close together; one that needs attention is lined like a task button

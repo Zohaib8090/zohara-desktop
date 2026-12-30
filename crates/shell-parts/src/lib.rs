@@ -826,7 +826,7 @@ fn tell_marks(ctx: &PartContext, told: Vec<String>) {
 
 /// What the task list was last made from: the windows (id, title, app id, whether in use), the room there was for them,
 /// the marks, the programs started here that wait for a window, and the pins changed since.
-type Made = (Vec<(String, String, String, bool)>, Option<i32>, TaskMarks, Vec<String>, Vec<(String, bool)>, TaskLabels);
+type Made = (Vec<(String, String, String, bool)>, Option<i32>, TaskMarks, Vec<String>, Vec<(String, bool)>, (TaskLabels, shell_model::choices::Indicator));
 
 /// `group`: the windows of one program may share a button when the bar is too full (the preset's `group`).
 fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails: bool) -> Widget {
@@ -889,7 +889,7 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
             marks.clone(),
             waiting.iter().map(|p| p.app.clone()).collect(),
             changes.clone(),
-            labels,
+            (labels, choices::get().taskbar.indicator),
         );
         if last.borrow().as_ref() == Some(&made) {
             // the same buttons, which may have been laid out or moved since
