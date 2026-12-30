@@ -932,6 +932,7 @@ Settings > Apps > Extensions > Keyboard theme. Without one the keyboard looks as
 * **Not the lock screen.** Its keyboard is in `zohara-lock` and has no themes.
 * `keyboard_theme.rs` is the same file in the repository `zohara-extensions`, whose workflow "Keyboard themes" shows every theme on this keyboard, types on
   it and takes pictures, in a window without a screen.
+* A changed look (dark to light) makes the bars anew, and the keyboard went under them when it was showing. It is put up again after them now.
 * Not tested: a real touch screen, and a finger (the test uses the mouse).
 
 ## Lock screen, settings and step 1

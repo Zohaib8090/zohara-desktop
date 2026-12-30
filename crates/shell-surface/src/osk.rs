@@ -215,6 +215,21 @@ impl Keyboard {
         }
     }
 
+    /// The bars were made anew, as a changed look does. The compositor gives the edge of the screen to what came first, so a keyboard that shows would end up
+    /// under them: it is put up again, after them.
+    pub fn stand_on_the_bars(self: &Rc<Self>) {
+        if !self.shown.get() {
+            return;
+        }
+        self.win.set_visible(false);
+        let me = Rc::clone(self);
+        glib::timeout_add_local_once(Duration::from_millis(150), move || {
+            if me.shown.get() {
+                me.win.set_visible(true);
+            }
+        });
+    }
+
     /// Reads which theme is chosen, if that was written since it was last read, or `anyway` (a theme can have been removed).
     fn sync_theme(&self, anyway: bool) {
         let Some(files) = &self.theme_files else { return };

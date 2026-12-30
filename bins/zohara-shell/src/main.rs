@@ -926,6 +926,7 @@ fn main() {
                 wire_menu_bar_sync(&next_menu);
                 let old_menu = std::mem::replace(&mut *menu_u.borrow_mut(), next_menu);
                 old_menu.destroy();
+                keyboard_u.stand_on_the_bars();
             }
         };
 
