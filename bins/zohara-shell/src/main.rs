@@ -606,6 +606,7 @@ fn main() {
         );
         // the on-screen keyboard: Super+Ctrl+O, its quick settings tile, or a text field and a finger
         let keyboard = shell_surface::Keyboard::new(app);
+        keyboard.apply(&initial_preset.look);
         // Super+period: the emoji picker; its notice of a copy is an OSD of its own
         let emoji = shell_surface::EmojiPanel::new(
             app,
@@ -891,6 +892,7 @@ fn main() {
             let quick_u = Rc::clone(&quick);
             let clips_u = Rc::clone(&clips);
             let emoji_u = Rc::clone(&emoji);
+            let keyboard_u = Rc::clone(&keyboard);
             let clock_u = Rc::clone(&clock_card);
             let privacy_u = Rc::clone(&privacy_dot);
             let sign_share_u = Rc::clone(&share_sign);
@@ -911,6 +913,7 @@ fn main() {
                 share_u.apply(&p.look);
                 clips_u.apply(&p.look, first_edge(p));
                 emoji_u.apply(&p.look);
+                keyboard_u.apply(&p.look);
                 clock_u.apply(&p.look, first_edge(p));
                 sign_u.apply(&p.look);
                 privacy_u.set_bars(&p.bar);
@@ -923,6 +926,7 @@ fn main() {
                 wire_menu_bar_sync(&next_menu);
                 let old_menu = std::mem::replace(&mut *menu_u.borrow_mut(), next_menu);
                 old_menu.destroy();
+                keyboard_u.stand_on_the_bars();
             }
         };
 
