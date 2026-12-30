@@ -2924,3 +2924,8 @@ with no picture set shows the Zohara mark (`zohara_mark` in shell-parts).
 `[[bar.part]] type = "tray"` takes `hidden` (names of icons never shown: the tip, the title or the program's name for
 itself), `spacing` (pixels, up to 32) and `hover` (the card with the other icons opens when the pointer rests on the
 arrow). VM test 204.
+
+## The running mark and the window in use
+
+`[taskbar] indicator` is `pill` (the usual), `dot`, `line` or `none`. In the card of window pictures the window in use has
+an outline in the accent colour. VM test 205.
