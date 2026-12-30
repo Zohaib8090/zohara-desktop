@@ -659,6 +659,20 @@ pub fn search(query: &str) -> Vec<&'static Emoji> {
         .collect()
 }
 
+/// The emoji offered among other search results: each word typed must begin a word of the name, so that "art" does not
+/// bring the hearts. Fewer than three letters bring nothing.
+pub fn suggest(query: &str, most: usize) -> Vec<&'static Emoji> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if words.iter().map(|w| w.chars().count()).sum::<usize>() < 3 {
+        return Vec::new();
+    }
+    TABLE
+        .iter()
+        .filter(|e| words.iter().all(|w| e.name.split(' ').any(|part| part.starts_with(w.as_str()))))
+        .take(most)
+        .collect()
+}
+
 /// The emoji used lately, newest first, for this session only.
 #[derive(Debug, Default)]
 pub struct Recent {
@@ -702,6 +716,16 @@ mod tests {
         assert!(search("zzzz-nothing").is_empty());
         assert_eq!(search("").len(), TABLE.len());
         assert!(search("   ").len() == TABLE.len());
+    }
+
+    #[test]
+    fn suggestions_match_the_start_of_words_only() {
+        let glyphs = |q| suggest(q, 8).iter().map(|e| e.glyph).collect::<Vec<_>>();
+        assert_eq!(glyphs("Thumbs UP"), vec!["👍"]);
+        assert!(glyphs("th").is_empty(), "two letters bring nothing");
+        assert!(glyphs("art").iter().all(|g| *g != "❤️"), "not from inside a word");
+        assert_eq!(suggest("face", 3).len(), 3);
+        assert!(suggest("zzzz", 8).is_empty());
     }
 
     #[test]
