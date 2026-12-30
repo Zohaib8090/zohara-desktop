@@ -10,8 +10,8 @@ use std::{
 };
 
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, EventControllerKey,
-    GestureClick, Image, Label, Orientation, PolicyType, PropagationPhase, ScrolledWindow,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, ContentFit, CssProvider, EventControllerKey,
+    GestureClick, Label, Orientation, Overlay, Picture, PolicyType, PropagationPhase, ScrolledWindow,
     gdk::{self, gdk_pixbuf::Pixbuf},
     gio, glib,
     prelude::*,
@@ -24,9 +24,9 @@ use shell_model::{
 use crate::{SurfaceEventCallback, clipboard_watch, panel};
 
 const NAME: &str = "clipboard";
-/// Height of a picture's row, and the widest its small copy may be.
-const PICTURE_ROW: i32 = 64;
-const PICTURE_WIDTH: i32 = 256;
+/// The tallest and the widest a picture's small copy may be: it fills the card's width, or this height.
+const PICTURE_HEIGHT: i32 = 160;
+const PICTURE_WIDTH: i32 = 300;
 /// Characters a row of text may ask to be wide, so that a long copy does not widen the card.
 const ROW_CHARS: i32 = 32;
 
@@ -273,11 +273,11 @@ impl ClipboardPanel {
                 choose.set_child(Some(&label));
             }
             Clip::Picture(bytes) => match self.small_copy(bytes) {
-                // an image of a set size: a picture widget would stand as tall as the copied picture
+                // the small copy is no larger than a row may be, so the picture stands as large as that copy
                 Some(texture) => {
-                    let image = Image::from_paintable(Some(&texture));
-                    image.set_pixel_size(PICTURE_ROW);
-                    choose.set_child(Some(&image));
+                    let picture = Picture::for_paintable(&texture);
+                    picture.set_content_fit(ContentFit::Contain);
+                    choose.set_child(Some(&picture));
                 }
                 None => choose.set_child(Some(&Label::new(Some("Picture")))),
             },
@@ -296,8 +296,24 @@ impl ClipboardPanel {
                 this.remove(index);
             }
         });
-        line.append(&choose);
-        line.append(&remove);
+        remove.add_css_class("circular");
+        remove.set_valign(Align::Center);
+        if matches!(clip, Clip::Picture(_)) {
+            // on the picture's corner, so that the picture has the whole width
+            remove.set_halign(Align::End);
+            remove.set_valign(Align::Start);
+            remove.set_margin_top(4);
+            remove.set_margin_end(4);
+            remove.add_css_class("osd");
+            let over = Overlay::new();
+            over.set_child(Some(&choose));
+            over.add_overlay(&remove);
+            over.set_hexpand(true);
+            line.append(&over);
+        } else {
+            line.append(&choose);
+            line.append(&remove);
+        }
         (line, choose)
     }
 
@@ -311,7 +327,7 @@ impl ClipboardPanel {
         let texture = Pixbuf::from_stream_at_scale(
             &stream,
             PICTURE_WIDTH,
-            PICTURE_ROW,
+            PICTURE_HEIGHT,
             true,
             gio::Cancellable::NONE,
         )
