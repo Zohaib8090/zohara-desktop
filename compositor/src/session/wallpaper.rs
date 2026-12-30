@@ -14,6 +14,7 @@ use smithay::{
 
 use crate::{
     picture::{Picture, load, path_of, picture_file},
+    slideshow::Slideshow,
     state::State,
     wallpaper_choice::{self as choice, Ask, Choices, Wanted},
     wallpaper_fit::arrange,
@@ -91,6 +92,8 @@ pub struct Wallpaper {
     /// What was chosen by hand until a picture was asked for, while that picture is being read.
     before: Option<Option<Choices>>,
     settings: Choices,
+    /// The pictures that take turns, if the settings ask for that.
+    pub slides: Slideshow,
     /// What the shell was last told (`state_text`).
     said: Option<String>,
 }
@@ -142,6 +145,8 @@ impl Wallpaper {
 impl State {
     pub fn watch_wallpaper(&mut self) {
         self.wallpaper.settings = self.config.wallpapers.clone();
+        // started before the choice by hand is read back, so that a slideshow that was there all along does not drop it
+        self.sync_slideshow();
         self.wallpaper.hand = choice::path().and_then(|file| choice::recall(&file, &self.wallpaper.settings));
         let (answers, heard) = channel::channel();
         let added = self.handle.insert_source(heard, |event: channel::Event<Loaded>, (), state| {
@@ -170,7 +175,16 @@ impl State {
 
     fn wallpaper_for(&self, names: &[String]) -> Option<Wanted> {
         let usual = std::env::var("ZOHARA_WALLPAPER").ok();
-        choice::wanted(names, self.wallpaper.hand.as_ref(), &self.config.wallpapers, usual.as_deref())
+        let hand = self.wallpaper.hand.as_ref();
+        match self.wallpaper.slides.current() {
+            // the slideshow's picture stands where the settings' one for every screen does
+            Some(slide) => {
+                let mut settings = self.config.wallpapers.clone();
+                settings.every.picture = Some(slide.to_owned());
+                choice::wanted(names, hand, &settings, usual.as_deref())
+            }
+            None => choice::wanted(names, hand, &self.config.wallpapers, usual.as_deref()),
+        }
     }
 
     /// The names a screen may have in the settings: its connector, then its make, model and serial.
@@ -214,7 +228,9 @@ impl State {
 
     /// Called every round: asks for the pictures again when the choice or the screens changed.
     pub fn sync_wallpaper(&mut self) {
-        if self.wallpaper.settings != self.config.wallpapers {
+        // another folder to take pictures from is a new word of the settings about the wallpaper
+        let new_folder = self.sync_slideshow();
+        if new_folder || self.wallpaper.settings != self.config.wallpapers {
             self.wallpaper.settings = self.config.wallpapers.clone();
             self.wallpaper.before = None;
             if self.wallpaper.hand.take().is_some() {
