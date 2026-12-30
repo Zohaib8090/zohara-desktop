@@ -43,7 +43,7 @@ fn a_first_press_on_the_firmware_entry_is_forgotten_when_the_list_is_opened_agai
     let sent: Rc<RefCell<Vec<String>>> = Rc::default();
     let sink = Rc::clone(&sent);
     let menu = build_start_menu(
-        &LauncherConfig { style: "grid".to_owned(), width: 520, recommended: true, rank_by_use: false, emoji: true, web_search: "duckduckgo".into(), links: Vec::new() },
+        &LauncherConfig { style: "grid".to_owned(), width: 520, recommended: true, rank_by_use: false, emoji: true, web_search: "duckduckgo".into(), links: Vec::new(), end_programs: true },
         &Default::default(),
         Rc::new(FakeAppsService::new(vec![])),
         Rc::new(shell_services::start_pins::StartPins::in_memory()),
