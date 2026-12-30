@@ -100,6 +100,7 @@ fn pin_and_unpin_from_the_menu_and_a_click_on_the_window_in_use() {
         name: id.to_owned(),
         icon: None,
         categories: Vec::new(),
+        wm_class: None,
     };
     let fake = Rc::new(FakeAppsService::new(vec![entry("org.example.term"), entry("files")]));
     let changes: Rc<RefCell<Vec<(String, bool)>>> = Rc::default();
