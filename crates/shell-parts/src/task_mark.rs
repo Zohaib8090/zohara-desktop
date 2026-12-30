@@ -4,12 +4,14 @@
 //! that the shell can log it.
 //!
 //! The running pill is a short bar on the screen-edge side of a button that has a window: 6 by 3 points, 16 by 3 for the
-//! window in use, turned on a vertical bar. The progress line stands above it on a bottom bar.
+//! window in use, turned on a vertical bar. The progress line stands above it on a bottom bar. `[taskbar] indicator` can
+//! make it a dot (4 points, 6 in use) or a line as long as the button (2 thick, 3 in use), or leave it out.
 
 use std::cell::RefCell;
 
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Button, Label, Overlay, ProgressBar};
+use shell_model::choices::Indicator;
 use shell_model::marks::{Badge, count_text};
 use shell_model::preset::Edge;
 
@@ -19,9 +21,18 @@ const RUN_SHORT: i32 = 6;
 const RUN_LONG: i32 = 16;
 
 /// The size of the running pill for a button with a window: its width and height. A vertical bar turns it.
-pub fn run_size(active: bool, vertical: bool) -> (i32, i32) {
-    let length = if active { RUN_LONG } else { RUN_SHORT };
-    if vertical { (RUN_THICK, length) } else { (length, RUN_THICK) }
+pub fn run_size(style: Indicator, active: bool, vertical: bool) -> (i32, i32) {
+    let (length, thick) = match style {
+        Indicator::Pill => (if active { RUN_LONG } else { RUN_SHORT }, RUN_THICK),
+        Indicator::Dot => {
+            let side = if active { 6 } else { 4 };
+            (side, side)
+        }
+        // no length of its own: it is stretched over the button
+        Indicator::Line => (0, if active { RUN_THICK } else { 2 }),
+        Indicator::None => (0, 0),
+    };
+    if vertical { (thick, length) } else { (length, thick) }
 }
 
 /// The style classes of a task button for what it shows: running (it has a window), the window in use, and grouped (the
@@ -75,6 +86,7 @@ struct Run {
     vertical: bool,
     edge: Option<Edge>,
     grouped: bool,
+    style: Indicator,
 }
 
 /// Puts the button's picture in an overlay and the marks over it. The marks take no clicks.
@@ -116,7 +128,8 @@ impl Mark {
     /// `edge`; a button without one shows none. Only a change is drawn, and it is said in words for the log: `run:on`,
     /// `run:active` (the window in use) or `run:off`. The progress line moves above the pill on a bottom bar.
     pub fn show_run(&self, running: bool, active: bool, vertical: bool, edge: Option<Edge>, grouped: bool) -> Vec<String> {
-        let now = Run { running, active: running && active, vertical, edge, grouped };
+        let style = crate::choices::get().taskbar.indicator;
+        let now = Run { running, active: running && active, vertical, edge, grouped, style };
         let mut shown = self.shown_run.borrow_mut();
         if *shown == Some(now) {
             return Vec::new();
@@ -133,13 +146,17 @@ impl Mark {
             self.progress.set_margin_bottom(0);
             return vec!["run:off".to_owned()];
         }
-        let (halign, valign) = pill_align(edge);
+        let (mut halign, mut valign) = pill_align(edge);
+        if style == Indicator::Line {
+            (halign, valign) = if vertical { (halign, Align::Fill) } else { (Align::Fill, valign) };
+        }
         self.run.set_halign(halign);
         self.run.set_valign(valign);
-        let (width, height) = run_size(active, vertical);
+        let (width, height) = run_size(style, active, vertical);
         self.run.set_size_request(width, height);
-        self.run.set_visible(true);
-        let above = if matches!(edge, None | Some(Edge::Bottom)) { RUN_THICK } else { 0 };
+        self.run.set_visible(style != Indicator::None);
+        let under = matches!(edge, None | Some(Edge::Bottom)) && style != Indicator::None;
+        let above = if under { run_size(style, active, false).1 } else { 0 };
         self.progress.set_margin_bottom(above);
         // a pill that only moved or turned, with the same window in use, says nothing new
         if before.filter(|b| b.running).map(|b| b.active) == Some(active) {
@@ -216,14 +233,23 @@ mod run_tests {
 
     #[test]
     fn the_pill_is_short_for_a_background_window_and_long_for_the_one_in_use() {
-        assert_eq!(run_size(false, false), (6, 3));
-        assert_eq!(run_size(true, false), (16, 3));
+        assert_eq!(run_size(Indicator::Pill, false, false), (6, 3));
+        assert_eq!(run_size(Indicator::Pill, true, false), (16, 3));
     }
 
     #[test]
     fn a_vertical_bar_turns_the_pill() {
-        assert_eq!(run_size(false, true), (3, 6));
-        assert_eq!(run_size(true, true), (3, 16));
+        assert_eq!(run_size(Indicator::Pill, false, true), (3, 6));
+        assert_eq!(run_size(Indicator::Pill, true, true), (3, 16));
+    }
+
+    #[test]
+    fn a_dot_is_round_and_a_line_has_only_a_thickness() {
+        assert_eq!(run_size(Indicator::Dot, false, false), (4, 4));
+        assert_eq!(run_size(Indicator::Dot, true, true), (6, 6));
+        assert_eq!(run_size(Indicator::Line, false, false), (0, 2));
+        assert_eq!(run_size(Indicator::Line, true, true), (3, 0));
+        assert_eq!(run_size(Indicator::None, true, false), (0, 0));
     }
 
     #[test]
