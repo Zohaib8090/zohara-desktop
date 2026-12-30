@@ -233,7 +233,10 @@ where
         }
     }
     desktop::layers(renderer, state, screen, &[Layer::Overlay, Layer::Top], out);
-    crate::frame::cube_name(renderer, state, screen, &state.layout.label(crate::cube::front(pos, count)), out);
+    // the strip of desktops and the tray of windows, over the cube; gone while it comes forward
+    if !browse.going() {
+        crate::frame::draw_overview(renderer, state, screen, out);
+    }
     out.extend(faces);
     let dim = screen.output.user_data().get_or_insert(|| Room(Id::new())).0.clone();
     // darker the further the cube stands back

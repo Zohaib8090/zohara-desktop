@@ -56,8 +56,9 @@ pub fn pose(progress: f64, right: bool) -> Pose {
 /// Fewer sides than this look flat from the front, so a prism has at least this many; the sides without a desktop of
 /// their own are filled by going round again.
 const LEAST_SIDES: usize = 6;
-/// How far back the overview's cube stands: the front side takes about three fifths of the screen.
-pub const AWAY: f64 = 1.65;
+/// How far back the overview's cube stands: the front side takes about half the screen, between the strip of desktops
+/// and the tray of windows.
+pub const AWAY: f64 = 1.9;
 
 /// The angle from one side to the next.
 pub fn side(count: usize) -> f64 {
@@ -162,8 +163,8 @@ mod tests {
         // the middle is the front side, at its edge the neighbours, and far out nothing
         assert_eq!(hit((0.0, 0.0), 0.0, 4, AWAY), Some(0));
         assert_eq!(hit((0.0, 0.0), 1.0, 4, AWAY), Some(1));
-        assert_eq!(hit((0.75, 0.0), 0.0, 4, AWAY), Some(1));
-        assert_eq!(hit((-0.75, 0.0), 0.0, 4, AWAY), Some(3));
+        assert_eq!(hit((0.6, 0.0), 0.0, 4, AWAY), Some(1));
+        assert_eq!(hit((-0.6, 0.0), 0.0, 4, AWAY), Some(3));
         assert_eq!(hit((0.0, 0.95), 0.0, 4, AWAY), None);
         // standing close, the front side fills the screen
         assert_eq!(hit((0.99, 0.99), 0.0, 4, 1.0), Some(0));
