@@ -42,6 +42,8 @@ fn enter_starts_the_first_program_found() {
         &LauncherConfig {
             rank_by_use: false,
             emoji: true,
+            web_search: "duckduckgo".into(),
+            links: Vec::new(),
             style: "grid".to_owned(),
             width: 520,
             recommended: true,
