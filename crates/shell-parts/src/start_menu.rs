@@ -1243,6 +1243,7 @@ mod tests {
             name: id.to_owned(),
             icon: None,
             categories: Vec::new(),
+            wm_class: None,
         }
     }
 
@@ -1287,7 +1288,7 @@ mod tests {
     #[test]
     fn a_settings_page_goes_before_a_program_that_only_matches_with_a_slip() {
         let app = |name: &str| {
-            vec![AppEntry { id: AppId::from("x"), name: name.to_owned(), icon: None, categories: Vec::new() }]
+            vec![AppEntry { id: AppId::from("x"), name: name.to_owned(), icon: None, categories: Vec::new(), wm_class: None }]
         };
         let first = |name: &str, query: &str| only_a_slip(&found(app(name), query, &HashMap::new()), query);
         assert!(first("Wiki", "wifi"));
@@ -1302,6 +1303,7 @@ mod tests {
             name: name.to_owned(),
             icon: None,
             categories: Vec::new(),
+            wm_class: None,
         };
         let apps = vec![
             app("org.calc.thing", "Numbers"),
