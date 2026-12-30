@@ -15,7 +15,7 @@ use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, CssProvider, Entry,
     EventControllerFocus, EventControllerKey, EventControllerMotion, GestureClick, Image, Label, Orientation, PolicyType,
     ProgressBar,
-    PropagationPhase, ScrolledWindow, gdk, glib, pango,
+    PropagationPhase, ScrolledWindow, gdk, gio, glib, pango,
 };
 use gtk4_layer_shell::{Edge as LayerEdge, KeyboardMode, Layer, LayerShell};
 use notifications::{Center, Drafts, Notification, Program, markup};
@@ -234,6 +234,31 @@ fn icon_or_usual(name: Option<&str>) -> &str {
         .unwrap_or("dialog-information")
 }
 
+/// Whether an installed program, by its entry's id and name, is the one a notification says it comes from.
+fn is_sender(id: &str, name: &str, entry: &str, app: &str) -> bool {
+    let id = id.strip_suffix(".desktop").unwrap_or(id);
+    let last = |s: &str| s.rsplit('.').next().unwrap_or(s).to_ascii_lowercase();
+    let is = |word: &str| !word.is_empty() && (id.eq_ignore_ascii_case(word) || name.eq_ignore_ascii_case(word));
+    is(entry) || is(app) || (!entry.is_empty() && last(id) == last(entry))
+}
+
+/// The picture of who sent it: the icon it names when the theme has it, else the installed program's own.
+fn sender_picture(n: &Notification, hidden: bool) -> Image {
+    let named = n.icon.as_deref().filter(|_| !hidden);
+    if !hidden && named.is_none_or(|name| icon_or_usual(Some(name)) != name) {
+        let entry = n.desktop_entry.strip_suffix(".desktop").unwrap_or(&n.desktop_entry);
+        // only installed entries are read: the sender names no file
+        let found = gio::AppInfo::all().into_iter().find_map(|info| {
+            let id = info.id()?;
+            is_sender(&id, &info.name(), entry, &n.app).then(|| info.icon()).flatten()
+        });
+        if let Some(icon) = found {
+            return Image::from_gicon(&icon);
+        }
+    }
+    Image::from_icon_name(icon_or_usual(named))
+}
+
 /// A label that shows its text as it is, wraps, and never makes its card wider.
 fn label(text: &str, class: &str, lines: Option<i32>) -> Label {
     let label = Label::new(None);
@@ -262,7 +287,7 @@ impl NotificationsUi {
         card.set_size_request(sizes.width, -1);
 
         if !grouped {
-            let icon = Image::from_icon_name(icon_or_usual(n.icon.as_deref().filter(|_| !hidden)));
+            let icon = sender_picture(n, hidden);
             icon.set_pixel_size(sizes.icon);
             icon.set_valign(Align::Start);
             card.append(&icon);
@@ -1313,7 +1338,7 @@ impl NotificationsUi {
     fn group_head(self: &Rc<Self>, newest: &Notification, count: usize, sizes: &Sizes, hidden: bool) -> GtkBox {
         let head = GtkBox::new(Orientation::Horizontal, sizes.spacing);
         head.add_css_class("zohara-notify-group");
-        let icon = Image::from_icon_name(icon_or_usual(newest.icon.as_deref().filter(|_| !hidden)));
+        let icon = sender_picture(newest, hidden);
         icon.set_pixel_size(sizes.icon / 2);
         head.append(&icon);
         let name = if newest.app.is_empty() { "Other" } else { &newest.app };
@@ -1414,6 +1439,16 @@ impl NotificationsUi {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_notification_is_matched_to_the_program_that_sent_it() {
+        use super::is_sender;
+        assert!(is_sender("claude-desktop.desktop", "Claude", "", "Claude"));
+        assert!(is_sender("org.mozilla.firefox.desktop", "Firefox Web Browser", "firefox", ""));
+        assert!(is_sender("zohara-settings.desktop", "Settings", "zohara-settings", "x"));
+        assert!(!is_sender("claude-desktop.desktop", "Claude", "", ""));
+        assert!(!is_sender("org.kde.kate.desktop", "Kate", "", "Claude"));
+    }
+
     use super::*;
 
     #[test]
