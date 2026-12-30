@@ -16,6 +16,8 @@ pub const HEIGHT: i32 = ROWS * ROW + 10;
 /// Words (Shift, Hide) are this much smaller than letters, and all of it is smaller on the floating keyboard.
 const WORDS: f64 = 0.72;
 const FLOATING: f64 = 14.0 / 18.0;
+/// The largest a word can be there: "Float" has to fit on a narrow key in every font.
+const FLOATING_WORD: f64 = 10.0;
 
 /// Sizes in pixels that GTK is told about apart from the CSS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,12 +118,13 @@ pub fn css(theme: &KeyboardTheme, mode: ThemeMode) -> String {
     css += &format!(
         "{key}.zohara-osk-word {{ font-size: {}px; }}\n\
          {window}.zohara-osk-small label.zohara-osk-key {{ font-size: {}px; padding: {}; }}\n\
-         {window}.zohara-osk-small label.zohara-osk-key.zohara-osk-word {{ font-size: {}px; }}\n\
+         {window}.zohara-osk-small label.zohara-osk-key.zohara-osk-word {{ font-size: {}px; padding: {}; }}\n\
          {window} label.zohara-osk-handle {{ color: {}; background: {}; }}\n",
         round(size * WORDS),
         round(size * FLOATING),
         padding(4, 5),
-        round(size * WORDS * FLOATING),
+        round((size * WORDS * FLOATING).min(FLOATING_WORD)),
+        padding(4, 2),
         c.special_letter,
         c.special,
     );

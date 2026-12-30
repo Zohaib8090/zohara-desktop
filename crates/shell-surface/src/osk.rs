@@ -255,10 +255,12 @@ impl Keyboard {
             grid.set_margin_top(sizes.top);
             grid.set_margin_bottom(sizes.bottom);
         }
+        // the keys of a floating keyboard are narrow: a wide gap would leave no room for a word
+        let beside = if self.shape.get() == Shape::Floating && theme.is_some() { sizes.gap.min(4) } else { sizes.gap };
         let place = if sizes.corner { 0.0 } else { 0.5 };
         for view in &self.views {
-            view.face.set_margin_start(sizes.gap / 2);
-            view.face.set_margin_end(sizes.gap - sizes.gap / 2);
+            view.face.set_margin_start(beside / 2);
+            view.face.set_margin_end(beside - beside / 2);
             view.face.set_size_request(-1, sizes.key);
             view.face.set_xalign(place);
             view.face.set_yalign(place);
@@ -354,6 +356,7 @@ impl Keyboard {
         if !shape_file::save(next) {
             eprintln!("zohara-shell: the on-screen keyboard's shape is not kept");
         }
+        self.dress();
         self.lay_out();
         self.refresh();
     }
