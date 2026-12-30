@@ -288,6 +288,9 @@ where
     if state.overview.is_none() && cube::draw(renderer, state, &screen, &mut out) {
         return (out, pointer);
     }
+    if cube::browse(renderer, state, &screen, &mut out) {
+        return (out, pointer);
+    }
     // a full-screen window covers the desktop and the wallpaper; the open overview is drawn over it, with the desktop
     // desktops under the fingers slide with their full-screen window too
     // one that is still growing to the full screen is drawn with the desktop, where it has got to
