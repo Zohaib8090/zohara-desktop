@@ -35,6 +35,7 @@ fn enter_copies_the_answer_to_what_is_in_the_box() {
     let menu = build_start_menu(
         &LauncherConfig {
             rank_by_use: false,
+            emoji: true,
             style: "grid".to_owned(),
             width: 520,
             recommended: true,
@@ -58,4 +59,11 @@ fn enter_copies_the_answer_to_what_is_in_the_box() {
     entry.emit_activate();
     pump(100);
     assert_eq!(copied(), "46");
+
+    // nothing but an emoji matches this: Enter takes it
+    entry.set_text("rocket");
+    pump(500);
+    entry.emit_activate();
+    pump(100);
+    assert_eq!(copied(), "🚀");
 }
