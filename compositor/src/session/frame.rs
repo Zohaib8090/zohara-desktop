@@ -44,7 +44,7 @@ pub use desktop_menu::{DesktopMenus, draw as draw_desktop_menu};
 pub use displays::{DisplayPanel, draw as draw_displays};
 pub use layouts::{Picker, Strip, draw as draw_layouts};
 pub use menu::{MenuKey, WindowMenu, draw as draw_menu};
-pub use overview::{Overview, OverviewKey, cube_name, draw as draw_overview};
+pub use overview::{Overview, OverviewKey, draw as draw_overview};
 pub use switcher::{Held, Switcher, SwitcherKey, draw as draw_switcher, of_program, own_of_staying};
 pub use buttons::Button;
 use buttons::Row;
