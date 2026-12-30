@@ -235,7 +235,7 @@ impl State {
     }
 
     /// Puts the windows of the desktop shown on the screens and the others away, without a slide.
-    fn show_here(&mut self) {
+    pub(crate) fn show_here(&mut self) {
         let here = self.desktop;
         for window in self.every_window() {
             if windows::is_sticky(&window) {
