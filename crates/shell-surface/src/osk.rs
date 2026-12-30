@@ -12,26 +12,25 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gtk4::{Application, ApplicationWindow, CssProvider, GestureDrag, Grid, Label, Orientation, gdk, glib, prelude::*};
+use gtk4::{Application, ApplicationWindow, CssProvider, GestureDrag, Grid, Label, Orientation, gdk, glib, pango::EllipsizeMode, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use shell_model::osk::{self, Hold, Key, Modifier, Page, Pad};
 use shell_model::osk_auto::{self, Field, Now, Step};
+use shell_model::keyboard_theme::KeyboardTheme;
 use shell_model::osk_shape::{self, Shape};
-use shell_services::{control, osk_shape as shape_file};
+use shell_model::osk_theme::{self, Sizes};
+use shell_model::preset::{LookConfig, ThemeMode};
+use shell_services::{control, osk_shape as shape_file, osk_theme as theme_file};
 
 use crate::osk_keys::{Keys, Layout};
 
-/// The height of a key, for a finger.
-const KEY_HEIGHT: i32 = 52;
-const SPACING: i32 = 6;
+/// Left and right of the keys.
 const PADDING: i32 = 8;
-/// The rows of a page, one under the other.
-const ROWS: i32 = osk::ROW_COUNT as i32;
 /// How often the layout, the lock and the text field in focus are looked at.
 const POLL: Duration = Duration::from_millis(300);
 
-/// The space the keyboard takes from the windows, in pixels.
-pub const HEIGHT: i32 = ROWS * KEY_HEIGHT + (ROWS - 1) * SPACING + 2 * PADDING;
+/// The space the keyboard takes from the windows, in pixels. The same with every theme.
+pub const HEIGHT: i32 = osk_theme::HEIGHT;
 /// The height of the handle a floating keyboard is dragged by.
 const HANDLE: i32 = 28;
 
@@ -81,6 +80,13 @@ pub struct Keyboard {
     /// Where a floating keyboard stands, from the right and the bottom edge, and where it stood as a drag began.
     place: Cell<(i32, i32)>,
     held_at: Cell<(i32, i32)>,
+    /// The CSS of the theme in use, above the normal look's. Empty without one.
+    theme_css: CssProvider,
+    theme: RefCell<Option<KeyboardTheme>>,
+    mode: Cell<ThemeMode>,
+    /// Where the choice of a theme is, and when it was last written, as read.
+    theme_files: Option<theme_file::Places>,
+    theme_stamp: Cell<theme_file::Stamp>,
 }
 
 impl Keyboard {
@@ -95,6 +101,8 @@ impl Keyboard {
         win.set_keyboard_mode(KeyboardMode::None);
         win.add_css_class("zohara-keyboard");
 
+        let theme_css = CssProvider::new();
+        theme_css.connect_parsing_error(|_, _, e| eprintln!("zohara-shell: the keyboard theme's look: {e}"));
         let css = CssProvider::new();
         css.load_from_string(
             "window.zohara-keyboard { background: rgba(28, 28, 34, 0.96); } \
@@ -109,19 +117,17 @@ impl Keyboard {
         );
         if let Some(display) = gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(&display, &css, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
+            gtk4::style_context_add_provider_for_display(&display, &theme_css, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
         }
 
         let letters = Grid::new();
         let symbols = Grid::new();
         let mut views = Vec::new();
         for (page, grid) in [(Page::Letters, &letters), (Page::Symbols, &symbols)] {
-            grid.set_row_spacing(SPACING as u32);
             // the space between keys is each key's margin: a grid's own spacing is put between every unit column
             grid.set_column_homogeneous(true);
             grid.set_margin_start(PADDING);
             grid.set_margin_end(PADDING);
-            grid.set_margin_top(PADDING);
-            grid.set_margin_bottom(PADDING);
             let columns = osk::columns(page);
             // every key there can be; `lay_out` hides those the layout has no use for
             for (row, cells) in osk::rows_with(page, true).iter().enumerate() {
@@ -134,10 +140,17 @@ impl Keyboard {
                     if !matches!(key, Key::Char(_)) {
                         face.add_css_class("zohara-osk-special");
                     }
+                    // for themes: the row, Enter, and which keys have a word on them
+                    match key {
+                        Key::Char(_) => face.add_css_class(&format!("zohara-osk-row{row}")),
+                        Key::Special(osk::code::LEFT | osk::code::UP | osk::code::RIGHT | osk::code::DOWN) => {}
+                        Key::Special(osk::code::ENTER) => {
+                            face.add_css_class("zohara-osk-word");
+                            face.add_css_class("zohara-osk-enter");
+                        }
+                        _ => face.add_css_class("zohara-osk-word"),
+                    }
                     face.set_hexpand(true);
-                    face.set_margin_start(SPACING / 2);
-                    face.set_margin_end(SPACING / 2);
-                    face.set_size_request(-1, KEY_HEIGHT);
                     grid.attach(&face, start as i32, row as i32, span as i32, 1);
                     views.push(View { key, face, page, row });
                 }
@@ -181,12 +194,63 @@ impl Keyboard {
             by_itself: Cell::new(false),
             field: RefCell::new(None),
             closed_for: RefCell::new(None),
+            theme_css,
+            theme: RefCell::new(None),
+            mode: Cell::new(ThemeMode::Dark),
+            theme_files: theme_file::Places::usual(),
+            theme_stamp: Cell::new(None),
         });
         this.connect_keys();
         this.connect_handle();
+        this.dress();
         this.lay_out();
         this.watch();
         this
+    }
+
+    /// The desktop is dark or light: a theme has colours for each. The normal look is dark in both.
+    pub fn apply(&self, look: &LookConfig) {
+        if self.mode.replace(look.mode) != look.mode {
+            self.dress();
+        }
+    }
+
+    /// Reads which theme is chosen, if that was written since it was last read, or `anyway` (a theme can have been removed).
+    fn sync_theme(&self, anyway: bool) {
+        let Some(files) = &self.theme_files else { return };
+        let stamp = files.stamp();
+        if self.theme_stamp.replace(stamp) == stamp && !anyway {
+            return;
+        }
+        let theme = files.chosen();
+        if *self.theme.borrow() != theme {
+            *self.theme.borrow_mut() = theme;
+            self.dress();
+        }
+    }
+
+    /// Puts the look on the keys: the theme's, or the normal one. The keyboard stays as high.
+    fn dress(&self) {
+        let theme = self.theme.borrow();
+        let sizes = theme.as_ref().map_or_else(Sizes::normal, Sizes::of);
+        self.theme_css.load_from_string(&theme.as_ref().map(|t| osk_theme::css(t, self.mode.get())).unwrap_or_default());
+        set_class(&self.win, "zohara-osk-themed", theme.is_some());
+        for grid in [&self.letters, &self.symbols] {
+            grid.set_row_spacing(sizes.gap as u32);
+            grid.set_margin_top(sizes.top);
+            grid.set_margin_bottom(sizes.bottom);
+        }
+        let place = if sizes.corner { 0.0 } else { 0.5 };
+        for view in &self.views {
+            view.face.set_margin_start(sizes.gap / 2);
+            view.face.set_margin_end(sizes.gap - sizes.gap / 2);
+            view.face.set_size_request(-1, sizes.key);
+            view.face.set_xalign(place);
+            view.face.set_yalign(place);
+            // a theme's letters can be wide: a word is cut rather than the keyboard made wider than the screen
+            let word = theme.is_some() && view.face.has_css_class("zohara-osk-word");
+            view.face.set_ellipsize(if word { EllipsizeMode::End } else { EllipsizeMode::None });
+        }
     }
 
     /// Places the keys for the shape in use: a split keyboard leaves a gap in the middle, and a floating one is a small
@@ -326,6 +390,7 @@ impl Keyboard {
             return;
         }
         self.by_itself.set(false);
+        self.sync_theme(true);
         self.sync_layout();
         if !self.keys_asked.replace(true) {
             match shell_parts::guard::take_keys_connection() {
@@ -374,8 +439,11 @@ impl Keyboard {
             Step::Hide => self.hide(),
             Step::Keep => {}
         }
-        if self.shown.get() && self.sync_layout() {
-            self.refresh();
+        if self.shown.get() {
+            self.sync_theme(false);
+            if self.sync_layout() {
+                self.refresh();
+            }
         }
         glib::ControlFlow::Continue
     }

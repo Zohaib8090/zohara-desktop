@@ -12,6 +12,7 @@ pub mod media;
 pub mod network;
 pub mod privacy;
 pub mod osk_shape;
+pub mod osk_theme;
 pub mod running;
 pub mod shot;
 pub mod start_pins;
