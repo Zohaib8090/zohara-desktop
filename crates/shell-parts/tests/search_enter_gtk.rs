@@ -41,6 +41,7 @@ fn enter_starts_the_first_program_found() {
     let menu = build_start_menu(
         &LauncherConfig {
             rank_by_use: false,
+            emoji: true,
             style: "grid".to_owned(),
             width: 520,
             recommended: true,
