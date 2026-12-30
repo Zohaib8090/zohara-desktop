@@ -68,6 +68,12 @@ enum Shortcut {
     Timed(u64, bool),
 }
 
+/// How the picture of a screen is turned for the hand that points at it. The window of the nested session says that it is
+/// upside down only for its picture (`nested.rs`): what points at it is not.
+fn turn_of(output: &smithay::output::Output) -> smithay::utils::Transform {
+    if output.name() == "nested" { smithay::utils::Transform::Normal } else { output.current_transform() }
+}
+
 impl State {
     /// Tells the program under the pointer which modifier keys are held, for Shift+click and Ctrl+scroll. The program
     /// with the keyboard knows already; another, such as the bar, is only told here, so each click and scroll says it
@@ -89,9 +95,7 @@ impl State {
     /// screen is turned alike its points are in the screens' own frame, so they are taken back through that turn.
     pub fn absolute_location<B: InputBackend, E: AbsolutePositionEvent<B>>(&self, event: &E) -> Point<f64, Logical> {
         let bounds = self.bounds();
-        // the window of the nested session says it is upside down only for its picture (`nested.rs`): its pointer is not
-        let turns: Vec<_> =
-            self.space.outputs().map(|o| if o.name() == "nested" { smithay::utils::Transform::Normal } else { o.current_transform() }).collect();
+        let turns: Vec<_> = self.space.outputs().map(turn_of).collect();
         let turn = crate::screens::shared_turn(&turns);
         let panel = turn.transform_size(bounds.size);
         let at = event.position_transformed(panel);
@@ -125,7 +129,7 @@ impl State {
         {
             let screen = self.touched_screen(&event.device().id());
             if let Some((output, geo)) = screen.and_then(|o| Some((o.clone(), self.space.output_geometry(&o)?))) {
-                let turn = output.current_transform();
+                let turn = turn_of(&output);
                 let panel = turn.transform_size(geo.size);
                 let at = event.position_transformed(panel);
                 return self.through_magnifier(crate::screens::desktop_point(turn, at, panel.to_f64()) + geo.loc.to_f64());
