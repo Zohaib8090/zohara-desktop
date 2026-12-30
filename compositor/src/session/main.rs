@@ -90,6 +90,7 @@ mod touch_switch;
 mod sleep;
 mod state;
 mod unresponsive;
+mod slideshow;
 mod wallpaper;
 mod wallpaper_choice;
 mod wallpaper_fit;

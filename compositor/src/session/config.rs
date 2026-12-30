@@ -22,6 +22,7 @@
 //! close_animation = "rise"
 //! minimise_animation = "to-button" # or one of those; with "none" a window comes back at once as well
 //!
+//! slideshow = "/home/me/Pictures/walls"   # its pictures take turns; slideshow_every (seconds), slideshow_shuffle
 //! [wallpapers."HDMI-A-1"]        # one screen, by its connector or make, model and serial; what is left out is as above
 //! picture = "/home/me/Pictures/hills.jpg"
 //! fit = "fit"
@@ -798,6 +799,12 @@ pub struct Appearance {
     pub wallpaper_fit: Option<Fit>,
     /// `#rrggbb`: the colour where the picture does not reach. Not set: black.
     pub wallpaper_colour: Option<String>,
+    /// A folder whose pictures take turns as the wallpaper (slideshow.rs). Empty or not set: none.
+    pub slideshow: Option<String>,
+    /// Seconds from one picture to the next. Not set: half an hour.
+    pub slideshow_every: Option<u32>,
+    /// The pictures come in no order. Not set: in the order of their names.
+    pub slideshow_shuffle: Option<bool>,
     /// Windows and menus fade and move as they come and go. Not set: yes.
     pub animations: Option<bool>,
     /// How round the corners of framed windows are, in points; 0 is square. Not set: 8.
@@ -1569,6 +1576,8 @@ pub struct Config {
     pub appearance: Appearance,
     /// The `[appearance]` wallpaper for every screen, and `[wallpapers]` for single ones.
     pub wallpapers: Choices,
+    /// The folder of pictures that take turns, and how.
+    pub slideshow: crate::slideshow::Wish,
     pub night_light: NightLight,
     pub keyboard: Keyboard,
     pub tablet: Tablet,
@@ -1626,6 +1635,19 @@ impl Config {
             one.checked(&format!("wallpapers.{name}."))?;
         }
         let wallpapers = Choices { every, screens: std::mem::take(&mut file.wallpapers) };
+        let folder = file.appearance.slideshow.as_deref().map(str::trim).filter(|f| !f.is_empty());
+        if folder.is_some_and(|f| f.len() > 4096 || !f.starts_with('/')) {
+            return Err("appearance.slideshow is the full path of a folder".into());
+        }
+        let every_seconds = file.appearance.slideshow_every.unwrap_or(crate::slideshow::USUAL_EVERY);
+        if !crate::slideshow::EVERY.contains(&every_seconds) {
+            return Err("appearance.slideshow_every is 5 to 86400 seconds".into());
+        }
+        let slideshow = crate::slideshow::Wish {
+            folder: folder.map(std::path::PathBuf::from),
+            every: every_seconds,
+            shuffle: file.appearance.slideshow_shuffle == Some(true),
+        };
         let night = &file.night_light;
         if crate::night::clock(&night.from).is_none() || crate::night::clock(&night.to).is_none() {
             return Err("night_light.from and night_light.to must be times as \"HH:MM\"".into());
@@ -1829,6 +1851,7 @@ impl Config {
             display: file.display,
             appearance: file.appearance,
             wallpapers,
+            slideshow,
             night_light: file.night_light,
             keyboard: file.keyboard,
             tablet: file.tablet,
@@ -2700,6 +2723,17 @@ mod tests {
 #[cfg(test)]
 mod window_settings_tests {
     use super::*;
+
+    #[test]
+    fn a_slideshow_needs_a_full_path_and_a_sensible_pace() {
+        let read = |lines: &str| Config::from_text(&format!("[appearance]\n{lines}")).map(|c| c.slideshow);
+        let got = read("slideshow = \"/walls\"\nslideshow_shuffle = true").unwrap();
+        assert_eq!((got.folder, got.every, got.shuffle), (Some("/walls".into()), 1800, true));
+        assert_eq!(read("slideshow = \"\"").unwrap().folder, None);
+        assert!(read("slideshow = \"walls\"").is_err());
+        assert!(read("slideshow_every = 4").is_err());
+        assert!(read("slideshow_every = 90000").is_err());
+    }
 
     #[test]
     fn follows_the_mouse_and_its_delays_are_read() {
