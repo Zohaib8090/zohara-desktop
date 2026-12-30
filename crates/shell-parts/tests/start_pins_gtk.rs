@@ -22,6 +22,7 @@ impl AppsService for Five {
                 name: id.to_owned(),
                 icon: None,
                 categories: vec!["Kind".to_owned()],
+                wm_class: None,
             })
             .to_vec()
     }
