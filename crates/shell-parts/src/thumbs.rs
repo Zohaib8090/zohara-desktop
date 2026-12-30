@@ -30,6 +30,8 @@ const ICON: i32 = 48;
 /// One window's row on the card: its picture, and the program's icon for when there is none.
 struct Row {
     window: String,
+    /// the card, marked when its window is the one in use
+    card: gtk4::Box,
     title: gtk4::Label,
     /// the program and title the capture thread pairs the window by
     listed: RefCell<Listed>,
@@ -396,7 +398,7 @@ impl Inner {
             row.append(&open);
             let (column_at, row_at) = (at % model::PER_ROW, at / model::PER_ROW);
             self.list.attach(&row, column_at as i32, row_at as i32, 1, 1);
-            rows.push(Row { window, title, listed: RefCell::new(listed(w)), picture, icon, told: Cell::new(false) });
+            rows.push(Row { window, card: row.clone(), title, listed: RefCell::new(listed(w)), picture, icon, told: Cell::new(false) });
         }
         *self.rows.borrow_mut() = rows;
         true
@@ -429,6 +431,11 @@ impl Inner {
             self.bus.watch(windows.iter().map(listed).collect());
         }
         for row in self.rows.borrow().iter() {
+            if windows.iter().any(|w| w.id.0 == row.window && w.active) {
+                row.card.add_css_class("zohara-thumb-active");
+            } else {
+                row.card.remove_css_class("zohara-thumb-active");
+            }
             match self.bus.picture(&row.window) {
                 Some(picture) => {
                     if !row.told.replace(true) {
