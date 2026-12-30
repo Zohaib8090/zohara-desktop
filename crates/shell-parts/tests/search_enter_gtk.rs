@@ -30,6 +30,7 @@ fn enter_starts_the_first_program_found() {
         name: name.to_owned(),
         icon: None,
         categories: Vec::new(),
+        wm_class: None,
     };
     let apps = Rc::new(FakeAppsService::new(vec![
         app("other", "My Files"),
