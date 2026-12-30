@@ -348,6 +348,7 @@ mod tests {
             }],
             launcher: LauncherConfig {
                 rank_by_use: true,
+                emoji: true,
                 style: "grid-with-folders".into(),
                 width: 720,
                 recommended: true,

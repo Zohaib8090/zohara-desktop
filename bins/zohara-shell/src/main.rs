@@ -149,6 +149,7 @@ fn fallback_preset() -> Preset {
         }],
         launcher: LauncherConfig {
             rank_by_use: true,
+            emoji: true,
             style: "grid".to_owned(),
             width: 520,
             recommended: true,
