@@ -8,7 +8,8 @@
 //! `layout next`, `stay-awake on` or `off` (our own shell alone when we started one; held while the asker runs),
 //! `text-scale 1.25` (the text size of quick settings), or an accessibility switch (`sticky-keys on`, `magnifier in`,
 //! `colour-filter next`, see `access::Change`), `tablet on`, `off`, `auto` or `toggle`, `rotation-lock on`, `off` or
-//! `toggle`, `touchscreen on`, `off` or `toggle` (the touch screen, see touch_switch.rs), or a wallpaper (`wallpaper * fit
+//! `toggle`, `touchscreen on`, `off` or `toggle` (the touch screen, see touch_switch.rs), `extensions start` (see
+//! extensions.rs), or a wallpaper (`wallpaper * fit
 //! /a/picture.png`, `wallpaper reset`, see `wallpaper_choice::Ask`). Those change what the keys and
 //! the settings change, nothing else. `share-pick`, `share-answer` and `share-stop` belong to screen sharing
 //! (`share.rs`). The
@@ -111,6 +112,9 @@ pub enum Request {
     RecordStop,
     ReplaySave,
     Replay(Option<bool>),
+    /// Starts Zohara Extensions on a connection that may send keys. Any program of the person may ask: what runs is the
+    /// packaged program, and what it does is what the person allowed in Settings.
+    Extensions,
 }
 
 /// The longest program id and title an end-task request carries. A datagram cut off by the 256 byte buffer is longer
@@ -198,6 +202,7 @@ pub fn parse(line: &str) -> Option<Request> {
         ("night-light", "toggle") => Request::NightLight(None),
         ("show-desktop", "toggle") => Request::ShowDesktop,
         ("overview", "toggle") => Request::Overview,
+        ("extensions", "start") => Request::Extensions,
         ("stay-awake", "on") => Request::StayAwake(true),
         ("stay-awake", "off") => Request::StayAwake(false),
         ("animations", "on") => Request::Animations(true),
@@ -343,6 +348,7 @@ impl State {
             }
             Request::ReplaySave => self.replay_save(),
             Request::Replay(on) => self.set_replay(on),
+            Request::Extensions => self.start_extensions(),
             // nor does the colour picker open there
             Request::PickColour => self.start_colour_pick(),
             Request::Screenshot(seconds) => {
@@ -617,6 +623,13 @@ mod tests {
         assert_eq!(parse("animations on"), Some(Request::Animations(true)));
         assert_eq!(parse("animations maybe"), None);
         assert_eq!(parse("slow-keys maybe"), None);
+    }
+
+    #[test]
+    fn the_extensions_request_is_read_and_takes_no_program() {
+        assert_eq!(parse("extensions start\n"), Some(Request::Extensions));
+        assert_eq!(parse("extensions"), None);
+        assert_eq!(parse("extensions start /home/me/other"), None);
     }
 
     #[test]

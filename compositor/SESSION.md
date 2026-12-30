@@ -844,6 +844,24 @@ Neither can be set in the settings file.
 * Not tested: `fcitx5`, `ibus` or an on-screen keyboard themselves (only our test input method). `ibus` and `fcitx5` may
   need settings of their own (`XMODIFIERS`, `GTK_IM_MODULE`), which the session does not set.
 
+## Zohara Extensions
+
+Controls of an extension (buttons on the touch screen, say) may press keys. The program that runs them, `zohara-extensions`,
+gets the virtual keyboard only when the compositor started it (`ClientState.extensions`, `session/extensions.rs`). Started any
+other way (the autostart folder, Settings), it sends `extensions start` to the control socket and ends once the one the
+compositor starts from the system's folders runs. That one gets nothing else that other programs do not have: no input
+method, no pictures of the screen. Its keys follow the rules above: to the program in use, never the compositor's own
+shortcuts, and none while the screen is locked. It is started at most four times a minute, and without the variables that can
+load code into it.
+
+It gets a mouse too, for a trackpad and click buttons on the touch screen: `wlr-virtual-pointer`
+(`session/virtual_pointer.rs`), which no other program sees. It does what a real mouse does, also in a game that holds the
+pointer. Behind the lock it does nothing, and it cannot press while the password dialog or the picker of a screen share is
+open. A button still down is let go when the program goes or the screen locks. `motion_absolute` is ignored.
+
+Tested with the real `zohara-extensions` in a nested session (its repository, `tests/on-desktop.sh zohara`). Not tested: a
+real touch screen, the DRM session.
+
 ## On-screen keyboard (step 1)
 
 The keyboard is five rows of keys along the bottom of the screen, above a bar that is there, in our shell
