@@ -33,6 +33,7 @@ mod desktop_memory;
 mod desktops;
 #[cfg(feature = "drm")]
 mod explicit_sync;
+mod virtual_pointer;
 mod extensions;
 mod foreign;
 mod frame;

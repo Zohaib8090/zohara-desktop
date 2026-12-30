@@ -89,7 +89,8 @@ pub struct ClientState {
     /// The shell's keyboard connection (its standard output, `shell_proc`): the only one that may send keys (virtual
     /// keyboard, for the on-screen keyboard). Set when that connection is made, never by a program's file or name.
     pub keys: std::sync::atomic::AtomicBool,
-    /// Zohara Extensions, started by the compositor itself (`extensions`): it may send keys, and nothing more.
+    /// Zohara Extensions, started by the compositor itself (`extensions`): it may send keys and
+    /// move the pointer, and nothing more.
     pub extensions: bool,
     /// When the program that connected was started (see `unresponsive`).
     pub born: std::sync::OnceLock<u64>,
@@ -245,6 +246,7 @@ pub struct State {
     pub explicit_sync: crate::explicit_sync::ExplicitSync,
     /// Screens a program turned off with the power protocol (`wlopm`), and the programs that hold them.
     pub power: crate::output_power::Power,
+    pub virtual_pointer: crate::virtual_pointer::VirtualPointer,
     /// The screens (card and controller) that wait to be drawn again (`drm.rs`).
     #[cfg(feature = "drm")]
     pub retrying: std::collections::HashSet<(u64, u32)>,
@@ -473,6 +475,7 @@ impl State {
             #[cfg(feature = "drm")]
             explicit_sync: Default::default(),
             power: crate::output_power::Power::new(&dh),
+            virtual_pointer: crate::virtual_pointer::VirtualPointer::new(&dh),
             #[cfg(feature = "drm")]
             retrying: Default::default(),
             edge_push: 0.0,

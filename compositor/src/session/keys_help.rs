@@ -188,6 +188,7 @@ impl State {
         self.drop_keys(feed);
         let steps = self.mouse_keys.let_go();
         self.work_pointer(steps);
+        self.let_go_of_virtual_buttons();
         self.say_held();
     }
 

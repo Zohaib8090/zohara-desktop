@@ -854,6 +854,11 @@ method, no pictures of the screen. Its keys follow the rules above: to the progr
 shortcuts, and none while the screen is locked. It is started at most four times a minute, and without the variables that can
 load code into it.
 
+It gets a mouse too, for a trackpad and click buttons on the touch screen: `wlr-virtual-pointer`
+(`session/virtual_pointer.rs`), which no other program sees. It does what a real mouse does, also in a game that holds the
+pointer. Behind the lock it does nothing, and it cannot press while the password dialog or the picker of a screen share is
+open. A button still down is let go when the program goes or the screen locks. `motion_absolute` is ignored.
+
 Tested with the real `zohara-extensions` in a nested session (its repository, `tests/on-desktop.sh zohara`). Not tested: a
 real touch screen, the DRM session.
 

@@ -1,6 +1,6 @@
 //! Zohara Extensions (the package `zohara-extensions`): the program that runs the extensions the person switched on in
 //! Settings, each in a sandbox, and draws their controls. Such a control may press keys, so that a touch on it works a
-//! program that only knows a keyboard. Keys are given to no program that asks for them, only to one the compositor started
+//! program that only knows a keyboard, or move the pointer and click (`virtual_pointer.rs`). Both are given to no program that asks for them, only to one the compositor started
 //! itself; so it is started here, on a connection of its own.
 //!
 //! It asks for that itself: started by the autostart folder or by Settings, on an ordinary connection, it sends
