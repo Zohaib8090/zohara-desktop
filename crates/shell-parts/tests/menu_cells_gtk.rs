@@ -64,6 +64,7 @@ fn enter_on_a_cell_of_a_folder_or_a_letter_presses_its_button() {
             rank_by_use: false,
             emoji: true,
             web_search: "duckduckgo".into(),
+            end_programs: true,
             links: Vec::new(),
             style: "grid".to_owned(),
             width: 520,

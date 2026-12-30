@@ -17,6 +17,7 @@ use shell_model::preset::LauncherConfig;
 use shell_model::{search, settings_pages};
 use shell_services::app_use;
 use shell_services::apps::command_exists_in_path;
+use shell_services::running;
 use shell_services::start_pins::StartPins;
 use ui_sizes::MenuSizes;
 
@@ -212,6 +213,7 @@ pub fn build_start_menu(
 
     let show_recommended = cfg.recommended;
     let offer_emoji = cfg.emoji;
+    let end_programs = cfg.end_programs;
     let engine = cfg.web_search.clone();
     let links: Rc<[String]> = cfg.links.as_slice().into();
     // where the programs' start counts are kept; none when the preset says not to
@@ -263,6 +265,13 @@ pub fn build_start_menu(
                     };
                     body.append(&link_row(&text, link.url, &on_event, &on_close));
                 }
+                let running = match to_end(&typed) {
+                    Some(name) if end_programs && !has_link => running::matching(name),
+                    _ => Vec::new(),
+                };
+                for program in running.iter().take(END_MOST) {
+                    body.append(&end_row(program, &on_event, &on_close));
+                }
                 let title = Label::new(Some("Search Results"));
                 title.set_xalign(0.0);
                 title.add_css_class("zohara-menu-section");
@@ -296,6 +305,7 @@ pub fn build_start_menu(
                     && pages.is_empty()
                     && answer.is_none()
                     && !has_link
+                    && running.is_empty()
                     && let Some((name, url)) = shell_model::links::search(&engine, &typed)
                 {
                     body.append(&link_row(&format!("Search {name} for “{typed}”"), url, &on_event, &on_close));
@@ -412,6 +422,14 @@ pub fn build_start_menu(
             }
             if let Some(link) = shell_model::links::quicklink(&links, &text) {
                 open_address(&link.url, &on_event, &on_close);
+                return;
+            }
+            // the first of the programs listed for `kill name`
+            if end_programs
+                && let Some(name) = to_end(&text)
+                && let Some(first) = running::matching(name).first()
+            {
+                ask_to_end(&first.name, &on_event, &on_close);
                 return;
             }
             let typed = text.to_ascii_lowercase();
@@ -655,6 +673,42 @@ fn link_row(label: &str, url: String, on_event: &Option<PartEventCallback>, on_c
     row.add_css_class("zohara-app-btn");
     let (on_event, on_close) = (on_event.clone(), on_close.clone());
     row.connect_clicked(move |_| open_address(&url, &on_event, &on_close));
+    row
+}
+
+/// The most programs listed for `kill name`.
+const END_MOST: usize = 6;
+
+/// The name in `kill name`.
+fn to_end(typed: &str) -> Option<&str> {
+    let (word, name) = typed.split_once(char::is_whitespace)?;
+    word.eq_ignore_ascii_case("kill").then(|| name.trim()).filter(|name| !name.is_empty())
+}
+
+/// Closes the menu and asks for a program to be ended.
+fn ask_to_end(name: &str, on_event: &Option<PartEventCallback>, on_close: &Option<Rc<dyn Fn()>>) {
+    if let Some(close) = on_close {
+        close();
+    }
+    if let Some(cb) = on_event {
+        cb(&format!("end:{name}"));
+    }
+}
+
+/// A search result that ends a running program.
+fn end_row(program: &running::Program, on_event: &Option<PartEventCallback>, on_close: &Option<Rc<dyn Fn()>>) -> Button {
+    let text = match program.pids.len() {
+        1 => format!("End {}", program.name),
+        n => format!("End {} ({n} processes)", program.name),
+    };
+    let text = Label::new(Some(&text));
+    text.set_xalign(0.0);
+    text.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    let row = Button::new();
+    row.set_child(Some(&text));
+    row.add_css_class("zohara-app-btn");
+    let (name, on_event, on_close) = (program.name.clone(), on_event.clone(), on_close.clone());
+    row.connect_clicked(move |_| ask_to_end(&name, &on_event, &on_close));
     row
 }
 
