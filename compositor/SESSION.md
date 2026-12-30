@@ -914,6 +914,26 @@ settings tile work with all three.
   a real key taking it away, a tap bringing it back, the closed field, and a password field. Not checked by it: `never` and
   `always`, and the shapes.
 
+## On-screen keyboard themes
+
+The keyboard can wear a theme: colours for a dark and for a light desktop, the corners, gap and edge of the keys, the kind of letter, a pattern behind the
+keys, and what a pressed key does besides changing its colour. Themes come as Zohara Extensions (packages `zohara-extension-keyboard-...`), and are chosen in
+Settings > Apps > Extensions > Keyboard theme. Without one the keyboard looks as before.
+
+* **Only data.** A theme is a JSON file of numbers, `#rrggbb` colours and fixed words (`shell-model/src/keyboard_theme.rs`). The shell makes the CSS from it
+  (`shell-model/src/osk_theme.rs`); no text of the theme's author gets into the CSS, and nothing of a theme runs. Letters need a contrast of 4.5 to 1 on
+  every kind of key, in dark and in light.
+* **There is always a keyboard.** A theme that is missing, damaged, too long or refused, a missing or damaged `extensions.json`, and the main switch of
+  Extensions being off all give the normal look. The reason goes to the shell's log.
+* **Read by the shell itself**, from `~/.config/zohara/extensions.json` and `/usr/share/zohara/extensions/<id>/` (`shell-services/src/osk_theme.rs`): when
+  the keyboard is shown, and while it shows, when the choice was written again. The program that runs extensions has no part in it.
+* **The same size.** The keyboard takes 300 pixels with every theme, so nothing changes for the windows above it.
+* **Password fields** show no press with a theme either: it is the keyboard that leaves the press out, not the look.
+* **Not the lock screen.** Its keyboard is in `zohara-lock` and has no themes.
+* `keyboard_theme.rs` is the same file in the repository `zohara-extensions`, whose workflow "Keyboard themes" shows every theme on this keyboard, types on
+  it and takes pictures, in a window without a screen.
+* Not tested: a real touch screen, and a finger (the test uses the mouse).
+
 ## Lock screen, settings and step 1
 
 Settings of `zohara-lock` in `compositor.toml`:
