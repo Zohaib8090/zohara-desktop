@@ -87,6 +87,7 @@ style = "grid-with-folders"   # a short name, like the animations; the shell ign
 width = 720                   # 320 .. 1600
 recommended = true            # false: no Recommended row
 rank_by_use = true            # the default: programs started often come first in search and "Recommended"; false records nothing
+emoji = true                  # the default: emoji matching what is typed are offered under the results
 ```
 
 ## Sizes: every part on its own
