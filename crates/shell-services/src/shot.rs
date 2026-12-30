@@ -26,6 +26,21 @@ fn run(command: &mut Command) -> bool {
     command.stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
+/// The words in the picture, as `tesseract` reads them (English; the picture does not leave the computer). Empty when it
+/// sees none, `None` when it could not be run.
+pub fn read_text(path: &Path) -> Option<String> {
+    let mut command = Command::new("tesseract");
+    crate::child_env::restore(&mut command);
+    let out = command.arg(path).args(["stdout", "-l", "eng"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    out.status.success().then(|| tidy(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// What `tesseract` wrote, without the spaces at the line ends, the empty lines around it and its page break.
+fn tidy(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_matches(['\x0c', ' ', '\t', '\r'])).collect();
+    lines.join("\n").trim().to_owned()
+}
+
 /// The picture on the clipboard. `wl-copy` reads all of it and goes on serving it by itself, so it stays when the card
 /// and the file are gone.
 pub fn copy(path: &Path) -> bool {
@@ -155,6 +170,12 @@ pub fn trash(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_words_read_from_a_picture_are_tidied() {
+        assert_eq!(super::tidy("\n  Window ONE \n\nsecond  line\t\n\x0c"), "Window ONE\n\nsecond  line");
+        assert_eq!(super::tidy(" \n\x0c"), "");
+    }
 
     #[test]
     fn an_opener_that_fails_is_told_and_one_that_stays_counts_as_opened() {
