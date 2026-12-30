@@ -39,6 +39,7 @@ fn enter_copies_the_answer_to_what_is_in_the_box() {
             rank_by_use: false,
             emoji: true,
             web_search: "duckduckgo".into(),
+            end_programs: true,
             links: vec!["yt=https://example.org/s?q={q}".to_owned()],
             style: "grid".to_owned(),
             width: 520,
@@ -84,4 +85,18 @@ fn enter_copies_the_answer_to_what_is_in_the_box() {
     entry.emit_activate();
     pump(100);
     assert!(events.borrow().contains(&"url:https://duckduckgo.com/?q=qzxv+plm".to_owned()), "{:?}", events.borrow());
+
+    // `kill name` ends a running program of one's own: here a sleeper made for it
+    let copy = std::env::temp_dir().join(format!("zzsleeper{}", std::process::id()));
+    std::fs::copy("/usr/bin/sleep", &copy).unwrap();
+    let mut sleeper = std::process::Command::new(&copy).arg("60").spawn().unwrap();
+    let name = copy.file_name().unwrap().to_str().unwrap().to_owned();
+    entry.set_text(&format!("kill {name}"));
+    pump(500);
+    entry.emit_activate();
+    pump(100);
+    assert!(events.borrow().contains(&format!("end:{name}")), "{:?}", events.borrow());
+    shell_services::running::end(&name).unwrap();
+    assert!(!sleeper.wait().unwrap().success());
+    std::fs::remove_file(&copy).unwrap();
 }

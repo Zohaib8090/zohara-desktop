@@ -54,6 +54,7 @@ fn all_apps_starts_at_the_top_with_the_keyboard_on_back() {
             rank_by_use: false,
             emoji: true,
             web_search: "duckduckgo".into(),
+            end_programs: true,
             links: Vec::new(),
             style: "grid".to_owned(),
             width: 520,
