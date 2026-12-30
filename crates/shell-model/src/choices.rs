@@ -69,9 +69,24 @@ pub struct TaskbarConfig {
     pub wheel: BarWheel,
     pub labels: TaskLabels,
     pub indicator: Indicator,
+    /// The program's picture on its button. A bar at the side and a button without words always have it. Written only
+    /// when off.
+    #[serde(skip_serializing_if = "is_true")]
+    pub icons: bool,
+    /// The start button and the programs stand in the middle of the bar. Written only when on.
+    #[serde(skip_serializing_if = "is_false")]
+    pub centred: bool,
     /// A hiding bar: how long the pointer rests at the edge before the bar comes, and how long the bar stays after it left.
     pub show_after_ms: u16,
     pub hide_after_ms: u16,
+}
+
+fn is_true(on: &bool) -> bool {
+    *on
+}
+
+fn is_false(on: &bool) -> bool {
+    !*on
 }
 
 impl Default for TaskbarConfig {
@@ -82,6 +97,8 @@ impl Default for TaskbarConfig {
             wheel: BarWheel::default(),
             labels: TaskLabels::default(),
             indicator: Indicator::default(),
+            icons: true,
+            centred: false,
             show_after_ms: 0,
             hide_after_ms: 250,
         }
