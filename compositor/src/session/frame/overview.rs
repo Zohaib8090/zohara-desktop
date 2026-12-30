@@ -227,6 +227,12 @@ pub fn split(usable: Rect, desktops: usize, band: Band, at: StripAt) -> (Vec<Rec
     (strip, Rectangle::new((usable.loc.x + MARGIN, grid_top).into(), (width, grid_h).into()))
 }
 
+/// The part of `usable` along its bottom where the cube's windows stand: under the cube, above the bar.
+pub fn tray(usable: Rect) -> Rect {
+    let height = usable.size.h / 5;
+    Rectangle::new((usable.loc.x + MARGIN, usable.loc.y + usable.size.h - height - MARGIN / 2).into(), (usable.size.w - 2 * MARGIN, height).into())
+}
+
 /// The size a dragged picture shrinks to: it fits a desktop of the strip, so that it can be seen where it goes.
 pub fn carried(picture: Size<i32, Logical>, band: Band) -> Size<i32, Logical> {
     fit(picture, (band.tile * 3 / 5, (band.strip - band.name) * 4 / 5).into())
@@ -888,6 +894,8 @@ where
         }
         let real = d < view.desktops;
         let current = real && d == state.desktop;
+        // the cube's front desktop is the one marked
+        let marked = o.cube.as_ref().map_or(current, |c| real && d == c.front());
         // its windows, where they are on it, the front one first
         let windows: Vec<&Window> = match current {
             true => state.space.elements().rev().collect(),
@@ -913,10 +921,10 @@ where
         let aim = drop == Some(d);
         let removable = view.crosses.iter().any(|(e, _)| *e == d);
         let light = state.frames.metrics.light;
-        let key = StripKey { name: name.clone(), size, current, aim, removable, light, k, text: text_key };
+        let key = StripKey { name: name.clone(), size, current: marked, aim, removable, light, k, text: text_key };
         let mut kept = kept.borrow_mut();
         if kept.as_ref().is_none_or(|(old, _)| *old != key) {
-            let pixels = paint_strip(state.frames.pictures.font.as_ref(), &name, size, (current, aim, removable), light, k, band);
+            let pixels = paint_strip(state.frames.pictures.font.as_ref(), &name, size, (marked, aim, removable), light, k, band);
             let buffer = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (size.0 * k, size.1 * k), k, Transform::Normal, None);
             *kept = Some((key, buffer));
         }
@@ -935,27 +943,9 @@ where
     // covers the screen's windows and wallpaper, under the bars and notices that are drawn before it
     let shade = if state.frames.metrics.light { Color32F::new(0.93, 0.94, 0.96, 1.0) } else { Color32F::new(0.09, 0.10, 0.13, 1.0) };
     let backdrop = Rectangle::new(view.usable.loc - screen.area.loc, view.usable.size).to_physical_precise_round(Scale::from(screen.scale));
-    out.push(Elements::Solid(SolidColorRenderElement::new(view.backdrop.clone(), backdrop, CommitCounter::default(), shade, Kind::Unspecified)));
-}
-
-/// The name of the desktop at the front of the overview's cube, in a small card under it.
-pub fn cube_name<R>(renderer: &mut R, state: &State, screen: &Screen, name: &str, out: &mut Drawn<R>)
-where
-    R: crate::render::rounded::Shade + ImportAll + ImportMem,
-    R::TextureId: Clone + Send + 'static,
-{
-    let band = Band::at(state.frames.text);
-    let k = screen.scale.ceil().max(1.0) as i32;
-    let size = (220.min(screen.area.size.w), band.name + 12);
-    if size.0 <= 0 || size.1 <= 0 {
-        return;
-    }
-    let pixels = paint_strip(state.frames.pictures.font.as_ref(), name, size, (true, false, false), state.frames.metrics.light, k, band);
-    let buffer = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (size.0 * k, size.1 * k), k, Transform::Normal, None);
-    // in the room under the cube
-    let at = Point::<i32, Logical>::from(((screen.area.size.w - size.0) / 2, screen.area.size.h * 85 / 100));
-    if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(renderer, at.to_f64().to_physical(screen.scale), &buffer, None, None, None, Kind::Unspecified) {
-        out.push(Elements::Picture(e));
+    // with the cube nothing covers it: what is behind it is drawn by `render/cube.rs`
+    if o.cube.is_none() {
+        out.push(Elements::Solid(SolidColorRenderElement::new(view.backdrop.clone(), backdrop, CommitCounter::default(), shade, Kind::Unspecified)));
     }
 }
 
@@ -1053,12 +1043,13 @@ impl State {
         self.dismiss_popups();
         let items: Vec<(Window, Rect)> = self.windows_of_desktop().into_iter().filter_map(|w| Some((w.clone(), self.overview_rect(&w)?))).collect();
         let known = items.iter().map(|(w, _)| w.clone()).collect();
-        let (views, tiles) = self.lay_out(&items, self.animations_on());
+        let cube = self.cubes().then(|| crate::cube_browse::Browse::new(self.desktop, self.layout.count()));
+        // the cube's tray comes with the cube: the pictures do not fly there from the screen
+        let (views, tiles) = self.lay_out(&items, self.animations_on() && cube.is_none(), cube.is_some());
         eprintln!("overview: opened with {} windows on {} screens", tiles.len(), views.len());
         log_places(&views, &tiles);
         let band = Band::at(self.frames.text);
         let full = self.space.outputs().filter_map(|o| self.fullscreen_on(o)).collect();
-        let cube = self.cubes().then(|| crate::cube_browse::Browse::new(self.desktop, self.layout.count()));
         self.overview = Some(Overview { views, tiles, band, chosen: 0, since: Instant::now(), press: None, known, rename: None, pending: None, leaving: None, held: None, full, cube });
         self.pointer_back();
     }
@@ -1172,7 +1163,42 @@ impl State {
             // one sent to another desktop is not of this grid any more
             return (windows::desktop_of(window) == self.desktop).then(|| Rectangle::new(self.place_of(window), window.geometry().size));
         }
-        self.real_rect(window)
+        // the cube's tray shows a desktop that is not on the screens
+        self.real_rect(window).or_else(|| (self.browsing_cube() && windows::desktop_of(window) == self.overview_desktop()).then(|| Rectangle::new(self.place_of(window), window.geometry().size)))
+    }
+
+    /// The desktop whose windows the overview shows: the one on the screens, or the one at the front of the cube.
+    fn overview_desktop(&self) -> usize {
+        self.overview.as_ref().and_then(|o| o.cube.as_ref()).map_or(self.desktop, |c| c.front())
+    }
+
+    /// The windows of `desktop`, shown or not, with their places.
+    fn windows_for_tray(&self, desktop: usize) -> Vec<(Window, Rect)> {
+        let list: Vec<Window> = if desktop == self.desktop {
+            self.windows_of_desktop()
+        } else {
+            self.parked.iter().rev().chain(self.minimized.iter()).filter(|w| w.alive() && windows::desktop_of(w) == desktop).cloned().collect()
+        };
+        list.into_iter().filter(|w| w.geometry().size.w > 0).map(|w| {
+            let at = Rectangle::new(self.place_of(&w), w.geometry().size);
+            (w, at)
+        }).collect()
+    }
+
+    /// Makes the cube's tray again for the desktop now at the front, and after windows came or went.
+    fn cube_tray(&mut self, desktop: usize) {
+        let items = self.windows_for_tray(desktop);
+        let (views, tiles) = self.lay_out(&items, false, true);
+        log_places(&views, &tiles);
+        if let Some(o) = self.overview.as_mut() {
+            o.views = views;
+            o.tiles = tiles;
+            o.chosen = 0;
+            o.press = None;
+            if let Some(c) = o.cube.as_mut() {
+                c.tray = desktop;
+            }
+        }
     }
 
     /// The index of the screen a window is on, in the order the screens are listed.
@@ -1183,7 +1209,7 @@ impl State {
 
     /// The views and tiles for these windows, each screen's own. Its windows start from where they are, or at their
     /// places when `animate` is off.
-    fn lay_out(&self, items: &[(Window, Rect)], animate: bool) -> (Vec<View>, Vec<Tile>) {
+    fn lay_out(&self, items: &[(Window, Rect)], animate: bool, cube: bool) -> (Vec<View>, Vec<Tile>) {
         let mut views = Vec::new();
         let mut tiles = Vec::new();
         let band = Band::at(self.frames.text);
@@ -1192,7 +1218,12 @@ impl State {
             let usable = self.usable(output);
             let count = self.layout.count();
             let plus = self.layout.can_add();
-            let (mut strip, grid) = split(usable, count + usize::from(plus), band, self.config.desktops.overview_strip);
+            // with the cube the desktops stand along the top and the windows in a tray along the bottom
+            let at = if cube { StripAt::Top } else { self.config.desktops.overview_strip };
+            let (mut strip, mut grid) = split(usable, count + usize::from(plus), band, at);
+            if cube {
+                grid = tray(usable);
+            }
             let add = if plus { strip.pop() } else { None };
             let shown = self.desktop;
             let busy = self.occupied();
@@ -1245,6 +1276,12 @@ impl State {
     /// window stays marked when it is still there, else the mark stays at `index`. It ends when the last window goes, but
     /// an overview that had no window (on an empty desktop) stays, for its strip.
     pub fn overview_relayout(&mut self, gone: Option<&Window>, keep: Option<Window>, index: usize) {
+        // the cube keeps its strip above and its tray below: after a window is closed or moved too
+        if self.browsing_cube() {
+            let front = self.overview_desktop();
+            self.cube_tray(front);
+            return;
+        }
         let Some(old) = self.overview.take() else { return };
         let now = Instant::now();
         let had = !old.tiles.is_empty();
@@ -1267,7 +1304,7 @@ impl State {
                 items.push((window, rect));
             }
         }
-        let (views, mut tiles) = self.lay_out(&items, self.animations_on());
+        let (views, mut tiles) = self.lay_out(&items, self.animations_on(), false);
         // a program that took its picture away has lost its title in Smithay: the title it had is kept
         for tile in tiles.iter_mut().filter(|t| t.label == UNTITLED) {
             if let Some(known) = old.tiles.iter().find(|o| o.window == tile.window && o.label != UNTITLED) {
@@ -1325,6 +1362,10 @@ impl State {
     /// A tap on a desktop of the strip: a second one soon after makes a rename, and a single one goes there once no second
     /// comes (see `check_overview`).
     fn tap_desktop(&mut self, desktop: usize) {
+        if self.browsing_cube() {
+            self.cube_tap(desktop);
+            return;
+        }
         let Some(pending) = self.overview.as_ref().map(|o| o.pending) else { return };
         if pending.is_some_and(|(d, at)| d == desktop && at.elapsed() < DOUBLE) {
             self.begin_rename(desktop);
@@ -1340,6 +1381,10 @@ impl State {
 
     /// Goes to a desktop of the strip and leaves the overview.
     fn go_desktop(&mut self, desktop: usize) {
+        if self.browsing_cube() {
+            self.cube_tap(desktop);
+            return;
+        }
         eprintln!("overview: went to desktop {desktop}");
         self.close_overview();
         self.switch_desktop(desktop);
@@ -1382,9 +1427,16 @@ impl State {
     fn choose_tile(&mut self, i: usize) {
         let window = self.overview.as_ref().and_then(|o| o.tiles.get(i)).map(|t| t.window.clone());
         eprintln!("overview: chose tile {i}");
+        let cube = self.browsing_cube();
         self.close_overview();
         if let Some(window) = window.filter(|w| w.alive()) {
             self.focus_window(&window);
+            // the cube has been looked at enough: the desktop is there at once
+            if cube {
+                self.cube = None;
+                self.sliding.clear();
+                self.leaving.retain(|l| l.sideways.is_none());
+            }
         }
     }
 
@@ -1400,7 +1452,15 @@ impl State {
     fn move_tile(&mut self, i: usize, to: usize) {
         let Some(window) = self.overview.as_ref().and_then(|o| o.tiles.get(i)).map(|t| t.window.clone()) else { return };
         eprintln!("overview: moved tile {i} to desktop {to}");
-        self.send_to_desktop(&window, to, false);
+        if to == self.desktop && self.space.element_location(&window).is_none() {
+            // from the tray of another desktop back to the one on the screens
+            for w in self.family_of(&window) {
+                windows::set_desktop(&w, to);
+            }
+            self.show_here();
+        } else {
+            self.send_to_desktop(&window, to, false);
+        }
         self.overview_relayout(Some(&window), None, i);
     }
 
@@ -1408,7 +1468,8 @@ impl State {
     /// on nothing leaves it. True, always, while the overview is open.
     pub fn overview_button(&mut self, code: u32, pressed: bool) -> bool {
         let at = self.pointer_location;
-        if self.browsing_cube() {
+        // the strip and the tray are pressed as ever; everywhere else is the cube's
+        if self.browsing_cube() && self.overview.as_ref().is_some_and(|o| if pressed { o.aim(at) == Aim::Nothing } else { o.press.is_none() }) {
             if code == BTN_LEFT {
                 if pressed { self.cube_press(at) } else { self.cube_release(at) }
             }
@@ -1419,6 +1480,7 @@ impl State {
             self.commit_rename();
             return true;
         }
+        let shown = self.overview_desktop();
         let Some(o) = self.overview.as_mut() else { return false };
         if o.leaving.is_some() {
             return true;
@@ -1435,7 +1497,7 @@ impl State {
             (BTN_LEFT | BTN_MIDDLE, Aim::Cross(i), Aim::Cross(j)) if i == j => Then::Close(i),
             (BTN_MIDDLE, Aim::Tile(i), Aim::Tile(j)) if i == j => Then::Close(i),
             (BTN_LEFT, Aim::Tile(i), Aim::Tile(j)) if i == j && !press.moved => Then::Choose(i),
-            (BTN_LEFT, Aim::Tile(i), Aim::Desktop(d)) if press.moved && d != self.desktop => Then::Move(i, d),
+            (BTN_LEFT, Aim::Tile(i), Aim::Desktop(d)) if press.moved && d != shown => Then::Move(i, d),
             (BTN_LEFT, Aim::Desktop(d), Aim::Desktop(e)) if d == e => Then::Tap(d),
             (BTN_LEFT, Aim::Desktop(d), Aim::Desktop(e)) if press.moved => Then::MoveDesktop(d, e),
             (BTN_LEFT, Aim::Add, Aim::Add) => Then::Add,
@@ -1475,7 +1537,7 @@ impl State {
 
     /// A finger put down while the overview is open: a tap goes to, closes or leaves as a click does. True when it was open.
     pub fn overview_touch(&mut self, at: Point<f64, Logical>) -> bool {
-        if self.browsing_cube() {
+        if self.browsing_cube() && self.overview.as_ref().is_some_and(|o| o.aim(at) == Aim::Nothing) {
             self.cube_press(at);
             return true;
         }
@@ -1500,7 +1562,7 @@ impl State {
 
     /// Records how far a press has moved, so that a press on a window that moves is a drag.
     pub fn overview_motion(&mut self, at: Point<f64, Logical>) {
-        if self.browsing_cube() {
+        if self.browsing_cube() && self.overview.as_ref().is_some_and(|o| o.press.is_none()) {
             self.cube_motion(at);
             return;
         }
@@ -1537,6 +1599,16 @@ impl State {
         // a single tap on a desktop goes there once no second tap has come
         if let Some((d, _)) = o.pending.filter(|(_, at)| at.elapsed() >= DOUBLE) {
             self.go_desktop(d);
+            return;
+        }
+        if let Some(front) = o.cube.as_ref().map(|c| (c.front(), c.tray)) {
+            let (desktop, shown) = front;
+            let now: Vec<Window> = self.windows_for_tray(desktop).into_iter().map(|(w, _)| w).collect();
+            let changed = desktop != shown || now.len() != o.tiles.len() || o.tiles.iter().any(|t| !now.contains(&t.window) || t.minimised != self.minimized.contains(&t.window));
+            // not under a press: what is being dragged stays in the hand
+            if changed && o.press.is_none() {
+                self.cube_tray(desktop);
+            }
             return;
         }
         // a window that closed, left the desktop, or was minimised or brought back since the grid was made
