@@ -151,6 +151,7 @@ fn fallback_preset() -> Preset {
             rank_by_use: true,
             emoji: true,
             web_search: "duckduckgo".into(),
+            end_programs: true,
             links: Vec::new(),
             style: "grid".to_owned(),
             width: 520,

@@ -773,6 +773,11 @@ pub fn menu_event(event: &str) {
         if url.starts_with("https://") || url.starts_with("http://") {
             start(&["xdg-open".to_owned(), url.to_owned()]);
         }
+    } else if let Some(name) = event.strip_prefix("end:") {
+        // only this user's programs, never the session's own, are found by that name
+        if let Err(err) = shell_services::running::end(name) {
+            eprintln!("zohara-shell: {name} was not ended: {err}");
+        }
     } else if event == "terminal:open" {
         // the same choice as the other terminal entries: ZOHARA_TERMINAL, else the first one installed
         let path = std::env::var_os("PATH");

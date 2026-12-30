@@ -351,6 +351,7 @@ mod tests {
                 rank_by_use: true,
                 emoji: true,
                 web_search: "duckduckgo".into(),
+                end_programs: true,
                 links: Vec::new(),
                 style: "grid-with-folders".into(),
                 width: 720,
