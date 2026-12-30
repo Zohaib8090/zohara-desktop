@@ -100,6 +100,13 @@ pub fn share_stop() -> bool {
     send("share-stop")
 }
 
+/// Signs out of Zohara: the compositor ends the session itself. False when there is no compositor of ours to ask. Ending
+/// the login session from outside (`loginctl terminate-session`) also kills the sign-in program's helper, and no sign-in
+/// screen comes back.
+pub fn end_session() -> bool {
+    send("session-end")
+}
+
 /// What is recorded now, as the compositor last said. Nothing when there is no compositor.
 pub fn recording() -> shell_model::record::Recording {
     shell_model::record::Recording::parse(&said("zohara-recording", |l| l.recording.clone()))
