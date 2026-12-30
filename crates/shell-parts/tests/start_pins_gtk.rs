@@ -83,6 +83,7 @@ fn a_new_menu_has_the_pins_of_the_last_one_and_recommends_without_them() {
                 rank_by_use: false,
                 emoji: true,
                 web_search: "duckduckgo".into(),
+                end_programs: true,
                 links: Vec::new(),
             },
             &Default::default(),
