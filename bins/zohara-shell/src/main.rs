@@ -1179,9 +1179,9 @@ fn main() {
                     if level.kind == system::Kind::Desktop {
                         osd.show_text(level.icon(), &format!("Desktop {}", level.percent));
                     } else {
-                        // above 100% the card warns, in place of the output's name
-                        let loud = (level.kind == system::Kind::Volume && level.percent > 100).then_some(shell_surface::LOUD);
-                        osd.show_with_output(level.icon(), level.percent, loud.or(level.output.as_deref()));
+                        let more = level.kind == system::Kind::Volume && (level.percent > 100 || shell_services::system::volume_boost());
+                        let most = if more { shell_services::system::BOOSTED } else { 100 };
+                        osd.show_with_output(level.icon(), level.percent, most, level.output.as_deref());
                     }
                     if let Some(log) = &log {
                         log(&level.to_line());
