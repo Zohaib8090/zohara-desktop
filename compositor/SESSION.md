@@ -1454,6 +1454,9 @@ VM test 111 (`compositor/vm/tests/111-notifications-more.py`) is written and has
   order by name and records nothing.
 * `wifi`, `sound`, `display` and the like also list a "Settings: ..." row that opens that page (when `zohara-settings`
   is installed). Enter opens it when no program matches.
+* Emoji whose name begins with what is typed (three letters or more: `rocket`, `thumbs up`) are listed under the
+  results, at most eight; pressing one copies it and closes the menu, and Enter takes the first when nothing else
+  matches. `emoji = false` under `[launcher]` leaves them out.
 * From the search box, Down moves into the results, the arrows move among them and Enter starts one.
 * Code: `crates/shell-model/src/search.rs`, `settings_pages.rs`, `crates/shell-services/src/app_use.rs`. VM test 142:
   passes (2026-12-26).
