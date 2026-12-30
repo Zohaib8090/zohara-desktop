@@ -2918,3 +2918,9 @@ The overview shows the desktops down the left, the windows beside them (`[deskto
 default; `"top"` is the old layout). A window dragged to a desktop shrinks to the size of one (`overview::carried`).
 VM test 203. The taskbar's card has each window's title and cross above its picture, four cards to a row. A start button
 with no picture set shows the Zohara mark (`zohara_mark` in shell-parts).
+
+## The tray's own settings
+
+`[[bar.part]] type = "tray"` takes `hidden` (names of icons never shown: the tip, the title or the program's name for
+itself), `spacing` (pixels, up to 32) and `hover` (the card with the other icons opens when the pointer rests on the
+arrow). VM test 204.
