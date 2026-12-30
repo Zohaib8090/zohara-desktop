@@ -13,6 +13,7 @@ const SHEET: &[(&str, &[(&str, &str)])] = &[
         ("terminal", "Terminal"),
         ("files", "Files"),
         ("run", "Run a command"),
+        ("voice-typing", "Voice typing"),
         ("taskbar-*", "Program N of the taskbar"),
     ]),
     ("Desktop", &[
