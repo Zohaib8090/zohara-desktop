@@ -5,6 +5,7 @@ Every external crate added to the root workspace (`Cargo.toml` / `crates/*` / `b
 | Crate | Version | Licence | Reason |
 |---|---|---|---|
 | `serde` | `1.0.229` | `MIT OR Apache-2.0` | Serialization/deserialization for `shell-model` plain types and presets |
+| `serde_json` | `1.0.157` | `MIT OR Apache-2.0` | Keyboard themes and the choices of Zohara Extensions, which are JSON, in `shell-model` and `shell-services` |
 | `toml` | `0.8.23` | `MIT OR Apache-2.0` | TOML preset parsing in `preset` |
 | `zip` | `2.6.1` | `MIT` | `.zpreset` archive export and hardened import in `preset` |
 | `quick-xml` | `0.41.0` | `MIT` | XML-parsed SVG allowlist validation in `preset` |

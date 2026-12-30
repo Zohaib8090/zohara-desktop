@@ -56,10 +56,13 @@ fn may_type(client: &Client) -> bool {
         )
 }
 
-/// The virtual keyboard: what may type, and the shell's keyboard connection (the on-screen keyboard sends the keys of a
-/// press through it). The shell's other connections, and every other program, do not get it.
+/// The virtual keyboard: what may type, the shell's keyboard connection (the on-screen keyboard sends the keys of a
+/// press through it), and Zohara Extensions as the compositor started it. The shell's other connections, and every other
+/// program, do not get it.
 fn may_send_keys(client: &Client) -> bool {
-    may_type(client) || (crate::x11::may_use(client) && client.get_data::<ClientState>().is_some_and(|c| c.keys.load(Ordering::Relaxed)))
+    may_type(client)
+        || (crate::x11::may_use(client)
+            && client.get_data::<ClientState>().is_some_and(|c| c.keys.load(Ordering::Relaxed) || c.extensions))
 }
 
 /// The settings' keyboard as xkb takes it.

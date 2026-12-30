@@ -844,6 +844,24 @@ Neither can be set in the settings file.
 * Not tested: `fcitx5`, `ibus` or an on-screen keyboard themselves (only our test input method). `ibus` and `fcitx5` may
   need settings of their own (`XMODIFIERS`, `GTK_IM_MODULE`), which the session does not set.
 
+## Zohara Extensions
+
+Controls of an extension (buttons on the touch screen, say) may press keys. The program that runs them, `zohara-extensions`,
+gets the virtual keyboard only when the compositor started it (`ClientState.extensions`, `session/extensions.rs`). Started any
+other way (the autostart folder, Settings), it sends `extensions start` to the control socket and ends once the one the
+compositor starts from the system's folders runs. That one gets nothing else that other programs do not have: no input
+method, no pictures of the screen. Its keys follow the rules above: to the program in use, never the compositor's own
+shortcuts, and none while the screen is locked. It is started at most four times a minute, and without the variables that can
+load code into it.
+
+It gets a mouse too, for a trackpad and click buttons on the touch screen: `wlr-virtual-pointer`
+(`session/virtual_pointer.rs`), which no other program sees. It does what a real mouse does, also in a game that holds the
+pointer. Behind the lock it does nothing, and it cannot press while the password dialog or the picker of a screen share is
+open. A button still down is let go when the program goes or the screen locks. `motion_absolute` is ignored.
+
+Tested with the real `zohara-extensions` in a nested session (its repository, `tests/on-desktop.sh zohara`). Not tested: a
+real touch screen, the DRM session.
+
 ## On-screen keyboard (step 1)
 
 The keyboard is five rows of keys along the bottom of the screen, above a bar that is there, in our shell
@@ -913,6 +931,27 @@ settings tile work with all three.
 * Not tested: nothing run in the VM. `tests/117-screen-keyboard-auto.py` checks the finger in the field, the press picture,
   a real key taking it away, a tap bringing it back, the closed field, and a password field. Not checked by it: `never` and
   `always`, and the shapes.
+
+## On-screen keyboard themes
+
+The keyboard can wear a theme: colours for a dark and for a light desktop, the corners, gap and edge of the keys, the kind of letter, a pattern behind the
+keys, and what a pressed key does besides changing its colour. Themes come as Zohara Extensions (packages `zohara-extension-keyboard-...`), and are chosen in
+Settings > Apps > Extensions > Keyboard theme. Without one the keyboard looks as before.
+
+* **Only data.** A theme is a JSON file of numbers, `#rrggbb` colours and fixed words (`shell-model/src/keyboard_theme.rs`). The shell makes the CSS from it
+  (`shell-model/src/osk_theme.rs`); no text of the theme's author gets into the CSS, and nothing of a theme runs. Letters need a contrast of 4.5 to 1 on
+  every kind of key, in dark and in light.
+* **There is always a keyboard.** A theme that is missing, damaged, too long or refused, a missing or damaged `extensions.json`, and the main switch of
+  Extensions being off all give the normal look. The reason goes to the shell's log.
+* **Read by the shell itself**, from `~/.config/zohara/extensions.json` and `/usr/share/zohara/extensions/<id>/` (`shell-services/src/osk_theme.rs`): when
+  the keyboard is shown, and while it shows, when the choice was written again. The program that runs extensions has no part in it.
+* **The same size.** The keyboard takes 300 pixels with every theme, so nothing changes for the windows above it.
+* **Password fields** show no press with a theme either: it is the keyboard that leaves the press out, not the look.
+* **Not the lock screen.** Its keyboard is in `zohara-lock` and has no themes.
+* `keyboard_theme.rs` is the same file in the repository `zohara-extensions`, whose workflow "Keyboard themes" shows every theme on this keyboard, types on
+  it and takes pictures, in a window without a screen.
+* A changed look (dark to light) makes the bars anew, and the keyboard went under them when it was showing. It is put up again after them now.
+* Not tested: a real touch screen, and a finger (the test uses the mouse).
 
 ## Lock screen, settings and step 1
 
