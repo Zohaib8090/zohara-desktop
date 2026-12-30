@@ -1463,6 +1463,8 @@ VM test 111 (`compositor/vm/tests/111-notifications-more.py`) is written and has
 * Emoji whose name begins with what is typed (three letters or more: `rocket`, `thumbs up`) are listed under the
   results, at most eight; pressing one copies it and closes the menu, and Enter takes the first when nothing else
   matches. `emoji = false` under `[launcher]` leaves them out.
+* `kill name` in the search box lists your own programs with those letters; a press or Enter asks them to end (they
+  may still save). The desktop's own programs are never listed. `end_programs = false` under `[launcher]` turns it off.
 * Quicklinks: `links = ["yt=https://…?q={q}"]` under `[launcher]`; typing `yt cats` lists that address first and Enter
   opens it. An address without `{q}` is opened by its word alone. Only `http` and `https` addresses are accepted.
 * When no program, settings page or sum matches, "Search DuckDuckGo for …" is offered (`web_search`: duckduckgo,
