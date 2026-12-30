@@ -566,6 +566,9 @@ pub struct LauncherConfig {
     /// The person's own words for addresses, each `word=https://…`, with `{q}` for what follows the word.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<String>,
+    /// `kill name` in the search box offers to end that program. Written only when off.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub end_programs: bool,
 }
 
 fn default_search() -> String {
