@@ -2,7 +2,7 @@
 name = "zohara-gl-probe"
 version = "0.1.0"
 edition = "2024"
-license = "AGPL-3.0-or-later"
+license = "MIT"
 
 # Test only: a dev-dependency of the compositor, never part of the program that is shipped. Its one unsafe call is
 # listed in ../UNSAFE.md, so it does not take the workspace's lints.

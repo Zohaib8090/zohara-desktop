@@ -27,9 +27,9 @@ cargo build --release -p zohara-lock
 
 ## Licence
 
-Zohara Desktop is free software under the **GNU Affero General Public License, version 3 or later** (see
-[LICENSE](LICENSE)). In short: you may use, study and change it. If you give a changed version to others, or let others
-use it over a network, you must offer them its complete source code under the same licence.
+Copyright (c) 2026 Zohaib Baig. Released under the [MIT License](LICENSE).
+
+The licenses of earlier versions (AGPL-3.0-or-later) are in [licenses/earlier](licenses/earlier).
 
 Parts adapted from [Smithay](https://github.com/Smithay/smithay) keep their MIT licence; see
 [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).

@@ -1,6 +1,6 @@
 # Dependencies (Desktop Workspace)
 
-Every external crate added to the root workspace (`Cargo.toml` / `crates/*` / `bins/*`) must be listed here with its name, version, licence (GPL-3.0-compatible), and reason.
+Every external crate added to the root workspace (`Cargo.toml` / `crates/*` / `bins/*`) must be listed here with its name, version, licence (permissive: MIT, Apache-2.0, BSD and the like), and reason.
 
 | Crate | Version | Licence | Reason |
 |---|---|---|---|
