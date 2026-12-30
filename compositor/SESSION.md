@@ -2925,9 +2925,10 @@ charger = true                  # the "Charger connected, 57%" and "On battery, 
 
 With `switch_style = "cube"` (and animations on) the overview shows every desktop as a side of a prism standing back from
 the screen (`session/cube_browse.rs`). Drag it with the mouse or a finger, scroll, or use the arrows; a click or tap on
-the front side goes there, on another side turns to it, beside it or Escape leaves. VM test 211. Not yet there, unlike
-the Plasma "Zohara Cube": the bar of desktops with "New desktop", the tray of windows, the side panel, tilting. So with
-the cube the overview does not choose single windows. Not tried on a touch screen or with two screens.
+the front side goes there, on another side turns to it, beside it or Escape leaves. The desktops stand in a strip along
+the top (a press turns the cube to one, pressed again goes there; "+" adds one) and the front desktop's windows in a tray
+along the bottom: press one to go to it, its cross closes it, drag it onto a desktop above to move it. VM test 211. Not
+yet there, unlike the Plasma "Zohara Cube": the side panel of all windows, tilting, renaming a desktop from the strip. Not tried on a touch screen or with two screens.
 
 ## The desktop cube
 
