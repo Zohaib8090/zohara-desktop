@@ -38,17 +38,19 @@ uniform float alpha;
 varying vec2 v_coords;
 uniform float angle;
 uniform float zoom;
-// the eye's distance from the middle of a cube two units wide; the face in front fills the screen at 4
-const float EYE = 4.0;
+// from the middle of the prism to the middle of a face two units wide: 1 for a cube
+uniform float depth;
 void main() {
     float s = sin(angle);
     float c = cos(angle);
     vec2 p = (v_coords * 2.0 - 1.0) * zoom;
     // the line from the eye through this point of the screen, and where it meets the face's plane
-    float towards = p.x * s + (1.0 - EYE) * c;
-    if (EYE * c <= 1.0 || towards >= 0.0) discard;
-    float t = (1.0 - EYE * c) / towards;
-    vec3 hit = vec3(p.x * t, p.y * t, EYE + (1.0 - EYE) * t);
+    // the eye stands where a face in front fills the screen
+    float eye = depth + 3.0;
+    float towards = p.x * s - 3.0 * c;
+    if (eye * c <= depth || towards >= 0.0) discard;
+    float t = (depth - eye * c) / towards;
+    vec3 hit = vec3(p.x * t, p.y * t, eye - 3.0 * t);
     vec2 on_face = vec2(hit.x * c - hit.z * s, hit.y);
     if (abs(on_face.x) > 1.0 || abs(on_face.y) > 1.0) discard;
     vec4 color = texture2D(tex, on_face * 0.5 + 0.5);
@@ -60,7 +62,7 @@ void main() {
 fn program(renderer: &mut GlesRenderer) -> Option<GlesTexProgram> {
     struct Made(Option<GlesTexProgram>);
     if renderer.egl_context().user_data().get::<Made>().is_none() {
-        let uniforms = [UniformName::new("angle", UniformType::_1f), UniformName::new("zoom", UniformType::_1f)];
+        let uniforms = [UniformName::new("angle", UniformType::_1f), UniformName::new("zoom", UniformType::_1f), UniformName::new("depth", UniformType::_1f)];
         let made = renderer
             .compile_custom_texture_shader(SHADER, &uniforms)
             .inspect_err(|e| eprintln!("zohara-session: the desktop cube cannot be drawn, the shader did not build: {e}"))
@@ -76,6 +78,7 @@ pub struct Face<R> {
     program: GlesTexProgram,
     angle: f32,
     zoom: f32,
+    depth: f32,
     size: Size<i32, Physical>,
     id: Id,
     marker: std::marker::PhantomData<R>,
@@ -121,7 +124,7 @@ impl<R: Shade + ImportAll + ImportMem> RenderElement<R> for Face<R> {
         _opaque_regions: &[Rectangle<i32, Physical>],
         _cache: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
-        let uniforms: Vec<Uniform<'static>> = vec![Uniform::new("angle", self.angle), Uniform::new("zoom", self.zoom)];
+        let uniforms: Vec<Uniform<'static>> = vec![Uniform::new("angle", self.angle), Uniform::new("zoom", self.zoom), Uniform::new("depth", self.depth)];
         R::use_program(frame, Some((self.program.clone(), uniforms)));
         let drawn = R::draw_texture(frame, &self.texture, src, dst, damage, Transform::Normal, 1.0);
         R::use_program(frame, None);
@@ -180,7 +183,7 @@ where
     let mut faces = Vec::new();
     for (which, desktop, angle) in [(0, view.from, pose.left_face), (1, view.to, pose.coming_face)] {
         match face(gles, state, screen, which, &state.windows_on_face(desktop, screen.area)) {
-            Ok(texture) => faces.push(Elements::Face(Face { texture, program: program.clone(), angle: angle as f32, zoom: pose.zoom as f32, size: screen.pixels, id: Id::new(), marker: std::marker::PhantomData })),
+            Ok(texture) => faces.push(Elements::Face(Face { texture, program: program.clone(), angle: angle as f32, zoom: pose.zoom as f32, depth: 1.0, size: screen.pixels, id: Id::new(), marker: std::marker::PhantomData })),
             Err(e) => {
                 if !SAID.swap(true, Ordering::Relaxed) {
                     eprintln!("zohara-session: desktop cube not drawn: {e}");
@@ -199,3 +202,43 @@ where
 }
 
 struct Room(Id);
+
+/// The overview's cube, front to back: the bars and notices, the front desktop's name, the sides that can be seen, and the
+/// wallpaper made darker behind them. False when it cannot be drawn: the overview is then drawn as usual.
+pub fn browse<R>(renderer: &mut R, state: &State, screen: &Screen, out: &mut Drawn<R>) -> bool
+where
+    R: Shade + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
+    let Some(browse) = state.overview.as_ref().and_then(|o| o.cube.as_ref()) else { return false };
+    let (pos, count, zoom) = (browse.pos(), browse.count, browse.zoom());
+    let depth = crate::cube::depth(count);
+    let gles = renderer.gles();
+    let Some(program) = program(gles) else { return false };
+    let mut faces = Vec::new();
+    // one picture a desktop, apart from the two of the turning cube
+    for (desktop, angle) in crate::cube::sides(pos, count) {
+        // turned away: not seen, and not worth a picture
+        if (depth + 3.0) * angle.cos() <= depth {
+            continue;
+        }
+        match face(gles, state, screen, 2 + desktop, &state.windows_on_face(desktop, screen.area)) {
+            Ok(texture) => faces.push(Elements::Face(Face { texture, program: program.clone(), angle: angle as f32, zoom: zoom as f32, depth: depth as f32, size: screen.pixels, id: Id::new(), marker: std::marker::PhantomData })),
+            Err(e) => {
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    eprintln!("zohara-session: desktop cube not drawn: {e}");
+                }
+                return false;
+            }
+        }
+    }
+    desktop::layers(renderer, state, screen, &[Layer::Overlay, Layer::Top], out);
+    crate::frame::cube_name(renderer, state, screen, &state.layout.label(crate::cube::front(pos, count)), out);
+    out.extend(faces);
+    let dim = screen.output.user_data().get_or_insert(|| Room(Id::new())).0.clone();
+    // darker the further the cube stands back
+    let shade = (0.6 * (zoom - 1.0) / (crate::cube::AWAY - 1.0)).clamp(0.0, 0.6) as f32;
+    out.push(Elements::Solid(SolidColorRenderElement::new(dim, Rectangle::from_size(screen.pixels), CommitCounter::default(), Color32F::new(0.0, 0.0, 0.0, shade), Kind::Unspecified)));
+    wallpaper::draw(renderer, state, screen, out);
+    true
+}

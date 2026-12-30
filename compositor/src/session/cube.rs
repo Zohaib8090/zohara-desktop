@@ -52,6 +52,64 @@ pub fn pose(progress: f64, right: bool) -> Pose {
     Pose { left_face: -way * p * FRAC_PI_2, coming_face: way * (1.0 - p) * FRAC_PI_2, zoom: 1.0 + BACK * (PI * p).sin() }
 }
 
+/// The overview's cube (`cube_browse.rs`): every desktop a side of a prism that is turned by hand.
+/// Fewer sides than this look flat from the front, so a prism has at least this many; the sides without a desktop of
+/// their own are filled by going round again.
+const LEAST_SIDES: usize = 6;
+/// How far back the overview's cube stands: the front side takes about three fifths of the screen.
+pub const AWAY: f64 = 1.65;
+
+/// The angle from one side to the next.
+pub fn side(count: usize) -> f64 {
+    std::f64::consts::TAU / count.max(LEAST_SIDES) as f64
+}
+
+/// From the middle of the prism to the middle of a side that is two units wide.
+pub fn depth(count: usize) -> f64 {
+    1.0 / (side(count) / 2.0).tan()
+}
+
+/// Which desktops are drawn while the prism is at `pos` (in desktops, any number), each with its angle. A desktop is
+/// taken the shortest way round, so there is one on both sides of the front one.
+pub fn sides(pos: f64, count: usize) -> Vec<(usize, f64)> {
+    let n = count.max(1) as f64;
+    (0..count.max(1))
+        .map(|d| {
+            let away = (d as f64 - pos + n / 2.0).rem_euclid(n) - n / 2.0;
+            (d, away * side(count))
+        })
+        .collect()
+}
+
+/// The desktop at the front at `pos`.
+pub fn front(pos: f64, count: usize) -> usize {
+    (pos.round().rem_euclid(count.max(1) as f64)) as usize
+}
+
+/// The place nearest to `pos` that has `desktop` at the front.
+pub fn nearest(pos: f64, desktop: usize, count: usize) -> f64 {
+    let n = count.max(1) as f64;
+    desktop as f64 + n * ((pos - desktop as f64) / n).round()
+}
+
+/// The desktop whose side is under a point of the screen, `p` from -1 to 1 across and down. The same lines as the shader
+/// in `render/cube.rs` follows.
+pub fn hit(p: (f64, f64), pos: f64, count: usize, zoom: f64) -> Option<usize> {
+    let depth = depth(count);
+    let eye = depth + 3.0;
+    let (x, y) = (p.0 * zoom, p.1 * zoom);
+    sides(pos, count).into_iter().find_map(|(desktop, angle)| {
+        let (s, c) = angle.sin_cos();
+        let towards = x * s - 3.0 * c;
+        if eye * c <= depth || towards >= 0.0 {
+            return None;
+        }
+        let t = (depth - eye * c) / towards;
+        let (hx, hy, hz) = (x * t, y * t, eye - 3.0 * t);
+        ((hx * c - hz * s).abs() <= 1.0 && hy.abs() <= 1.0).then_some(desktop)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,5 +144,28 @@ mod tests {
         assert_eq!(eased(0.4, 0.0), 0.4);
         assert_eq!(eased(0.4, 1.0), 1.0);
         assert!(eased(0.0, 0.5) > 0.5, "quick at first, slow at the end");
+    }
+
+    #[test]
+    fn the_overview_cube_has_a_side_each_way_round_the_front_one() {
+        let at: Vec<i64> = sides(0.0, 4).iter().map(|(_, a)| (a / side(4)).round() as i64).collect();
+        assert_eq!(at, [0, 1, -2, -1]);
+        assert_eq!(front(0.4, 4), 0);
+        assert_eq!(front(-0.6, 4), 3);
+        assert_eq!(front(8.0, 4), 0);
+        assert_eq!(nearest(3.9, 0, 4), 4.0);
+        assert_eq!(nearest(-0.9, 3, 4), -1.0);
+    }
+
+    #[test]
+    fn a_point_of_the_screen_finds_the_side_under_it() {
+        // the middle is the front side, at its edge the neighbours, and far out nothing
+        assert_eq!(hit((0.0, 0.0), 0.0, 4, AWAY), Some(0));
+        assert_eq!(hit((0.0, 0.0), 1.0, 4, AWAY), Some(1));
+        assert_eq!(hit((0.75, 0.0), 0.0, 4, AWAY), Some(1));
+        assert_eq!(hit((-0.75, 0.0), 0.0, 4, AWAY), Some(3));
+        assert_eq!(hit((0.0, 0.95), 0.0, 4, AWAY), None);
+        // standing close, the front side fills the screen
+        assert_eq!(hit((0.99, 0.99), 0.0, 4, 1.0), Some(0));
     }
 }
