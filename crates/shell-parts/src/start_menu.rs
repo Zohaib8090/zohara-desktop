@@ -212,6 +212,8 @@ pub fn build_start_menu(
 
     let show_recommended = cfg.recommended;
     let offer_emoji = cfg.emoji;
+    let engine = cfg.web_search.clone();
+    let links: Rc<[String]> = cfg.links.as_slice().into();
     // where the programs' start counts are kept; none when the preset says not to
     let record = cfg.rank_by_use.then(app_use::default_path).flatten();
     let on_event = match record.clone() {
@@ -233,6 +235,7 @@ pub fn build_start_menu(
         let on_close = on_close.clone();
         let refresh_slot = refresh_slot.clone();
         let record = record.clone();
+        let (engine, links) = (engine.clone(), Rc::clone(&links));
 
         Rc::new(move || {
             clear_box(&body);
@@ -242,12 +245,23 @@ pub fn build_start_menu(
             let answer = shell_model::calc::answer(query.borrow().trim());
 
             if !q.is_empty() {
-                if let Some(text) = answer {
+                if let Some(text) = &answer {
                     let row = Label::new(Some(&format!("= {text}    Enter copies it")));
                     row.set_xalign(0.0);
                     row.set_selectable(true);
                     row.add_css_class("zohara-menu-sum");
                     body.append(&row);
+                }
+                let typed = query.borrow().trim().to_owned();
+                // a word of the person's own is what they asked for: it stands first
+                let link = shell_model::links::quicklink(&links, &typed);
+                let has_link = link.is_some();
+                if let Some(link) = link {
+                    let text = match link.rest.as_str() {
+                        "" => format!("Open {}", link.word),
+                        rest => format!("{}: {rest}", link.word),
+                    };
+                    body.append(&link_row(&text, link.url, &on_event, &on_close));
                 }
                 let title = Label::new(Some("Search Results"));
                 title.set_xalign(0.0);
@@ -278,6 +292,14 @@ pub fn build_start_menu(
                     }
                 }
                 let emoji = if offer_emoji { shell_model::emoji::suggest(&q, EMOJI_MOST) } else { Vec::new() };
+                if filtered.is_empty()
+                    && pages.is_empty()
+                    && answer.is_none()
+                    && !has_link
+                    && let Some((name, url)) = shell_model::links::search(&engine, &typed)
+                {
+                    body.append(&link_row(&format!("Search {name} for “{typed}”"), url, &on_event, &on_close));
+                }
                 if !emoji.is_empty() {
                     body.append(&emoji_row(&emoji, &on_close));
                 }
@@ -376,6 +398,7 @@ pub fn build_start_menu(
         let apps_service = Rc::clone(&apps_service);
         let (on_event, on_close) = (on_event.clone(), on_close.clone());
         let record = record.clone();
+        let (engine, links) = (engine.clone(), Rc::clone(&links));
         search_entry.connect_activate(move |entry| {
             let text = entry.text().trim().to_owned();
             if let Some(answer) = shell_model::calc::answer(&text) {
@@ -385,6 +408,10 @@ pub fn build_start_menu(
                 return;
             }
             if text.is_empty() {
+                return;
+            }
+            if let Some(link) = shell_model::links::quicklink(&links, &text) {
+                open_address(&link.url, &on_event, &on_close);
                 return;
             }
             let typed = text.to_ascii_lowercase();
@@ -401,6 +428,10 @@ pub fn build_start_menu(
             {
                 // nothing else was found: Enter takes the first emoji
                 copy_and_close(first.glyph, &on_close);
+            } else if settings_pages::find(&typed).is_empty()
+                && let Some((_, url)) = shell_model::links::search(&engine, &text)
+            {
+                open_address(&url, &on_event, &on_close);
             }
         });
     }
@@ -600,6 +631,30 @@ fn settings_row(page: &'static str, on_event: &Option<PartEventCallback>, on_clo
     row.add_css_class("zohara-app-btn");
     let (on_event, on_close) = (on_event.clone(), on_close.clone());
     row.connect_clicked(move |_| open_page(page, &on_event, &on_close));
+    row
+}
+
+/// Closes the menu and asks for a web address to be opened.
+fn open_address(url: &str, on_event: &Option<PartEventCallback>, on_close: &Option<Rc<dyn Fn()>>) {
+    if let Some(close) = on_close {
+        close();
+    }
+    if let Some(cb) = on_event {
+        cb(&format!("url:{url}"));
+    }
+}
+
+/// A search result that opens a web address.
+fn link_row(label: &str, url: String, on_event: &Option<PartEventCallback>, on_close: &Option<Rc<dyn Fn()>>) -> Button {
+    let text = Label::new(Some(label));
+    text.set_xalign(0.0);
+    text.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    let row = Button::new();
+    row.set_child(Some(&text));
+    row.set_tooltip_text(Some(&url));
+    row.add_css_class("zohara-app-btn");
+    let (on_event, on_close) = (on_event.clone(), on_close.clone());
+    row.connect_clicked(move |_| open_address(&url, &on_event, &on_close));
     row
 }
 

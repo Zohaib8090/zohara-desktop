@@ -63,6 +63,8 @@ fn enter_on_a_cell_of_a_folder_or_a_letter_presses_its_button() {
         &LauncherConfig {
             rank_by_use: false,
             emoji: true,
+            web_search: "duckduckgo".into(),
+            links: Vec::new(),
             style: "grid".to_owned(),
             width: 520,
             recommended: true,
