@@ -303,6 +303,15 @@ pub enum PartSpec {
     Tray {
         #[serde(default)]
         max_visible: Option<u16>,
+        /// Icons never shown, by the name in their tip or the program's name for itself.
+        #[serde(default)]
+        hidden: Vec<String>,
+        /// Pixels between the icons; none: 2.
+        #[serde(default)]
+        spacing: Option<u16>,
+        /// The card with the other icons also opens when the pointer rests on the arrow.
+        #[serde(default)]
+        hover: bool,
     },
     QuickSettings {
         #[serde(default)]
@@ -592,7 +601,7 @@ mod drive_button_tests {
     #[test]
     fn the_sharing_sign_stands_before_the_tray_on_a_bar_that_stays() {
         let status = PartSpec::QuickSettings { compact: false };
-        let tray = PartSpec::Tray { max_visible: None };
+        let tray = PartSpec::Tray { max_visible: None, hidden: Vec::new(), spacing: None, hover: false };
         let mut hiding = bar(vec![status.clone()]);
         hiding.visibility = BarVisibility::AutoHide;
         let built = with_share_sign(&[hiding.clone(), bar(vec![PartSpec::Spacer { flex: true }, tray.clone(), status.clone()])]);
