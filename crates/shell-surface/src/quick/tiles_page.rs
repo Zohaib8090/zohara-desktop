@@ -42,14 +42,8 @@ impl QuickSettings {
                 let Some(on) = now.network.wifi_on else {
                     return false;
                 };
-                self.tile(
-                    row,
-                    "network-wireless-signal-excellent-symbolic",
-                    "Wi-Fi",
-                    on,
-                    move || system::set_wifi(!on),
-                    "Could not switch Wi-Fi",
-                );
+                // opens the Wi-Fi page, where its switch and the networks are
+                self.page_tile(row, "network-wireless-signal-excellent-symbolic", "Wi-Fi", on, Page::Network);
             }
             Tile::Bluetooth => {
                 let Some(on) = now.bluetooth else {
