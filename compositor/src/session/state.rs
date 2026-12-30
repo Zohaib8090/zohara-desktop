@@ -89,6 +89,8 @@ pub struct ClientState {
     /// The shell's keyboard connection (its standard output, `shell_proc`): the only one that may send keys (virtual
     /// keyboard, for the on-screen keyboard). Set when that connection is made, never by a program's file or name.
     pub keys: std::sync::atomic::AtomicBool,
+    /// Zohara Extensions, started by the compositor itself (`extensions`): it may send keys, and nothing more.
+    pub extensions: bool,
     /// When the program that connected was started (see `unresponsive`).
     pub born: std::sync::OnceLock<u64>,
 }
@@ -299,6 +301,8 @@ pub struct State {
     pub change_vt: Option<Box<dyn FnMut(i32)>>,
     /// Programs we started, kept until they end so that the system can forget them.
     pub children: Vec<std::process::Child>,
+    /// Zohara Extensions, while it runs.
+    pub extensions: crate::extensions::Extensions,
     /// Programs to start as soon as there is a screen to show them on.
     pub pending_run: Vec<String>,
     /// The shell the compositor starts itself (`--shell`), and its child while it runs (see `shell_proc`).
@@ -506,6 +510,7 @@ impl State {
             pointer_location: (0.0, 0.0).into(),
             change_vt: None,
             children: Vec::new(),
+            extensions: Default::default(),
             pending_run: Vec::new(),
             shell: Default::default(),
             room: Default::default(),
@@ -742,6 +747,7 @@ impl State {
     /// Takes note of the programs that have ended; without this each one stays behind as a dead entry.
     pub fn reap_children(&mut self) {
         self.children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        self.extensions.is_running();
     }
 
     /// Keeps a menu or tooltip on the screen, whether it hangs from a window or from a shell surface.

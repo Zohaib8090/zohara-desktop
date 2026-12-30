@@ -33,6 +33,7 @@ mod desktop_memory;
 mod desktops;
 #[cfg(feature = "drm")]
 mod explicit_sync;
+mod extensions;
 mod foreign;
 mod frame;
 mod frame_timing;
