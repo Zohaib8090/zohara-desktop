@@ -21,7 +21,9 @@ depends=('glibc' 'libgcc' 'libglvnd' 'libinput>=1.28' 'libxkbcommon' 'mesa' 'pam
     # screen sharing in calls and OBS
     'xdg-desktop-portal-wlr'
     # screen recording and instant replay: ffmpeg writes the file, the sounds come from the PulseAudio side of PipeWire
-    'ffmpeg' 'pipewire-pulse')
+    'ffmpeg' 'pipewire-pulse'
+    # "Copy text" on the screenshot card
+    'tesseract' 'tesseract-data-eng')
 makedepends=('cargo')
 optdepends=(
     'udisks2: USB sticks and cards on the taskbar'

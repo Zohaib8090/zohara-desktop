@@ -27,8 +27,8 @@ use crate::{SurfaceEventCallback, shot_edit};
 const TICK_MS: u32 = 250;
 
 /// The keys and labels of the buttons, on the card and in the list.
-const ACTIONS: [(&str, &str); 5] =
-    [("copy", "Copy"), ("edit", "Edit"), ("open", "Open"), ("folder", "Show in folder"), ("delete", "Delete")];
+const ACTIONS: [(&str, &str); 6] =
+    [("copy", "Copy"), ("text", "Copy text"), ("edit", "Edit"), ("open", "Open"), ("folder", "Folder"), ("delete", "Delete")];
 
 /// A recording's: there is nothing to copy or to draw on.
 const VIDEO_ACTIONS: [(&str, &str); 3] = [("open", "Open"), ("folder", "Show in folder"), ("delete", "Delete")];
@@ -402,6 +402,7 @@ impl ShotCard {
                 let same = what == "folder" || shot::unchanged(&file, &written);
                 same.then(|| match what.as_str() {
                     "copy" => shot::copy(&file),
+                    "text" => shot::read_text(&file).is_some_and(|words| !words.is_empty() && shot::copy_text(&words)),
                     "open" => shot::open(&file),
                     "folder" => shot::show_in_folder(&file, &uri),
                     "delete" => shot::trash(&file),
@@ -419,6 +420,7 @@ impl ShotCard {
                     _ if changed => "The file was moved or changed, so nothing was done with it.",
                     "delete" => "It could not be moved to the trash, so the file stays.",
                     "copy" => "The picture could not be put on the clipboard.",
+                    "text" => "No text could be read in the picture.",
                     _ if word == "recorded" => "The recording could not be opened.",
                     _ => "The picture could not be opened.",
                 };
@@ -430,6 +432,15 @@ impl ShotCard {
                     this.list(None, why, "", true);
                 }
                 return;
+            }
+            if key == "text" {
+                // nothing else shows that it worked: reading takes a moment
+                if this.shown.borrow().as_deref() == Some(path.as_path()) {
+                    let kind = this.kind.borrow().clone();
+                    this.show("Text copied", "", Some((&path, written, entry, kind)));
+                } else {
+                    this.list(None, "Text copied", "", true);
+                }
             }
             if key == "delete" {
                 // the entry goes too: its picture is in the trash
