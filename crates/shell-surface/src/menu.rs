@@ -26,6 +26,30 @@ use crate::{SurfaceEventCallback, apply_kwin_blur};
 
 type HookSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
+/// Where the menu opens and how large it is (`launcher.style`). A name not known here is the corner, as before there
+/// were others.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Style {
+    Corner,
+    /// In the middle of the screen, as in Windows 11.
+    Centred,
+    /// Over all of the screen but the bar.
+    Full,
+}
+
+impl Style {
+    fn of(name: &str) -> Self {
+        match name {
+            "centred" => Self::Centred,
+            "full" => Self::Full,
+            _ => Self::Corner,
+        }
+    }
+}
+
+/// Programs in a line of the menu that covers the screen (as many as fit, at most this).
+const FULL_COLUMNS: u16 = 10;
+
 /// Manages the Start menu layer-shell surface and coordinates open/close with bars.
 pub struct StartMenuOverlay {
     win: ApplicationWindow,
@@ -93,13 +117,21 @@ impl StartMenuOverlay {
             .and_then(|m| m.downcast::<gdk::Monitor>().ok())
             .map(|m| m.geometry());
         let mut launcher = launcher.clone();
+        let mut sizes = sizes.clone();
+        let style = Style::of(&launcher.style);
+        if style == Style::Full && let Some(screen) = &screen {
+            let side = if matches!(bar_edge, Edge::Left | Edge::Right) { bar_thickness } else { 0 };
+            launcher.width = u16::try_from(screen.width() - 48 - side).unwrap_or(u16::MAX);
+            sizes.columns = Some(FULL_COLUMNS);
+            sizes.height = u16::try_from(screen.height()).ok();
+        }
         if let Some(screen) = &screen {
             let widest = u16::try_from(screen.width() - 48).unwrap_or(u16::MAX);
             launcher.width = launcher.width.min(widest.max(320));
         }
         let handle = build_start_menu(
             &launcher,
-            sizes,
+            &sizes,
             apps_service,
             pinned,
             on_event.clone(),
@@ -137,6 +169,20 @@ impl StartMenuOverlay {
                 card.set_valign(Align::Start);
                 card.set_margin_end(bar_thickness + 8);
                 card.set_margin_top(12);
+            }
+        }
+
+        if style != Style::Corner {
+            // in the middle of the screen, beside the bar all the same
+            match bar_edge {
+                Edge::Bottom | Edge::Top => {
+                    card.set_halign(Align::Center);
+                    card.set_margin_start(0);
+                }
+                Edge::Left | Edge::Right => {
+                    card.set_valign(Align::Center);
+                    card.set_margin_top(0);
+                }
             }
         }
 
