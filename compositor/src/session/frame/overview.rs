@@ -466,6 +466,8 @@ pub struct Overview {
     /// The full-screen windows when it was opened. A window full screen at the start stays so (its picture is shown in
     /// the grid); one that goes full screen after that ends the overview.
     full: Vec<Window>,
+    /// Set when the overview shows the desktops as a cube (`cube_browse.rs`).
+    pub cube: Option<crate::cube_browse::Browse>,
 }
 
 /// A desktop's name being typed in the strip.
@@ -537,7 +539,7 @@ impl Overview {
 
     /// Whether a dragged window is still shrinking, so that frames go on being drawn.
     pub fn shrinking(&self) -> bool {
-        self.dragged().is_some() && self.shrink() < 1.0
+        self.cube.as_ref().is_some_and(|c| c.moving()) || self.dragged().is_some() && self.shrink() < 1.0
     }
 
     /// The window being dragged, when a press on it has moved.
@@ -834,6 +836,25 @@ where
     }
 }
 
+/// The screen's wallpaper `by` times its size with its corner at `corner`, when it has one.
+fn small_wallpaper<R>(renderer: &mut R, state: &State, screen: &Screen, corner: Point<f64, Logical>, by: f64, out: &mut Drawn<R>)
+where
+    R: crate::render::rounded::Shade + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
+    let (w, h) = (screen.pixels.w, screen.pixels.h);
+    let Some(picture) = state.wallpaper.on(&screen.output.name(), (w, h)) else { return };
+    let whole = Rectangle::from_size((f64::from(w), f64::from(h)).into());
+    let size = Size::<i32, Logical>::from(((f64::from(screen.area.size.w) * by).round() as i32, (f64::from(screen.area.size.h) * by).round() as i32));
+    if size.w <= 0 || size.h <= 0 {
+        return;
+    }
+    let at = corner.to_physical(Scale::from(screen.scale));
+    if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(renderer, at, picture, None, Some(whole), Some(size), Kind::Unspecified) {
+        out.push(Elements::Picture(element));
+    }
+}
+
 pub fn draw<R>(renderer: &mut R, state: &State, screen: &Screen, out: &mut Drawn<R>)
 where
     R: crate::render::rounded::Shade + ImportAll + ImportMem,
@@ -880,6 +901,10 @@ where
             let from = state.place_of(window) - view.area.loc;
             small_window(renderer, screen, window, (corner - screen.area.loc).to_f64(), from, by, out);
         }
+        // the desktop's own picture behind its windows; the plus is not a desktop
+        if real {
+            small_wallpaper(renderer, state, screen, (corner - screen.area.loc).to_f64(), by, out);
+        }
         let name = match (real, o.rename.as_ref().filter(|r| r.desktop == d)) {
             (false, _) => "+".to_owned(),
             (true, Some(r)) => format!("{}|", r.text),
@@ -911,6 +936,27 @@ where
     let shade = if state.frames.metrics.light { Color32F::new(0.93, 0.94, 0.96, 1.0) } else { Color32F::new(0.09, 0.10, 0.13, 1.0) };
     let backdrop = Rectangle::new(view.usable.loc - screen.area.loc, view.usable.size).to_physical_precise_round(Scale::from(screen.scale));
     out.push(Elements::Solid(SolidColorRenderElement::new(view.backdrop.clone(), backdrop, CommitCounter::default(), shade, Kind::Unspecified)));
+}
+
+/// The name of the desktop at the front of the overview's cube, in a small card under it.
+pub fn cube_name<R>(renderer: &mut R, state: &State, screen: &Screen, name: &str, out: &mut Drawn<R>)
+where
+    R: crate::render::rounded::Shade + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
+    let band = Band::at(state.frames.text);
+    let k = screen.scale.ceil().max(1.0) as i32;
+    let size = (220.min(screen.area.size.w), band.name + 12);
+    if size.0 <= 0 || size.1 <= 0 {
+        return;
+    }
+    let pixels = paint_strip(state.frames.pictures.font.as_ref(), name, size, (true, false, false), state.frames.metrics.light, k, band);
+    let buffer = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (size.0 * k, size.1 * k), k, Transform::Normal, None);
+    // in the room under the cube
+    let at = Point::<i32, Logical>::from(((screen.area.size.w - size.0) / 2, screen.area.size.h * 85 / 100));
+    if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(renderer, at.to_f64().to_physical(screen.scale), &buffer, None, None, None, Kind::Unspecified) {
+        out.push(Elements::Picture(e));
+    }
 }
 
 /// One window's title, frame and picture: at its place, or under the pointer while it is dragged.
@@ -1012,7 +1058,8 @@ impl State {
         log_places(&views, &tiles);
         let band = Band::at(self.frames.text);
         let full = self.space.outputs().filter_map(|o| self.fullscreen_on(o)).collect();
-        self.overview = Some(Overview { views, tiles, band, chosen: 0, since: Instant::now(), press: None, known, rename: None, pending: None, leaving: None, held: None, full });
+        let cube = self.cubes().then(|| crate::cube_browse::Browse::new(self.desktop, self.layout.count()));
+        self.overview = Some(Overview { views, tiles, band, chosen: 0, since: Instant::now(), press: None, known, rename: None, pending: None, leaving: None, held: None, full, cube });
         self.pointer_back();
     }
 
@@ -1037,6 +1084,10 @@ impl State {
     /// Leaves the overview and changes nothing but the places of its windows: they go back to where they are, and the
     /// overview ends when they have got there (`check_overview`). Without animations it ends at once.
     pub fn leave_overview(&mut self) {
+        if self.browsing_cube() {
+            self.cube_leave();
+            return;
+        }
         let duration = animation::duration();
         let Some(o) = self.overview.as_ref() else { return };
         if o.leaving.is_some() {
@@ -1230,7 +1281,7 @@ impl State {
         }
         let chosen = keep.and_then(|w| tiles.iter().position(|t| t.window == w)).unwrap_or(index.min(tiles.len().saturating_sub(1)));
         let band = Band::at(self.frames.text);
-        self.overview = Some(Overview { views, tiles, band, chosen, since: now, press: None, known, rename: old.rename, pending: old.pending, leaving: None, held: old.held, full: old.full });
+        self.overview = Some(Overview { views, tiles, band, chosen, since: now, press: None, known, rename: old.rename, pending: old.pending, leaving: None, held: old.held, full: old.full, cube: old.cube });
     }
 
     /// The keys while a desktop's name is typed: letters and Backspace change it, Return keeps it, Escape gives it up.
@@ -1296,6 +1347,10 @@ impl State {
 
     /// The keys of the open overview.
     pub fn overview_key(&mut self, key: OverviewKey) {
+        if self.browsing_cube() {
+            self.cube_key(key);
+            return;
+        }
         if self.overview.as_ref().is_some_and(|o| o.leaving.is_some()) {
             return;
         }
@@ -1353,6 +1408,12 @@ impl State {
     /// on nothing leaves it. True, always, while the overview is open.
     pub fn overview_button(&mut self, code: u32, pressed: bool) -> bool {
         let at = self.pointer_location;
+        if self.browsing_cube() {
+            if code == BTN_LEFT {
+                if pressed { self.cube_press(at) } else { self.cube_release(at) }
+            }
+            return true;
+        }
         // a press while a name is typed keeps the name and goes no further
         if pressed && self.overview.as_ref().is_some_and(|o| o.rename.is_some()) {
             self.commit_rename();
@@ -1414,6 +1475,10 @@ impl State {
 
     /// A finger put down while the overview is open: a tap goes to, closes or leaves as a click does. True when it was open.
     pub fn overview_touch(&mut self, at: Point<f64, Logical>) -> bool {
+        if self.browsing_cube() {
+            self.cube_press(at);
+            return true;
+        }
         if self.overview.as_ref().is_some_and(|o| o.rename.is_some()) {
             self.commit_rename();
             return true;
@@ -1435,6 +1500,10 @@ impl State {
 
     /// Records how far a press has moved, so that a press on a window that moves is a drag.
     pub fn overview_motion(&mut self, at: Point<f64, Logical>) {
+        if self.browsing_cube() {
+            self.cube_motion(at);
+            return;
+        }
         if self.overview.as_ref().is_some_and(|o| o.leaving.is_some()) {
             return;
         }
@@ -1449,6 +1518,7 @@ impl State {
     /// Called every round: the overview ends when the screen locks, a window is full screen, or no window and no screen
     /// it was made for is left. Windows that closed or left the desktop are taken out of it.
     pub fn check_overview(&mut self) {
+        self.cube_browse_round();
         let Some(o) = self.overview.as_ref() else { return };
         let locked = self.lock.locked;
         let full = self.space.outputs().filter_map(|out| self.fullscreen_on(out)).any(|w| !o.full.contains(&w));
