@@ -81,6 +81,7 @@ fn a_new_menu_has_the_pins_of_the_last_one_and_recommends_without_them() {
                 recommended,
                 // the record of use is the person's own file: not read or written here
                 rank_by_use: false,
+                emoji: true,
             },
             &Default::default(),
             Rc::clone(&apps),
