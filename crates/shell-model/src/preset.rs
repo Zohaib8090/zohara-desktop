@@ -557,6 +557,9 @@ pub struct LauncherConfig {
     /// Written only when off, so that a saved preset stays readable where this key is not known.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub rank_by_use: bool,
+    /// Emoji whose name starts with what is typed are offered under the search results. Written only when off.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub emoji: bool,
 }
 
 fn is_true(on: &bool) -> bool {
