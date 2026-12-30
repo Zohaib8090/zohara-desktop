@@ -20,9 +20,9 @@ fn shown_for() -> Duration {
 /// How far from the top or bottom edge it stands (clear of the bar).
 const FROM_EDGE: i32 = 80;
 
-/// How wide the line under the bar may be: a device's long name is cut with dots, the warning is shown whole (-1).
-fn detail_chars(output: Option<&str>) -> i32 {
-    if output == Some(crate::LOUD) { -1 } else { 24 }
+/// How full the bar is, out of `most` percent: the bar keeps its size, so above 100 it stands for more.
+fn share(percent: u8, most: u8) -> f64 {
+    f64::from(percent.min(most)) / f64::from(most.max(1))
 }
 
 /// The characters of room a card of words asks for: all of the text, to the same length it is cut at.
@@ -73,7 +73,8 @@ impl Osd {
              box.zohara-osd-card { background: rgba(32, 32, 40, 0.94); color: #ffffff; \
              border-radius: 12px; padding: 12px 18px; border: 1px solid rgba(255, 255, 255, 0.10); } \
              box.zohara-osd-card progressbar trough, box.zohara-osd-card progressbar progress \
-             { min-height: 6px; border-radius: 3px; }",
+             { min-height: 6px; border-radius: 3px; } \
+             box.zohara-osd-card label.loud { color: #ff6b6b; font-weight: bold; }",
         );
         if let Some(display) = gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
@@ -121,20 +122,25 @@ impl Osd {
 
     /// Shows `percent` with a named icon, and hides again after a moment.
     pub fn show(self: &Rc<Self>, icon: &str, percent: u8) {
-        self.show_with_output(icon, percent, None);
+        self.show_with_output(icon, percent, 100, None);
     }
 
     /// Shows `percent` and, when given, the name of the output it is of (a device's name, cut by the caller).
-    pub fn show_with_output(self: &Rc<Self>, icon: &str, percent: u8, output: Option<&str>) {
+    /// `most` is the end of the bar: 150 while the volume may go above 100. Above 100 the number is red.
+    pub fn show_with_output(self: &Rc<Self>, icon: &str, percent: u8, most: u8, output: Option<&str>) {
         self.icon.set_icon_name(Some(icon));
-        self.bar.set_fraction(f64::from(percent.min(100)) / 100.0);
+        self.bar.set_fraction(share(percent, most));
+        if percent > 100 {
+            self.number.add_css_class("loud");
+        } else {
+            self.number.remove_css_class("loud");
+        }
         self.number.set_ellipsize(gtk4::pango::EllipsizeMode::None);
         self.number.set_max_width_chars(-1);
         self.number.set_text(&format!("{percent}%"));
         self.number.set_width_chars(4);
         self.bar.set_visible(true);
         self.held.set(false);
-        self.detail.set_max_width_chars(detail_chars(output));
         // set as text, never as markup: the name comes from a device
         self.detail.set_text(output.unwrap_or_default());
         self.detail.set_visible(output.is_some_and(|o| !o.is_empty()));
@@ -156,6 +162,7 @@ impl Osd {
         self.number.set_text(text);
         // room for all of it: a text that may be cut asks for next to no width, and the card came out too narrow
         self.number.set_width_chars(word_room(text));
+        self.number.remove_css_class("loud");
         self.bar.set_visible(false);
         self.held.set(false);
         self.detail.set_visible(false);
@@ -216,6 +223,8 @@ impl Osd {
 
     fn appear(self: &Rc<Self>) {
         place(&self.win);
+        // as small as what is on it now: a card before it may have been wider
+        self.win.set_default_size(1, 1);
         self.win.present();
         if let Some(old) = self.hide.borrow_mut().take() {
             old.remove();
@@ -236,10 +245,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_warning_is_never_cut() {
-        assert_eq!(detail_chars(Some(crate::LOUD)), -1);
-        assert_eq!(detail_chars(Some("Built-in Audio, Speakers")), 24);
-        assert_eq!(detail_chars(None), 24);
+    fn the_bar_covers_more_when_louder_is_allowed() {
+        assert_eq!(share(50, 100), 0.5);
+        assert_eq!(share(75, 150), 0.5);
+        assert_eq!(share(150, 150), 1.0);
+        assert_eq!(share(120, 100), 1.0);
     }
 
     // one test function: GTK is used from one thread only

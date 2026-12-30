@@ -41,7 +41,7 @@ pub use osk::Keyboard;
 pub use power::PowerMenu;
 pub use quick::QuickSettings;
 pub use session_end::SessionEndCard;
-/// Said under a volume above 100%, on the card and in quick settings.
+/// Said under a volume above 100% in quick settings.
 pub const LOUD: &str = "Above 100% can damage speakers or your hearing";
 pub use shortcuts::ShortcutsPanel;
 pub use share::SharePicker;
