@@ -9,7 +9,7 @@ use gtk4::{
     ScrolledWindow, prelude::*,
 };
 use shell_parts::nm_bus;
-use shell_services::{network as nm, system::WifiNetwork};
+use shell_services::{network as nm, system, system::WifiNetwork};
 
 use super::{HotStep, Now, QuickSettings, heading, sheet::Sheet, sheet::Update, shown};
 
@@ -39,11 +39,13 @@ impl QuickSettings {
     pub(super) fn draw_network(self: &Rc<Self>, sheet: &mut Sheet, now: &Now) {
         sheet.still("head", "", || Self::head(&self.back(), "Networks"));
 
-        sheet.still("wifi", "", || heading("Wi-Fi"));
+        let state = now.network.wifi_on;
+        sheet.still("wifi", &format!("{state:?}"), || self.wifi_head(state));
         if now.network.wifi_on == Some(false) {
             sheet.still("wifi-off", "", || Label::new(Some("Wi-Fi is off")));
         } else if now.networks.is_empty() && self.asking.borrow().is_none() {
-            sheet.still("no-networks", "", || Label::new(Some("No networks found yet")));
+            let words = if self.looking.get() { "Looking for networks…" } else { "No networks found yet" };
+            sheet.still("no-networks", words, || Label::new(Some(words)));
         } else {
             sheet.live("networks", "", || self.all_networks());
         }
@@ -81,6 +83,38 @@ impl QuickSettings {
             nothing
         });
         self.note_part(sheet);
+    }
+
+    /// "Wi-Fi" and its switch; no switch on a computer without a Wi-Fi device.
+    fn wifi_head(self: &Rc<Self>, state: Option<bool>) -> GtkBox {
+        let head = GtkBox::new(Orientation::Horizontal, 8);
+        let title = heading("Wi-Fi");
+        title.set_hexpand(true);
+        head.append(&title);
+        if let Some(on) = state {
+            let switch = Button::with_label(if on { "On" } else { "Off" });
+            switch.set_widget_name("qs-wifi-switch");
+            if on {
+                switch.add_css_class("on");
+            }
+            let weak = Rc::downgrade(self);
+            switch.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.then_do(
+                        move || system::set_wifi(!on),
+                        "Could not switch Wi-Fi",
+                        // a radio just switched on has seen nothing yet
+                        move |this, ok| {
+                            if ok && !on {
+                                this.look_for_networks();
+                            }
+                        },
+                    );
+                }
+            });
+            head.append(&switch);
+        }
+        head
     }
 
     /// Every network the scan has seen, the strongest first, in a list that scrolls.
