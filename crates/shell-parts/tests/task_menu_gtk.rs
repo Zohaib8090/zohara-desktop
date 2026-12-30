@@ -64,6 +64,7 @@ fn each_kind_of_press_does_one_thing() {
         name: "Term".to_owned(),
         icon: None,
         categories: Vec::new(),
+        wm_class: None,
     }]));
     let shown: Rc<RefCell<u32>> = Rc::default();
     let menus: Rc<RefCell<u32>> = Rc::default();
