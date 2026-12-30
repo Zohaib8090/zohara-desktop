@@ -294,6 +294,12 @@ impl State {
                 if self.opacity_wheel(notches) {
                     return;
                 }
+                // the overview's cube is turned by the wheel and by two fingers
+                if self.browsing_cube() {
+                    let amount = |axis| event.amount(axis).unwrap_or_else(|| event.amount_v120(axis).unwrap_or(0.0) * 15.0 / 120.0);
+                    self.cube_scroll(amount(Axis::Vertical) + amount(Axis::Horizontal));
+                    return;
+                }
                 // a finger on a touchpad scrolls with the touchpad's speed, a wheel or a mouse with the mouse's
                 let speed = if source == AxisSource::Finger { self.config.touchpad.scroll_speed } else { self.config.mouse.scroll_speed };
                 let amount = |axis| event.amount(axis).unwrap_or_else(|| event.amount_v120(axis).unwrap_or(0.0) * 15.0 / 120.0);
@@ -339,6 +345,10 @@ impl State {
                     self.pick_move(location, Some(event.slot()));
                     return;
                 }
+                if self.browsing_cube() {
+                    self.cube_motion(location);
+                    return;
+                }
                 let under = self.surface_under(location);
                 let touch = self.seat.get_touch().unwrap();
                 if let Some(icon) = self.drag_icon.as_mut().filter(|i| i.finger == Some(event.slot())) {
@@ -357,6 +367,10 @@ impl State {
             InputEvent::TouchUp { event } => {
                 if self.edge_touch_up(event.slot()) {
                     return;
+                }
+                // a finger lifted from the overview's cube: where it last was is where it lifts
+                if self.browsing_cube() {
+                    self.cube_lift();
                 }
                 // after the edge's: a tap held back there has only now been given to its program
                 if self.touch_hold.lifted(event.slot()) {
@@ -1229,6 +1243,10 @@ impl State {
             }
             Action::Run => {
                 self.spawn("exec zohara-shell --run");
+            }
+            // it pastes what was said through ydotool, whose service is started here if nothing did
+            Action::VoiceTyping => {
+                self.spawn("systemctl --user start ydotool.service >/dev/null 2>&1; exec zohara-settings --dictate");
             }
             Action::DesktopLeft => self.switch_desktop_towards(desktops::beside(self.desktop, true, self.layout.count()), Some(false)),
             Action::DesktopRight => self.switch_desktop_towards(desktops::beside(self.desktop, false, self.layout.count()), Some(true)),
