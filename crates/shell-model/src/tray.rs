@@ -64,6 +64,18 @@ pub fn admit(kept: &[(&str, bool)], caller: &str) -> Admit {
     }
 }
 
+/// The space between icons when the preset sets none, and the most it can set.
+pub const DEFAULT_SPACING: i32 = 2;
+pub const MOST_SPACING: u16 = 32;
+
+/// Whether the person has hidden an item: one of `hidden` is the program's name for itself, its title or the first line
+/// of its tip. Capitals and spaces at the ends make no difference.
+pub fn is_hidden(hidden: &[String], names: [&str; 3]) -> bool {
+    hidden.iter().map(|h| h.trim().to_lowercase()).filter(|h| !h.is_empty()).any(|h| {
+        names.iter().any(|name| name.lines().next().is_some_and(|line| line.trim().to_lowercase() == h))
+    })
+}
+
 /// Splits the items into those on the bar and those behind the arrow, each list in the items' own order. One that needs
 /// attention is on the bar, whatever the number; active ones fill what is left of it; passive ones are behind the arrow.
 pub fn split(statuses: &[Status], on_bar: usize) -> (Vec<usize>, Vec<usize>) {
@@ -267,5 +279,15 @@ mod tests {
         assert_eq!(menu_label("_Quit"), "Quit");
         assert_eq!(menu_label("a__b\nc"), "a_b c");
         assert_eq!(plain(&"x".repeat(500)).len(), MOST_TEXT);
+    }
+
+    #[test]
+    fn an_item_is_hidden_by_any_of_its_names() {
+        let hidden = vec![" Discord ".to_owned(), "network".to_owned(), String::new()];
+        assert!(is_hidden(&hidden, ["discord", "", ""]));
+        assert!(is_hidden(&hidden, ["nm-applet", "Network", ""]));
+        assert!(is_hidden(&hidden, ["x", "", "Network\nConnected"]));
+        assert!(!is_hidden(&hidden, ["discord-canary", "", ""]));
+        assert!(!is_hidden(&[String::new()], ["", "", ""]));
     }
 }

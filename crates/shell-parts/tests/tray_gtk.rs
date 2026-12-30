@@ -85,10 +85,17 @@ fn the_tray_shows_splits_and_drives_a_programs_icons() {
         on_event: Some(Rc::new(move |e: &str| keep.borrow_mut().push(e.to_owned()))),
         ..Default::default()
     };
-    let part = build_part_with_context(&PartSpec::Tray { max_visible: None }, &ctx);
+    let part = build_part_with_context(&PartSpec::Tray { max_visible: None, hidden: Vec::new(), spacing: None, hover: false }, &ctx);
     let window = gtk4::Window::new();
     window.set_child(Some(&part));
     window.present();
+
+    // a second tray, with one icon hidden by the person
+    let hides = PartSpec::Tray { max_visible: Some(8), hidden: vec!["pretend 0".into()], spacing: Some(10), hover: true };
+    let other = build_part_with_context(&hides, &PartContext::default());
+    let beside = gtk4::Window::new();
+    beside.set_child(Some(&other));
+    beside.present();
 
     let last = |prefix: &str| told.borrow().iter().rev().find(|e| e.starts_with(prefix)).cloned().unwrap_or_default();
     let said = || std::fs::read_to_string(&out).unwrap_or_default();
@@ -105,6 +112,14 @@ fn the_tray_shows_splits_and_drives_a_programs_icons() {
         told.borrow(),
         said()
     );
+    let tips = |root: &gtk4::Widget| {
+        let mut found = Vec::new();
+        all(root, "zohara-tray-item", &mut found);
+        found.iter().filter_map(|w| w.tooltip_text()).map(|t| t.to_string()).collect::<Vec<_>>()
+    };
+    assert!(wait(|| tips(&other).len() == 5), "all but the hidden one: {:?}", tips(&other));
+    assert!(!tips(&other).iter().any(|t| t == "Pretend 0"), "the hidden one is nowhere");
+
     // the order is the order they registered in, which is not promised: take the titles as they fell
     let behind = last("tray:behind:")["tray:behind:".len()..].to_owned();
     let hidden: usize = behind.split(',').next().unwrap()[1..].parse().unwrap();

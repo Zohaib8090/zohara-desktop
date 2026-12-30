@@ -1,18 +1,20 @@
 //! The system tray on the bar: the programs' status icons (`StatusNotifierItem`). Icons beyond the preset's number
 //! (`max_visible`, 4) and the passive ones are behind a small arrow, which opens a card with them; one that needs
 //! attention stands on the bar while it does. A left click activates, a middle click is the second action, and a right
-//! click opens the program's menu. The bus side is `tray_bus`.
+//! click opens the program's menu. The preset can also name icons that are never shown (`hidden`), set the space between
+//! them (`spacing`) and have the card open when the pointer rests on the arrow (`hover`). The bus side is `tray_bus`.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, Expander, GestureClick, Image, Label, Orientation, Popover, ScrolledWindow, Separator,
+    Align, Box as GtkBox, Button, Expander, EventControllerMotion, GestureClick, Image, Label, Orientation, Popover, ScrolledWindow, Separator,
     Widget, gdk, gio, glib,
 };
 use shell_model::tray::{
-    DEFAULT_ON_BAR, MOST_ICON_FILE, Status, argb_to_rgba, best_size, png_size, split, theme_file,
+    DEFAULT_ON_BAR, DEFAULT_SPACING, MOST_ICON_FILE, MOST_SPACING, Status, argb_to_rgba, best_size, is_hidden,
+    png_size, split, theme_file,
 };
 
 use crate::{PartContext, PartOnEvent};
@@ -42,15 +44,23 @@ struct Part {
     /// the item whose menu was opened last
     open: RefCell<Option<String>>,
     on_bar: usize,
+    hidden: Vec<String>,
     size: i32,
     emit: PartOnEvent,
     said: RefCell<(String, String)>,
 }
 
-pub fn build(max_visible: Option<u16>, ctx: &PartContext) -> Widget {
-    let outer = GtkBox::new(ctx.direction(), 2);
+pub fn build(
+    max_visible: Option<u16>,
+    hidden: &[String],
+    spacing: Option<u16>,
+    hover: bool,
+    ctx: &PartContext,
+) -> Widget {
+    let spacing = spacing.map_or(DEFAULT_SPACING, |s| i32::from(s.min(MOST_SPACING)));
+    let outer = GtkBox::new(ctx.direction(), spacing);
     outer.add_css_class("zohara-tray");
-    let icons = GtkBox::new(ctx.direction(), 2);
+    let icons = GtkBox::new(ctx.direction(), spacing);
     let arrow = Button::from_icon_name(if ctx.vertical { "pan-end-symbolic" } else { "pan-up-symbolic" });
     arrow.add_css_class("zohara-tray-arrow");
     arrow.set_tooltip_text(Some("More tray icons"));
@@ -59,7 +69,7 @@ pub fn build(max_visible: Option<u16>, ctx: &PartContext) -> Widget {
     outer.append(&icons);
 
     let card = popover(&outer);
-    let held = GtkBox::new(Orientation::Horizontal, 4);
+    let held = GtkBox::new(Orientation::Horizontal, spacing.max(4));
     card.set_child(Some(&held));
     let menu = popover(&outer);
     outer.set_visible(false);
@@ -76,14 +86,15 @@ pub fn build(max_visible: Option<u16>, ctx: &PartContext) -> Widget {
         asked: Cell::new(0),
         open: RefCell::default(),
         on_bar: max_visible.map_or(DEFAULT_ON_BAR, usize::from),
+        hidden: hidden.to_vec(),
         size: ctx.icon("tray", 20),
         emit: ctx.on_event.clone(),
         said: RefCell::default(),
     });
     {
         let (card, emit) = (part.card.downgrade(), part.emit.clone());
-        part.arrow.connect_clicked(move |arrow| {
-            if let Some(card) = card.upgrade() {
+        let open: Rc<dyn Fn(&Button)> = Rc::new(move |arrow: &Button| {
+            if let Some(card) = card.upgrade().filter(|card| !card.is_visible()) {
                 point_at(&card, arrow);
                 card.popup();
                 if let Some(emit) = &emit {
@@ -91,6 +102,10 @@ pub fn build(max_visible: Option<u16>, ctx: &PartContext) -> Widget {
                 }
             }
         });
+        if hover {
+            rest_on(&part.arrow, Rc::clone(&open));
+        }
+        part.arrow.connect_clicked(move |arrow| open(arrow));
     }
     show(&part);
     // told of changes, not woken to look for them
@@ -115,6 +130,24 @@ pub fn build(max_visible: Option<u16>, ctx: &PartContext) -> Widget {
         part.menu.unparent();
     });
     outer.upcast()
+}
+
+/// Calls `then` once the pointer has stayed on the arrow for a moment; leaving first calls nothing.
+fn rest_on(arrow: &Button, then: Rc<dyn Fn(&Button)>) {
+    let motion = EventControllerMotion::new();
+    let visit = Rc::new(Cell::new(0u64));
+    let (weak, now) = (arrow.downgrade(), Rc::clone(&visit));
+    motion.connect_enter(move |_, _, _| {
+        now.set(now.get() + 1);
+        let (weak, now, then, this) = (weak.clone(), Rc::clone(&now), Rc::clone(&then), now.get());
+        glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+            if let Some(arrow) = weak.upgrade().filter(|_| now.get() == this) {
+                then(&arrow);
+            }
+        });
+    });
+    motion.connect_leave(move |_| visit.set(visit.get() + 1));
+    arrow.add_controller(motion);
 }
 
 /// A menu still being asked for is not opened any more.
@@ -165,7 +198,8 @@ fn point_at(popover: &Popover, at: &impl IsA<Widget>) {
 /// Brings the buttons up to date when the items have changed.
 fn show(part: &Rc<Part>) {
     let Some(outer) = part.outer.upgrade() else { return };
-    let items = part.tray.items();
+    let mut items = part.tray.items();
+    items.retain(|(_, p)| !is_hidden(&part.hidden, [&p.id, &p.title, &p.tooltip]));
     // the menu of a program that left goes with it
     let gone = part.open.borrow().as_ref().is_some_and(|open| !items.iter().any(|(key, _)| key == open));
     if gone {
