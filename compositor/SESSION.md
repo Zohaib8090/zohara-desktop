@@ -2929,3 +2929,9 @@ arrow). VM test 204.
 
 `[taskbar] indicator` is `pill` (the usual), `dot`, `line` or `none`. In the card of window pictures the window in use has
 an outline in the accent colour. VM test 205.
+
+## Sign out ends the desktop from inside
+
+Sign out sends `session-end` to the compositor, which stops; the start script ends and the sign-in screen comes back.
+`loginctl terminate-session` (used until 2026-12-30) also killed the sign-in program's helper and left a black screen
+with a blinking cursor. It is still used outside Zohara. `vm/package-test.sh` presses Sign out for real.
