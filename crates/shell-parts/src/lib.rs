@@ -636,7 +636,9 @@ fn room_beside(part: &Widget, vertical: bool) -> Option<i32> {
     while let Some(c) = child {
         // a popover hung on the bar (its menu) takes no room on it
         if c != *part && c.is_visible() && !c.is::<gtk4::Popover>() {
-            used += c.measure(orientation, -1).1;
+            // the space that keeps the programs in the middle gives way to them
+            let centring = if c.has_css_class(CENTRING) { c.margin_start() + c.margin_top() } else { 0 };
+            used += c.measure(orientation, -1).1 - centring;
             others += 1;
         }
         child = c.next_sibling();
@@ -644,6 +646,9 @@ fn room_beside(part: &Widget, vertical: bool) -> Option<i32> {
     let spacing = bar.downcast_ref::<GtkBox>().map_or(0, |b| b.spacing());
     Some(total - used - spacing * others)
 }
+
+/// The mark on the space before the middle of a bar.
+pub const CENTRING: &str = "zohara-centring";
 
 /// Whether a widget stands in a box.
 fn in_box(w: &Widget, target: &GtkBox) -> bool {
@@ -826,7 +831,7 @@ fn tell_marks(ctx: &PartContext, told: Vec<String>) {
 
 /// What the task list was last made from: the windows (id, title, app id, whether in use), the room there was for them,
 /// the marks, the programs started here that wait for a window, and the pins changed since.
-type Made = (Vec<(String, String, String, bool)>, Option<i32>, TaskMarks, Vec<String>, Vec<(String, bool)>, (TaskLabels, shell_model::choices::Indicator));
+type Made = (Vec<(String, String, String, bool)>, Option<i32>, TaskMarks, Vec<String>, Vec<(String, bool)>, (TaskLabels, shell_model::choices::Indicator, bool));
 
 /// `group`: the windows of one program may share a button when the bar is too full (the preset's `group`).
 fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails: bool) -> Widget {
@@ -889,7 +894,7 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
             marks.clone(),
             waiting.iter().map(|p| p.app.clone()).collect(),
             changes.clone(),
-            (labels, choices::get().taskbar.indicator),
+            (labels, choices::get().taskbar.indicator, choices::get().taskbar.icons),
         );
         if last.borrow().as_ref() == Some(&made) {
             // the same buttons, which may have been laid out or moved since
@@ -997,6 +1002,10 @@ fn build_task_list(ctx: &PartContext, group: bool, pinned: &[String], thumbnails
                     name.set_text(&words);
                 }
                 name.set_visible(labels != TaskLabels::None);
+            }
+            if let Some(picture) = task.content.first_child() {
+                // without words, or on a bar at the side, the picture is all there is
+                picture.set_visible(vertical || labels == TaskLabels::None || choices::get().taskbar.icons);
             }
             if task.shown.0 != title {
                 task.button.set_tooltip_text(Some(&title));
