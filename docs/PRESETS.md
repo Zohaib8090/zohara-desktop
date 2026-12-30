@@ -88,6 +88,8 @@ width = 720                   # 320 .. 1600
 recommended = true            # false: no Recommended row
 rank_by_use = true            # the default: programs started often come first in search and "Recommended"; false records nothing
 emoji = true                  # the default: emoji matching what is typed are offered under the results
+web_search = "duckduckgo"     # offered when nothing matches: duckduckgo (default), google, bing, brave, startpage, off
+links = ["yt=https://www.youtube.com/results?search_query={q}"]   # your own words; web addresses only
 ```
 
 ## Sizes: every part on its own
