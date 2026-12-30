@@ -73,6 +73,8 @@ pub trait SessionIntegration: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppEntry {
     pub id: AppId,
+    /// The entry's `StartupWMClass`: what its windows call themselves when that is not the id.
+    pub wm_class: Option<String>,
     pub name: String,
     pub icon: Option<String>,
     pub categories: Vec<String>,

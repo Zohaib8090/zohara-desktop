@@ -741,6 +741,7 @@ mod tests {
             name: "Firefox".into(),
             icon: None,
             categories: vec!["Network".into()],
+            wm_class: None,
         }]);
         assert_eq!(apps.list_apps().len(), 1);
         apps.launch(&AppId::from("firefox")).unwrap();
