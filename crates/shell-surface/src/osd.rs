@@ -25,6 +25,11 @@ fn detail_chars(output: Option<&str>) -> i32 {
     if output == Some(crate::LOUD) { -1 } else { 24 }
 }
 
+/// The characters of room a card of words asks for: all of the text, to the same length it is cut at.
+fn word_room(text: &str) -> i32 {
+    i32::try_from(text.chars().count().min(48)).unwrap_or(48)
+}
+
 /// Puts the card where the person wants it: at an edge, or without one in the middle.
 fn place(win: &ApplicationWindow) {
     let wanted = shell_parts::choices::get().osd.place;
@@ -149,7 +154,8 @@ impl Osd {
         self.number.set_max_width_chars(48);
         self.icon.set_icon_name(Some(icon));
         self.number.set_text(text);
-        self.number.set_width_chars(-1);
+        // room for all of it: a text that may be cut asks for next to no width, and the card came out too narrow
+        self.number.set_width_chars(word_room(text));
         self.bar.set_visible(false);
         self.held.set(false);
         self.detail.set_visible(false);

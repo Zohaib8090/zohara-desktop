@@ -122,13 +122,14 @@ struct Now {
 fn read(page: Page, reveal: bool) -> Now {
     let read = Instant::now();
     let network = system::network();
-    let networks = if network.wifi_on == Some(true) {
+    // read for the network page only: the main page names no network
+    let networks = if page == Page::Network && network.wifi_on == Some(true) {
         system::wifi_list()
     } else {
         Vec::new()
     };
     // asked for on the network page, and when a network is in use: that may be the hotspot itself
-    let hotspot = if page == Page::Network || networks.iter().any(|n| n.in_use) {
+    let hotspot = if page == Page::Network {
         nm::hotspot()
     } else {
         None
@@ -347,6 +348,8 @@ fn css(look: &LookConfig) -> String {
            border-radius: 12px; padding: 14px; border: 1px solid rgba(127, 127, 127, 0.30); }} \
          box.zohara-quick-card button {{ background: rgba(127, 127, 127, 0.16); color: inherit; \
            border-color: transparent; box-shadow: none; border-radius: 8px; }} \
+         box.zohara-quick-card button.tile {{ padding-left: 2px; padding-right: 2px; }} \
+         box.zohara-quick-card button.tile label {{ font-size: 0.85em; }} \
          box.zohara-quick-card button:hover {{ background: rgba(127, 127, 127, 0.32); }} \
          box.zohara-quick-card button.on {{ background: {accent}; color: #ffffff; }} \
          box.zohara-quick-card passwordentry {{ background: rgba(127, 127, 127, 0.16); color: inherit; }}",
@@ -515,25 +518,7 @@ impl QuickSettings {
         self.win.present();
         self.event("quick:opened");
         self.refresh();
-        // a new look for networks takes seconds: what was seen last is shown at once, and then what is there now. Just
-        // after start or sleep nothing was seen at all, so it goes on looking for a while.
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let _ = gio::spawn_blocking(system::scan_wifi).await;
-            for wait in [3, 4, 6] {
-                glib::timeout_future(std::time::Duration::from_secs(wait)).await;
-                let Some(this) = weak.upgrade() else {
-                    return;
-                };
-                if !this.win.is_visible() {
-                    return;
-                }
-                this.refresh();
-                if !this.looking.get() {
-                    return;
-                }
-            }
-        });
+        self.look_for_networks();
         // the media card's position moves on its own while the panel is open
         let session = self.session.get() + 1;
         self.session.set(session);
@@ -603,6 +588,28 @@ impl QuickSettings {
                         this.show_playing(track);
                     }
                     _ => {}
+                }
+            }
+        });
+    }
+
+    /// A new look for networks takes seconds: what was seen last is shown at once, and then what is there now. Just
+    /// after start or sleep nothing was seen at all, so the Wi-Fi page goes on looking for a while.
+    fn look_for_networks(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let _ = gio::spawn_blocking(system::scan_wifi).await;
+            for wait in [3, 4, 6] {
+                glib::timeout_future(std::time::Duration::from_secs(wait)).await;
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                if !this.win.is_visible() || this.page.get() != Page::Network {
+                    return;
+                }
+                this.refresh();
+                if !this.looking.get() {
+                    return;
                 }
             }
         });
@@ -803,8 +810,11 @@ impl QuickSettings {
             }
             return;
         }
-        self.looking
-            .set(now.network.wifi_on == Some(true) && now.networks.is_empty());
+        self.looking.set(
+            self.page.get() == Page::Network
+                && now.network.wifi_on == Some(true)
+                && now.networks.is_empty(),
+        );
         let mut sheet = self.sheet(Some(now));
         match self.page.get() {
             Page::Main => self.draw_main(&mut sheet, now),
@@ -898,12 +908,6 @@ impl QuickSettings {
         if let Some(words) = now.connectivity {
             sheet.still("connectivity", words, || Label::new(Some(words)));
         }
-        // the network a password is typed for keeps the list up, also when the last scan did not see it
-        if !now.networks.is_empty() || self.asking.borrow().is_some() {
-            sheet.live("networks", "", || self.network_list());
-        } else if self.looking.get() {
-            sheet.still("looking", "", || Label::new(Some("Looking for networks…")));
-        }
         self.note_part(sheet);
         // who uses the microphone, the camera or the screen now, by name, while one does
         let lines = now.privacy.lines().join("\n");
@@ -964,6 +968,7 @@ impl QuickSettings {
                         system::set_brightness(percent);
                     }
                 });
+                level.scale.set_widget_name("qs-brightness");
                 let row = level.row.clone();
                 let update: sheet::Update = Box::new(move |now: &Now| {
                     if let Some(percent) = now.brightness.or(now.dim) {
@@ -1005,6 +1010,7 @@ impl QuickSettings {
     /// The volume: its mute button, its slider and the chevron to the sound page.
     fn volume_row(self: &Rc<Self>, most: u8) -> (gtk4::Widget, sheet::Update) {
         let mute = Button::new();
+        mute.set_widget_name("qs-mute");
         let weak = Rc::downgrade(self);
         mute.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
@@ -1016,6 +1022,7 @@ impl QuickSettings {
         let level = level_slider(&mute, 0.0, span, |percent| {
             system::set_volume(SINK, percent as u8);
         });
+        level.scale.set_widget_name("qs-volume");
         // a chevron opens the page of programs and outputs
         let more = Button::from_icon_name("go-next-symbolic");
         more.set_tooltip_text(Some("Programs and outputs"));
@@ -1248,6 +1255,9 @@ impl QuickSettings {
         self.forget_choices();
         self.page.set(to);
         self.refresh();
+        if to == Page::Network {
+            self.look_for_networks();
+        }
     }
 
     /// The button that goes back to the main page.
@@ -1285,7 +1295,7 @@ impl QuickSettings {
         set: fn(&str) -> bool,
         failed: &'static str,
     ) {
-        for out in list {
+        for (place, out) in list.iter().enumerate() {
             let key = format!("{:?}", (&out.name, out.in_use));
             sheet.still(&format!("{kind}-{}", out.id), &key, || {
                 let label = Label::new(Some(&out.name));
@@ -1293,6 +1303,7 @@ impl QuickSettings {
                 label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 let button = Button::new();
                 button.set_child(Some(&label));
+                button.set_widget_name(&format!("qs-{kind}-{place}"));
                 if out.in_use {
                     button.add_css_class("on");
                 }
@@ -1924,30 +1935,6 @@ impl QuickSettings {
         self.draw_pairing();
     }
 
-    /// The networks of the main page, strongest first, in a list that scrolls.
-    fn network_list(self: &Rc<Self>) -> (gtk4::Widget, sheet::Update) {
-        let list = GtkBox::new(Orientation::Vertical, 4);
-        let scroll = ScrolledWindow::new();
-        scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
-        scroll.set_propagate_natural_height(true);
-        scroll.set_max_content_height(220);
-        scroll.set_child(Some(&list));
-        let weak = Rc::downgrade(self);
-        let rows = RefCell::new(Vec::new());
-        let held = scroll.clone();
-        let update: sheet::Update = Box::new(move |now: &Now| {
-            let Some(this) = weak.upgrade() else { return };
-            let networks = this.listed(&now.networks, 20);
-            held.set_min_content_height((networks.len().min(5) * 40) as i32);
-            let mut sheet = Sheet::new(list.clone(), rows.take(), Some(now));
-            for (place, net) in networks.iter().enumerate() {
-                this.network_part(&mut sheet, place, net);
-            }
-            *rows.borrow_mut() = sheet.finish().0;
-        });
-        (scroll.upcast(), update)
-    }
-
     /// The first `most` networks of a scan, and the one a password is typed for, whether the scan saw it or not.
     fn listed(&self, networks: &[WifiNetwork], most: usize) -> Vec<WifiNetwork> {
         let mut list: Vec<WifiNetwork> = networks.iter().take(most).cloned().collect();
@@ -2066,6 +2053,7 @@ fn tile_button(icon: &str, name: &str, on: bool) -> Button {
     content.append(&label);
     let button = Button::new();
     button.set_child(Some(&content));
+    button.add_css_class("tile");
     if on {
         button.add_css_class("on");
     }
