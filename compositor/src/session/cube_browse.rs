@@ -33,6 +33,8 @@ struct Press {
 #[derive(Debug, Clone)]
 pub struct Browse {
     pub count: usize,
+    /// The desktop whose windows are in the tray.
+    pub tray: usize,
     glide_from: f64,
     glide_to: f64,
     glide_since: Instant,
@@ -55,7 +57,7 @@ impl Browse {
     pub fn new(desktop: usize, count: usize) -> Self {
         let now = Instant::now();
         let at = desktop as f64;
-        Self { count, glide_from: at, glide_to: at, glide_since: now, opened: now, leaving: None, press: None, scrolled: 0.0 }
+        Self { count, tray: desktop, glide_from: at, glide_to: at, glide_since: now, opened: now, leaving: None, press: None, scrolled: 0.0 }
     }
 
     fn part(since: Instant) -> f64 {
@@ -77,9 +79,19 @@ impl Browse {
         1.0 + (cube::AWAY - 1.0) * out
     }
 
+    /// Coming forward to a desktop.
+    pub fn going(&self) -> bool {
+        self.leaving.is_some()
+    }
+
     /// Whether it must be drawn again and again.
     pub fn moving(&self) -> bool {
         self.leaving.is_some() || self.press.is_some() || Self::part(self.opened) < 1.0 || Self::part(self.glide_since) < 1.0
+    }
+
+    /// The desktop the prism is turned, or turning, to.
+    pub fn front(&self) -> usize {
+        cube::front(self.glide_to, self.count)
     }
 
     fn turn_to(&mut self, to: f64) {
@@ -123,6 +135,18 @@ impl State {
         }
     }
 
+    /// A desktop picked in the strip: the cube turns to it, and picked again it goes there.
+    pub fn cube_tap(&mut self, desktop: usize) {
+        let Some(browse) = self.browse().filter(|b| b.leaving.is_none()) else { return };
+        if desktop == browse.front() {
+            self.cube_go(desktop);
+        } else {
+            let pos = browse.pos();
+            browse.turn_to(cube::nearest(pos, desktop, browse.count));
+            eprintln!("overview: cube turned to desktop {desktop}");
+        }
+    }
+
     /// Leaves to the desktop that was shown when it was opened.
     pub fn cube_leave(&mut self) {
         let here = self.desktop;
@@ -131,6 +155,13 @@ impl State {
 
     /// Every round: the cube that came forward is gone, and its desktop is shown as it stands (no second turn).
     pub fn cube_browse_round(&mut self) {
+        let count = self.layout.count();
+        if let Some(browse) = self.browse().filter(|b| b.count != count) {
+            browse.count = count;
+            let front = browse.glide_to.rem_euclid(count as f64).round();
+            browse.glide_from = front;
+            browse.glide_to = front;
+        }
         let Some((since, desktop)) = self.browse().and_then(|b| b.leaving) else { return };
         if since.elapsed() < length() {
             return;
