@@ -203,7 +203,7 @@ tested.
 ## Taskbar corner
 
 The status button (`quick-settings` part) shows network, sound and battery; a click opens quick settings: Wi-Fi with the
-list of networks and their passwords, Bluetooth, power mode, do not disturb, the sound output, volume, screen light, and a
+Wi-Fi page (networks and passwords), Bluetooth, power mode, do not disturb, the sound output, volume, screen light, and a
 second row with two tiles:
 
 * **Night light**: the same state as Super+N. The shell asks the compositor over `$XDG_RUNTIME_DIR/zohara-control-$WAYLAND_DISPLAY`
@@ -2029,6 +2029,8 @@ so none of its checks is known to pass.
   saver and Text size start hidden, so no tile of the default panel moves and tests 43, 86 and 100 keep their places.
 * **Edit page**: each tile has a tick to show it, a row that can be dragged onto another row, and Up and Down buttons. On a
   focused row, Alt+Up and Alt+Down move it. Back returns to the main panel.
+* **Main page** (2026-12-30): names no Wi-Fi network. The Wi-Fi tile opens the Network page, as the Bluetooth tile opens
+  its page; Wi-Fi is switched on and off by the button beside its heading there.
 * **Network page**: every Wi-Fi network the scan has seen (strength, lock). The one in use has Disconnect and Forget; Forget
   asks first. Both find the saved connections by the network they join and act on them by UUID (a connection's name need
   not be the network's, and a VPN may have the same name). A row for another network joins it (the same password question as
@@ -2918,6 +2920,14 @@ charger = true                  # the "Charger connected, 57%" and "On battery, 
   says (NetworkManager's last check; no new check is made).
 - The battery charge limit of the plan is NOT built: it needs a root helper and a separate security review.
 - VM test `compositor/vm/tests/153-quick-details.py`: passes in the VM (2026-12-26). Not tested: real speakers, real radios.
+
+## The cube in the overview
+
+With `switch_style = "cube"` (and animations on) the overview shows every desktop as a side of a prism standing back from
+the screen (`session/cube_browse.rs`). Drag it with the mouse or a finger, scroll, or use the arrows; a click or tap on
+the front side goes there, on another side turns to it, beside it or Escape leaves. VM test 211. Not yet there, unlike
+the Plasma "Zohara Cube": the bar of desktops with "New desktop", the tray of windows, the side panel, tilting. So with
+the cube the overview does not choose single windows. Not tried on a touch screen or with two screens.
 
 ## The desktop cube
 
