@@ -2977,6 +2977,16 @@ shows it as a face; bars and notices stay flat in front. A turn takes twice as l
 dragged to another desktop, it is as before. Not tested: two screens, a full-screen window, a real graphics card.
 
 
+## The cube's overview: side panel and tilt
+
+With the cube the overview has a panel down the left (`frame/side_panel.rs`, `[desktops] cube_side_panel`, on as usual):
+"N open windows", then every desktop with its windows. A click or tap on a window goes to it; a window dragged onto
+another desktop's part or onto a desktop of the strip moves there (a finger that goes up or down scrolls instead). The
+wheel over the panel scrolls it and does not turn the cube. The strip, tray and cube stand beside it. The cube is seen
+from 25 degrees above; dragging up and down tips it from 0 to 45 degrees (`cube::camera`, the same lines in the shader of
+`render/cube.rs`). VM test 216. Left out from the KDE effect: pictures of the windows in the panel, hover, the panel's
+slide-in, parallax.
+
 ## The overview's desktops and the taskbar's card
 
 The overview shows the desktops down the left, the windows beside them (`[desktops] overview_strip = "side"`, the
