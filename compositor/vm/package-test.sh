@@ -32,6 +32,7 @@ for _ in range(4): drive.key('shift', 'tab')
 drive.key('ret'); drive.nap(1); drive.key('tab'); drive.key('ret')
 " ; sleep 15; shot 150c-signed-out
 out=$($V ssh 'pgrep -a -x zohara-session; pgrep -a -f sddm-greeter | head -1; journalctl -b -u sddm --no-pager | tail -3'); case "$out" in *"zohara-session --drm"*) r=1 ;; *sddm-greeter*) r=0 ;; *) r=1 ;; esac; check $r "Sign out brings the sign-in screen back" "$out"
+case "$out" in *themes/zohara*) r=0 ;; *) r=1 ;; esac; check $r "and it is Zohara's own" "$out"
 # a session that cannot start must not leave a black screen: Plasma comes up instead
 $V ssh 'sudo cp /usr/bin/zohara-session /tmp/zohara-session.real; sudo rm /usr/bin/zohara-session; printf "#!/bin/sh\nexit 1\n" | sudo tee /usr/bin/zohara-session >/dev/null; sudo chmod 755 /usr/bin/zohara-session'
 login zohara; $V ssh 'for i in $(seq 60); do pgrep -x plasmashell >/dev/null && break; sleep 1; done; sleep 5'; shot 150b-fallback
