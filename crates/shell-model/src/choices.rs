@@ -76,6 +76,12 @@ pub struct TaskbarConfig {
     /// The start button and the programs stand in the middle of the bar. Written only when on.
     #[serde(skip_serializing_if = "is_false")]
     pub centred: bool,
+    /// The button that shows every desktop (the overview). Written only when off.
+    #[serde(skip_serializing_if = "is_true")]
+    pub task_view: bool,
+    /// The buttons with the desktops' numbers. Written only when off.
+    #[serde(skip_serializing_if = "is_true")]
+    pub desktop_numbers: bool,
     /// A hiding bar: how long the pointer rests at the edge before the bar comes, and how long the bar stays after it left.
     pub show_after_ms: u16,
     pub hide_after_ms: u16,
@@ -99,6 +105,8 @@ impl Default for TaskbarConfig {
             indicator: Indicator::default(),
             icons: true,
             centred: false,
+            task_view: true,
+            desktop_numbers: true,
             show_after_ms: 0,
             hide_after_ms: 250,
         }
