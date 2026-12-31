@@ -303,6 +303,10 @@ impl State {
                 // the overview's cube is turned by the wheel and by two fingers
                 if self.browsing_cube() {
                     let amount = |axis| event.amount(axis).unwrap_or_else(|| event.amount_v120(axis).unwrap_or(0.0) * 15.0 / 120.0);
+                    // over the side panel it scrolls the list, and the cube stays
+                    if self.panel_scroll(amount(Axis::Vertical)) {
+                        return;
+                    }
                     self.cube_scroll(amount(Axis::Vertical) + amount(Axis::Horizontal));
                     return;
                 }
@@ -352,7 +356,9 @@ impl State {
                     return;
                 }
                 if self.browsing_cube() {
-                    self.cube_motion(location);
+                    if !self.panel_finger_motion(event.slot(), location) {
+                        self.cube_motion(location);
+                    }
                     return;
                 }
                 let under = self.surface_under(location);
@@ -376,6 +382,9 @@ impl State {
                 }
                 // a finger lifted from the overview's cube: where it last was is where it lifts
                 if self.browsing_cube() {
+                    if self.panel_finger_lift(event.slot()) {
+                        return;
+                    }
                     self.cube_lift();
                 }
                 // after the edge's: a tap held back there has only now been given to its program
@@ -414,6 +423,7 @@ impl State {
                     self.end_colour_pick();
                 }
                 self.pick_cancel_touch();
+                self.panel_finger_cancel();
                 self.touch_hold.all_gone();
                 self.cancel_touches();
             }
@@ -1055,7 +1065,7 @@ impl State {
             return;
         }
         // the overview takes every finger: a tap does what a click does
-        if self.overview_touch(location) {
+        if self.overview_touch(slot, location) {
             return;
         }
         // a window picked for force close takes the finger
