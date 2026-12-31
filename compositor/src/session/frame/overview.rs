@@ -4,6 +4,8 @@
 //! window dragged onto a desktop of the strip goes there; a desktop dragged onto another takes its place; a click on a desktop goes there. Escape or Super+W again leaves
 //! everything as it was. Nothing is typed into a program while it is open, and it never opens on the lock screen.
 //!
+//! With the cube there is also a panel down the left (`side_panel.rs`): every open window of every desktop, by desktop.
+//!
 //! It takes no grab, like the window switcher: the keys and clicks are its own, and no program gets the pointer. The
 //! windows are drawn shrunk, not copied, so their pictures are as live as they are on the desktop. The strip shows each
 //! desktop small in the same way, with the windows where they are on it.
@@ -33,6 +35,7 @@ use smithay::{
         },
     },
     desktop::Window,
+    backend::input::TouchSlot,
     input::keyboard::keysyms as xkb,
     output::Output,
     reexports::{calloop::timer::{TimeoutAction, Timer}, wayland_server::protocol::wl_buffer::WlBuffer},
@@ -42,6 +45,7 @@ use smithay::{
 use super::{
     menu::rounded,
     picture::{Rgb, blend},
+    side_panel::{self, Spot},
     switcher::title_of,
 };
 use crate::{
@@ -334,6 +338,12 @@ pub enum Aim {
     Add,
     /// The cross on an empty desktop of the strip.
     Remove(usize),
+    /// A window of the side panel, by its index in the list.
+    PanelRow(usize),
+    /// A desktop's part of the side panel, by its place in the list.
+    PanelGroup(usize),
+    /// The rest of the side panel.
+    Panel,
 }
 
 fn inside(r: Rect, pos: Point<f64, Logical>) -> bool {
@@ -370,6 +380,29 @@ struct Press {
     moved: bool,
     /// When it became a drag: the window shrinks from then.
     since: Instant,
+    /// The finger that presses; None for the mouse.
+    finger: Option<TouchSlot>,
+    /// Where the hand was last: a finger lifts without saying where.
+    last: Point<f64, Logical>,
+    /// How far the side panel was scrolled at the press, and whether this press scrolls it.
+    scrolled: i32,
+    scrolls: bool,
+}
+
+impl Press {
+    fn new(code: u32, at: Point<f64, Logical>, aim: Aim, scrolled: i32) -> Self {
+        Self { code, at, aim, moved: false, since: Instant::now(), finger: None, last: at, scrolled, scrolls: false }
+    }
+
+    /// Whether this press, now that it moves to `to`, scrolls the side panel rather than carrying what was pressed: the
+    /// panel's ground always, and a window of the panel under a finger that goes up or down.
+    fn would_scroll(&self, to: Point<f64, Logical>) -> bool {
+        match self.aim {
+            Aim::Panel | Aim::PanelGroup(_) => true,
+            Aim::PanelRow(_) => self.finger.is_some() && (to.y - self.at.y).abs() > (to.x - self.at.x).abs(),
+            _ => false,
+        }
+    }
 }
 
 /// One screen's part of the overview.
@@ -391,6 +424,38 @@ pub struct View {
     cols: usize,
     backdrop: Id,
     strip_kept: Vec<Kept<StripKey>>,
+    /// The side panel's place, with the cube.
+    panel: Option<Rect>,
+    panel_kept: Kept<PanelKey>,
+}
+
+/// One desktop's part of the side panel; `desktop` None is the windows that are on every desktop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SideGroup {
+    desktop: Option<usize>,
+    name: String,
+    windows: Vec<SideWindow>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SideWindow {
+    window: Window,
+    label: String,
+    icon: Option<WlBuffer>,
+}
+
+/// What a painted side panel was made from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PanelKey {
+    size: (i32, i32),
+    scroll: i32,
+    /// Each group's name, its windows' titles and whether they have an icon.
+    groups: Vec<(String, Vec<(String, bool)>)>,
+    front: Option<usize>,
+    drop: Option<usize>,
+    light: bool,
+    k: i32,
+    text: u32,
 }
 
 /// One window in the overview.
@@ -474,6 +539,9 @@ pub struct Overview {
     full: Vec<Window>,
     /// Set when the overview shows the desktops as a cube (`cube_browse.rs`).
     pub cube: Option<crate::cube_browse::Browse>,
+    /// The side panel's list (empty without one) and how far it is scrolled, in points.
+    side: Vec<SideGroup>,
+    scroll: i32,
 }
 
 /// A desktop's name being typed in the strip.
@@ -535,7 +603,64 @@ impl Overview {
             marks.extend(v.add.iter().map(|r| (Aim::Add, *r)));
         }
         let tiles: Vec<(Rect, Rect)> = self.tiles.iter().map(|t| (cross_at(t.picture, self.band.label), t.cell)).collect();
-        aim_at(at, &strips, &marks, &tiles)
+        match aim_at(at, &strips, &marks, &tiles) {
+            Aim::Nothing => self.panel_aim(at),
+            aim => aim,
+        }
+    }
+
+    /// The side panel's list: where its lines are, and its height.
+    fn side_lines(&self) -> (Vec<side_panel::Entry>, i32) {
+        let counts: Vec<usize> = self.side.iter().map(|g| g.windows.len()).collect();
+        side_panel::list(&counts, self.band)
+    }
+
+    /// The furthest the list can be scrolled on a panel.
+    fn most_scroll(&self, panel: Rect) -> i32 {
+        side_panel::most_scroll(self.side_lines().1, side_panel::list_area(panel, self.band).size.h)
+    }
+
+    fn panel_aim(&self, at: Point<f64, Logical>) -> Aim {
+        let lines = self.side_lines().0;
+        for panel in self.views.iter().filter_map(|v| v.panel) {
+            let scroll = self.scroll.min(self.most_scroll(panel));
+            match side_panel::spot(at, panel, self.band, scroll, &lines) {
+                Some(Spot::Row(i)) => return Aim::PanelRow(i),
+                Some(Spot::Group(g)) => return Aim::PanelGroup(g),
+                Some(Spot::Back) => return Aim::Panel,
+                None => {}
+            }
+        }
+        Aim::Nothing
+    }
+
+    /// The window at `i` of the panel's list, and its group.
+    fn side_window(&self, i: usize) -> Option<(&SideGroup, &SideWindow)> {
+        self.side.iter().flat_map(|g| g.windows.iter().map(move |w| (g, w))).nth(i)
+    }
+
+    /// The desktop something dropped here would go to.
+    fn drop_desktop(&self, aim: Aim) -> Option<usize> {
+        match aim {
+            Aim::Desktop(d) => Some(d),
+            Aim::PanelGroup(g) => self.side.get(g)?.desktop,
+            Aim::PanelRow(i) => self.side_window(i)?.0.desktop,
+            _ => None,
+        }
+    }
+
+    /// The window of the panel being dragged, by its index in the list.
+    fn dragged_row(&self) -> Option<usize> {
+        let p = self.press?;
+        match p.aim {
+            Aim::PanelRow(i) if p.code == BTN_LEFT && p.moved && !p.scrolls => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Where the hand that drags is.
+    fn carried_at(&self, pointer: Point<f64, Logical>) -> Point<f64, Logical> {
+        self.press.filter(|p| p.finger.is_some()).map_or(pointer, |p| p.last)
     }
 
     /// How far a dragged window has shrunk, 0 to 1.
@@ -563,6 +688,31 @@ fn time_at(share: f64) -> f64 {
     1.0 - (1.0 - share.clamp(0.0, 1.0)).cbrt()
 }
 
+/// Writes where the side panel's parts are, for the tests that click on them.
+fn log_panel(o: &Overview) {
+    let Some(panel) = o.views.first().and_then(|v| v.panel) else { return };
+    let (lines, _) = o.side_lines();
+    let area = side_panel::list_area(panel, o.band);
+    let scroll = o.scroll.min(o.most_scroll(panel));
+    eprintln!("overview: panel at {} {} {} {}", panel.loc.x, panel.loc.y, panel.size.w, panel.size.h);
+    let total: usize = o.side.iter().map(|g| g.windows.len()).sum();
+    eprintln!("overview: panel lists {total} windows, scrolled {scroll}");
+    for line in &lines {
+        let r = side_panel::place(area, scroll, line);
+        // only what can be clicked: a line wholly in sight
+        if r.loc.y < area.loc.y || r.loc.y + r.size.h > area.loc.y + area.size.h {
+            continue;
+        }
+        let on = |g: usize| o.side.get(g).and_then(|g| g.desktop).map_or(-1, |d| d as i64);
+        let what = match line.line {
+            side_panel::Line::Head(g) => format!("group {}", on(g)),
+            side_panel::Line::Window(g, i) => format!("window {i} on {}", on(g)),
+            side_panel::Line::Empty(_) => continue,
+        };
+        eprintln!("overview: panel {what} at {} {} {} {}", r.loc.x, r.loc.y, r.size.w, r.size.h);
+    }
+}
+
 /// Writes where each picture and each desktop of the strip is, for the tests that click on them.
 fn log_places(views: &[View], tiles: &[Tile]) {
     for (i, t) in tiles.iter().enumerate() {
@@ -583,6 +733,11 @@ enum Then {
     Choose(usize),
     Close(usize),
     Move(usize, usize),
+    /// A window of the side panel: gone to, or dragged to a desktop.
+    Goto(usize),
+    MoveRow(usize, usize),
+    /// A tap on a desktop's part of the side panel: the cube turns to it.
+    Turn(usize),
     /// A desktop dragged to the place of another.
     MoveDesktop(usize, usize),
     /// A tap on a desktop: it goes there, unless a second tap makes a rename.
@@ -596,14 +751,14 @@ fn label_of(window: &Window) -> String {
     clean_title(&title_of(window))
 }
 
-fn text_width(font: &FontVec, label: &str, px: f32) -> f32 {
+pub(super) fn text_width(font: &FontVec, label: &str, px: f32) -> f32 {
     let scaled = font.as_scaled(PxScale::from(px));
     label.chars().map(|c| scaled.h_advance(font.glyph_id(c))).sum()
 }
 
 /// The label as it fits in `room` points: cut at the end with an ellipsis when it is wider (a larger text size makes
 /// titles and names wider). Without a font the label is left as it is.
-fn fitted(font: Option<&FontVec>, label: &str, px: f32, room: f32) -> String {
+pub(super) fn fitted(font: Option<&FontVec>, label: &str, px: f32, room: f32) -> String {
     let Some(font) = font else { return label.to_owned() };
     if text_width(font, label, px) <= room {
         return label.to_owned();
@@ -616,7 +771,7 @@ fn fitted(font: Option<&FontVec>, label: &str, px: f32, room: f32) -> String {
 }
 
 /// Paints `label` between `x0` and `x1`, centred in the band from `top` for `height` pixels.
-fn text(pixels: &mut [u8], width: i32, font: Option<&FontVec>, label: &str, px: f32, (x0, x1): (i32, i32), (top, height): (i32, i32), ink: Rgb) {
+pub(super) fn text(pixels: &mut [u8], width: i32, font: Option<&FontVec>, label: &str, px: f32, (x0, x1): (i32, i32), (top, height): (i32, i32), ink: Rgb) {
     let Some(font) = font else { return };
     let size = PxScale::from(px);
     let scaled = font.as_scaled(size);
@@ -872,17 +1027,23 @@ where
     let Some(vi) = o.views.iter().position(|v| v.area == screen.area) else { return };
     let view = &o.views[vi];
     let k = screen.scale.ceil().max(1.0) as i32;
-    let pointer = state.pointer_location;
+    let pointer = o.carried_at(state.pointer_location);
     let dragged = o.dragged();
+    let row = o.dragged_row();
     // everything here is from the front to the back: the dragged window, the strip, the others, then what covers the desktop
     if let Some(i) = dragged.filter(|_| screen.area.to_f64().contains(pointer)) {
         draw_tile(renderer, state, screen, o, i, true, out);
     }
-    // the desktop a dragged window would be dropped on
-    let drop = dragged.and_then(|_| match o.aim(pointer) {
-        Aim::Desktop(d) if d != state.desktop => Some(d),
-        _ => None,
-    });
+    if let Some(i) = row.filter(|_| screen.area.to_f64().contains(pointer)) {
+        draw_carried_row(renderer, screen, o, i, pointer, out);
+    }
+    // the desktop a dragged window would be dropped on, which is not the one it is on
+    let from = match (dragged, row) {
+        (Some(_), _) => Some(state.overview_desktop()),
+        (None, Some(i)) => o.side_window(i).and_then(|(g, _)| g.desktop),
+        (None, None) => None,
+    };
+    let drop = (dragged.is_some() || row.is_some()).then(|| o.drop_desktop(o.aim(pointer))).flatten().filter(|d| Some(*d) != from);
     // the desktops, then the plus at the end of the strip (which is not a desktop: it has the number of them)
     let places = view.strip.iter().copied().enumerate().chain(view.add.map(|r| (view.desktops, r)));
     for (d, rect) in places {
@@ -940,6 +1101,9 @@ where
             draw_tile(renderer, state, screen, o, i, false, out);
         }
     }
+    if !o.side.is_empty() {
+        draw_panel(renderer, state, screen, o, view, drop, out);
+    }
     // covers the screen's windows and wallpaper, under the bars and notices that are drawn before it
     let shade = if state.frames.metrics.light { Color32F::new(0.93, 0.94, 0.96, 1.0) } else { Color32F::new(0.09, 0.10, 0.13, 1.0) };
     let backdrop = Rectangle::new(view.usable.loc - screen.area.loc, view.usable.size).to_physical_precise_round(Scale::from(screen.scale));
@@ -958,7 +1122,7 @@ where
     let Some(tile) = o.tiles.get(i).filter(|t| t.window.alive()) else { return };
     let k = screen.scale.ceil().max(1.0) as i32;
     let light = state.frames.metrics.light;
-    let pointer = state.pointer_location;
+    let pointer = o.carried_at(state.pointer_location);
     let (w, h) = (tile.picture.size.w.max(0), tile.picture.size.h.max(0));
     let rect = if is_drag {
         let p = if state.animations_on() { o.shrink() } else { 1.0 };
@@ -1015,6 +1179,92 @@ where
     small_window(renderer, screen, &tile.window, (rect.loc - screen.area.loc).to_f64(), Point::default(), by, out);
 }
 
+/// A window of the side panel carried by the hand: a small picture of it under the hand.
+fn draw_carried_row<R>(renderer: &mut R, screen: &Screen, o: &Overview, i: usize, at: Point<f64, Logical>, out: &mut Drawn<R>)
+where
+    R: crate::render::rounded::Shade + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
+    let Some((_, shown)) = o.side_window(i).filter(|(_, w)| w.window.alive()) else { return };
+    if screen.capture && windows::hidden_from_capture(&shown.window) {
+        return;
+    }
+    let size = shown.window.geometry().size;
+    let small = carried(size, o.band);
+    let by = f64::from(small.w) / f64::from(size.w.max(1));
+    let corner = at - Point::from((f64::from(small.w) / 2.0, f64::from(small.h) / 2.0)) - screen.area.loc.to_f64();
+    small_window(renderer, screen, &shown.window, corner, Point::default(), by, out);
+}
+
+/// The side panel: its icons, and under them the painted panel.
+fn draw_panel<R>(renderer: &mut R, state: &State, screen: &Screen, o: &Overview, view: &View, drop: Option<usize>, out: &mut Drawn<R>)
+where
+    R: crate::render::rounded::Shade + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
+    let Some(panel) = view.panel else { return };
+    let band = o.band;
+    let k = screen.scale.ceil().max(1.0) as i32;
+    let area = side_panel::list_area(panel, band);
+    let scroll = o.scroll.min(o.most_scroll(panel));
+    let (lines, _) = o.side_lines();
+    for line in &lines {
+        let side_panel::Line::Window(_, i) = line.line else { continue };
+        let Some((_, shown)) = o.side_window(i).filter(|(_, w)| w.window.alive()) else { continue };
+        let Some(buffer) = shown.icon.as_ref() else { continue };
+        let at = side_panel::icon_at(side_panel::place(area, scroll, line), band);
+        let side = side_panel::icon_side(band);
+        // an icon half out of the list is not drawn
+        if at.y < area.loc.y || at.y + side > area.loc.y + area.size.h {
+            continue;
+        }
+        let first = out.len();
+        if let Some(e) = icon_element(renderer, &shown.window, buffer, (at - screen.area.loc).to_f64().to_physical(screen.scale), side) {
+            out.push(Elements::Icon(e));
+        }
+        if screen.capture && windows::hidden_from_capture(&shown.window) {
+            crate::render::blank(out, first, screen.scale);
+        }
+    }
+    let group_of = |d: Option<usize>| d.and_then(|d| o.side.iter().position(|g| g.desktop == Some(d)));
+    let groups: Vec<side_panel::Shown> = o
+        .side
+        .iter()
+        .map(|g| {
+            let windows = g.windows.iter().map(|w| {
+                // the title of a window kept out of captures is not in them
+                let label = if screen.capture && windows::hidden_from_capture(&w.window) { String::new() } else { w.label.clone() };
+                (label, w.icon.is_some())
+            });
+            (g.name.clone(), windows.collect())
+        })
+        .collect();
+    let light = state.frames.metrics.light;
+    let size = (panel.size.w, panel.size.h);
+    let key = PanelKey {
+        size,
+        scroll,
+        groups,
+        front: group_of(o.cube.as_ref().map(|c| c.front())),
+        drop: group_of(drop),
+        light,
+        k,
+        text: (state.frames.text * 1000.0).round() as u32,
+    };
+    let mut kept = view.panel_kept.borrow_mut();
+    if kept.as_ref().is_none_or(|(old, _)| *old != key) {
+        let pixels = side_panel::paint(state.frames.pictures.font.as_ref(), size, &key.groups, scroll, (key.front, key.drop), light, k, band);
+        let buffer = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (size.0 * k, size.1 * k), k, Transform::Normal, None);
+        *kept = Some((key, buffer));
+    }
+    if let Some((_, buffer)) = kept.as_ref() {
+        let at = (panel.loc - screen.area.loc).to_f64().to_physical(screen.scale);
+        if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(renderer, at, buffer, None, None, None, Kind::Unspecified) {
+            out.push(Elements::Picture(e));
+        }
+    }
+}
+
 impl State {
     /// Super+W or a corner: opens the overview, or leaves it when it is open.
     pub fn toggle_overview(&mut self) {
@@ -1048,9 +1298,13 @@ impl State {
         let (views, tiles) = self.lay_out(&items, self.animations_on() && cube.is_none(), cube.is_some());
         eprintln!("overview: opened with {} windows on {} screens", tiles.len(), views.len());
         log_places(&views, &tiles);
+        let side = if cube.is_some() { self.side_groups() } else { Vec::new() };
         let band = Band::at(self.frames.text);
         let full = self.space.outputs().filter_map(|o| self.fullscreen_on(o)).collect();
-        self.overview = Some(Overview { views, tiles, band, chosen: 0, since: Instant::now(), press: None, known, rename: None, pending: None, leaving: None, held: None, full, cube });
+        self.overview = Some(Overview { views, tiles, band, chosen: 0, since: Instant::now(), press: None, known, rename: None, pending: None, leaving: None, held: None, full, cube, side, scroll: 0 });
+        if let Some(o) = self.overview.as_ref() {
+            log_panel(o);
+        }
         self.pointer_back();
     }
 
@@ -1185,11 +1439,76 @@ impl State {
         }).collect()
     }
 
+    /// The side panel's list: every desktop's windows, then those on every desktop. Empty when there is no panel.
+    fn side_groups(&self) -> Vec<SideGroup> {
+        if !self.config.desktops.cube_side_panel {
+            return Vec::new();
+        }
+        let entry = |window: Window| SideWindow { label: label_of(&window), icon: icon_of(&window), window };
+        let mut groups: Vec<SideGroup> = Vec::new();
+        let mut everywhere = Vec::new();
+        for d in 0..self.layout.count() {
+            let (sticky, own): (Vec<Window>, Vec<Window>) = self.windows_for_tray(d).into_iter().map(|(w, _)| w).partition(|w| windows::is_sticky(w));
+            everywhere.extend(sticky.into_iter().map(entry));
+            groups.push(SideGroup { desktop: Some(d), name: self.layout.label(d), windows: own.into_iter().map(entry).collect() });
+        }
+        if !everywhere.is_empty() {
+            groups.push(SideGroup { desktop: None, name: "On every desktop".to_owned(), windows: everywhere });
+        }
+        groups
+    }
+
+    /// The part of a screen's width that the side panel takes from the cube.
+    pub fn cube_panel_share(&self, area: Rect) -> f64 {
+        let panel = self.overview.as_ref().and_then(|o| o.views.iter().find(|v| v.area == area)).and_then(|v| v.panel);
+        panel.map_or(0.0, |p| f64::from(p.loc.x + p.size.w - area.loc.x) / f64::from(area.size.w.max(1)))
+    }
+
+    /// The wheel over the side panel scrolls its list. False when the pointer is not on the panel.
+    pub fn panel_scroll(&mut self, amount: f64) -> bool {
+        let at = self.pointer_location;
+        let Some(o) = self.overview.as_mut() else { return false };
+        let Some(panel) = o.views.iter().filter_map(|v| v.panel).find(|p| p.to_f64().contains(at)) else { return false };
+        // a wheel notch (15) moves about a line
+        let to = o.scroll + (amount * 3.0).round() as i32;
+        let to = to.clamp(0, o.most_scroll(panel));
+        if to != o.scroll {
+            o.scroll = to;
+            log_panel(o);
+        }
+        true
+    }
+
+    /// A finger that pressed on the side panel moved. False when no finger is on the panel.
+    pub fn panel_finger_motion(&mut self, slot: TouchSlot, at: Point<f64, Logical>) -> bool {
+        let Some(finger) = self.overview.as_ref().and_then(|o| o.press).and_then(|p| p.finger) else { return false };
+        if finger == slot {
+            self.press_moved(at);
+        }
+        true
+    }
+
+    /// A finger is lifted: true when it was the one on the side panel.
+    pub fn panel_finger_lift(&mut self, slot: TouchSlot) -> bool {
+        let Some(o) = self.overview.as_mut() else { return false };
+        let Some(press) = o.press.filter(|p| p.finger == Some(slot)) else { return false };
+        o.press = None;
+        self.overview_release(press, press.last);
+        true
+    }
+
+    pub fn panel_finger_cancel(&mut self) {
+        if let Some(o) = self.overview.as_mut() {
+            o.press = o.press.filter(|p| p.finger.is_none());
+        }
+    }
+
     /// Makes the cube's tray again for the desktop now at the front, and after windows came or went.
     fn cube_tray(&mut self, desktop: usize) {
         let items = self.windows_for_tray(desktop);
         let (views, tiles) = self.lay_out(&items, false, true);
         log_places(&views, &tiles);
+        let side = self.side_groups();
         if let Some(o) = self.overview.as_mut() {
             o.views = views;
             o.tiles = tiles;
@@ -1198,6 +1517,8 @@ impl State {
             if let Some(c) = o.cube.as_mut() {
                 c.tray = desktop;
             }
+            o.side = side;
+            log_panel(o);
         }
     }
 
@@ -1215,7 +1536,15 @@ impl State {
         let band = Band::at(self.frames.text);
         for output in self.space.outputs() {
             let Some(area) = self.space.output_geometry(output) else { continue };
-            let usable = self.usable(output);
+            let mut usable = self.usable(output);
+            let whole = usable;
+            // with the cube the side panel stands down the left, and the strip and the tray beside it
+            let panel = (cube && self.config.desktops.cube_side_panel).then(|| side_panel::width(usable.size.w, self.frames.text)).flatten().map(|w| {
+                let panel = Rectangle::new((usable.loc.x + MARGIN, usable.loc.y + MARGIN).into(), (w, usable.size.h - 2 * MARGIN).into());
+                usable.loc.x += w + MARGIN;
+                usable.size.w -= w + MARGIN;
+                panel
+            });
             let count = self.layout.count();
             let plus = self.layout.can_add();
             // with the cube the desktops stand along the top and the windows in a tray along the bottom
@@ -1257,7 +1586,7 @@ impl State {
             views.push(View {
                 output: output.clone(),
                 area,
-                usable,
+                usable: whole,
                 strip,
                 desktops: count,
                 add,
@@ -1267,6 +1596,8 @@ impl State {
                 cols: arranged.cols,
                 backdrop: Id::new(),
                 strip_kept: (0..=count).map(|_| RefCell::default()).collect(),
+                panel,
+                panel_kept: RefCell::default(),
             });
         }
         (views, tiles)
@@ -1318,7 +1649,7 @@ impl State {
         }
         let chosen = keep.and_then(|w| tiles.iter().position(|t| t.window == w)).unwrap_or(index.min(tiles.len().saturating_sub(1)));
         let band = Band::at(self.frames.text);
-        self.overview = Some(Overview { views, tiles, band, chosen, since: now, press: None, known, rename: old.rename, pending: old.pending, leaving: None, held: old.held, full: old.full, cube: old.cube });
+        self.overview = Some(Overview { views, tiles, band, chosen, since: now, press: None, known, rename: old.rename, pending: old.pending, leaving: None, held: old.held, full: old.full, cube: old.cube, side: old.side, scroll: old.scroll });
     }
 
     /// The keys while a desktop's name is typed: letters and Backspace change it, Return keeps it, Escape gives it up.
@@ -1427,6 +1758,11 @@ impl State {
     fn choose_tile(&mut self, i: usize) {
         let window = self.overview.as_ref().and_then(|o| o.tiles.get(i)).map(|t| t.window.clone());
         eprintln!("overview: chose tile {i}");
+        self.choose_window(window);
+    }
+
+    /// Leaves the overview and goes to `window`, whichever desktop it is on.
+    fn choose_window(&mut self, window: Option<Window>) {
         let cube = self.browsing_cube();
         self.close_overview();
         if let Some(window) = window.filter(|w| w.alive()) {
@@ -1437,6 +1773,30 @@ impl State {
                 self.sliding.clear();
                 self.leaving.retain(|l| l.sideways.is_none());
             }
+        }
+    }
+
+    /// Moves a window of the side panel to desktop `to`, with its dialogs; the overview stays.
+    fn move_row(&mut self, i: usize, to: usize) {
+        let Some((from, window)) = self.overview.as_ref().and_then(|o| o.side_window(i)).map(|(g, w)| (g.desktop, w.window.clone())) else { return };
+        if from == Some(to) || to >= self.layout.count() || !window.alive() {
+            return;
+        }
+        eprintln!("overview: moved panel window {i} to desktop {to}");
+        if to == self.desktop {
+            // onto the desktop on the screens: it comes from where it waits
+            for w in self.family_of(&window) {
+                windows::set_sticky(&w, false);
+                windows::set_desktop(&w, to);
+            }
+            self.show_here();
+            self.settle_desktops();
+        } else {
+            self.send_to_desktop(&window, to, false);
+        }
+        if self.overview.is_some() {
+            let front = self.overview_desktop();
+            self.cube_tray(front);
         }
     }
 
@@ -1469,7 +1829,7 @@ impl State {
     pub fn overview_button(&mut self, code: u32, pressed: bool) -> bool {
         let at = self.pointer_location;
         // the strip and the tray are pressed as ever; everywhere else is the cube's
-        if self.browsing_cube() && self.overview.as_ref().is_some_and(|o| if pressed { o.aim(at) == Aim::Nothing } else { o.press.is_none() }) {
+        if self.browsing_cube() && self.overview.as_ref().is_some_and(|o| if pressed { o.aim(at) == Aim::Nothing } else { o.press.is_none_or(|p| p.finger.is_some()) }) {
             if code == BTN_LEFT {
                 if pressed { self.cube_press(at) } else { self.cube_release(at) }
             }
@@ -1480,24 +1840,39 @@ impl State {
             self.commit_rename();
             return true;
         }
-        let shown = self.overview_desktop();
         let Some(o) = self.overview.as_mut() else { return false };
         if o.leaving.is_some() {
             return true;
         }
         if pressed {
             let aim = o.aim(at);
-            o.press = Some(Press { code, at, aim, moved: false, since: Instant::now() });
+            o.press = Some(Press::new(code, at, aim, o.scroll));
             return true;
         }
-        let Some(press) = o.press.filter(|p| p.code == code) else { return true };
+        let Some(press) = o.press.filter(|p| p.code == code && p.finger.is_none()) else { return true };
         o.press = None;
+        self.overview_release(press, at);
+        true
+    }
+
+    /// What a press does when it is let go at `at`.
+    fn overview_release(&mut self, press: Press, at: Point<f64, Logical>) {
+        let shown = self.overview_desktop();
+        let Some(o) = self.overview.as_ref() else { return };
         let release = o.aim(at);
+        let target = o.drop_desktop(release);
+        // a press that scrolled the panel does nothing more
+        if press.scrolls {
+            return;
+        }
         let then = match (press.code, press.aim, release) {
             (BTN_LEFT | BTN_MIDDLE, Aim::Cross(i), Aim::Cross(j)) if i == j => Then::Close(i),
             (BTN_MIDDLE, Aim::Tile(i), Aim::Tile(j)) if i == j => Then::Close(i),
             (BTN_LEFT, Aim::Tile(i), Aim::Tile(j)) if i == j && !press.moved => Then::Choose(i),
-            (BTN_LEFT, Aim::Tile(i), Aim::Desktop(d)) if press.moved && d != shown => Then::Move(i, d),
+            (BTN_LEFT, Aim::Tile(i), _) if press.moved && target.is_some_and(|d| d != shown) => Then::Move(i, target.unwrap_or(shown)),
+            (BTN_LEFT, Aim::PanelRow(i), Aim::PanelRow(j)) if i == j && !press.moved => Then::Goto(i),
+            (BTN_LEFT, Aim::PanelRow(i), _) if press.moved && target.is_some() => Then::MoveRow(i, target.unwrap_or(shown)),
+            (BTN_LEFT, Aim::PanelGroup(g), Aim::PanelGroup(h)) if g == h && !press.moved => o.side.get(g).and_then(|g| g.desktop).map_or(Then::Nothing, Then::Turn),
             (BTN_LEFT, Aim::Desktop(d), Aim::Desktop(e)) if d == e => Then::Tap(d),
             (BTN_LEFT, Aim::Desktop(d), Aim::Desktop(e)) if press.moved => Then::MoveDesktop(d, e),
             (BTN_LEFT, Aim::Add, Aim::Add) => Then::Add,
@@ -1513,6 +1888,13 @@ impl State {
             Then::Choose(i) => self.choose_tile(i),
             Then::Close(i) => self.close_tile(i),
             Then::Move(i, d) => self.move_tile(i, d),
+            Then::MoveRow(i, d) => self.move_row(i, d),
+            Then::Goto(i) => {
+                let window = self.overview.as_ref().and_then(|o| o.side_window(i)).map(|(_, w)| w.window.clone());
+                eprintln!("overview: chose panel window {i}");
+                self.choose_window(window);
+            }
+            Then::Turn(d) => self.cube_tap(d),
             Then::Tap(d) => self.tap_desktop(d),
             Then::MoveDesktop(d, e) => {
                 // a tap still waiting was meant for the strip as it was
@@ -1532,11 +1914,14 @@ impl State {
                 }
             }
         }
-        true
     }
 
     /// A finger put down while the overview is open: a tap goes to, closes or leaves as a click does. True when it was open.
-    pub fn overview_touch(&mut self, at: Point<f64, Logical>) -> bool {
+    pub fn overview_touch(&mut self, slot: TouchSlot, at: Point<f64, Logical>) -> bool {
+        // one finger on the side panel at a time: others wait until it is lifted
+        if self.overview.as_ref().and_then(|o| o.press).is_some_and(|p| p.finger.is_some_and(|f| f != slot)) {
+            return true;
+        }
         if self.browsing_cube() && self.overview.as_ref().is_some_and(|o| o.aim(at) == Aim::Nothing) {
             self.cube_press(at);
             return true;
@@ -1556,23 +1941,46 @@ impl State {
             Aim::Add => self.add_desktop(),
             Aim::Remove(d) => self.remove_desktop(d),
             Aim::Nothing => self.leave_overview(),
+            // the side panel: what the finger does is known when it moves or lifts
+            Aim::PanelRow(_) | Aim::PanelGroup(_) | Aim::Panel => {
+                if let Some(o) = self.overview.as_mut() {
+                    o.press = Some(Press { finger: Some(slot), ..Press::new(BTN_LEFT, at, aim, o.scroll) });
+                }
+            }
         }
         true
     }
 
-    /// Records how far a press has moved, so that a press on a window that moves is a drag.
+    /// The pointer moved: the cube follows a press on it, and a press on anything else becomes a drag or a scroll.
     pub fn overview_motion(&mut self, at: Point<f64, Logical>) {
         if self.browsing_cube() && self.overview.as_ref().is_some_and(|o| o.press.is_none()) {
             self.cube_motion(at);
             return;
         }
-        if self.overview.as_ref().is_some_and(|o| o.leaving.is_some()) {
-            return;
+        // the mouse does not move what a finger holds
+        if self.overview.as_ref().and_then(|o| o.press).is_some_and(|p| p.finger.is_none()) {
+            self.press_moved(at);
         }
-        if let Some(p) = self.overview.as_mut().and_then(|o| o.press.as_mut()) {
-            if !p.moved && (at.x - p.at.x).hypot(at.y - p.at.y) > DRAG {
-                p.moved = true;
-                p.since = Instant::now();
+    }
+
+    /// Records how far a press has moved, so that a press on a window that moves is a drag.
+    fn press_moved(&mut self, at: Point<f64, Logical>) {
+        let Some(o) = self.overview.as_mut().filter(|o| o.leaving.is_none()) else { return };
+        let Some(mut p) = o.press else { return };
+        p.last = at;
+        if !p.moved && (at.x - p.at.x).hypot(at.y - p.at.y) > DRAG {
+            p.moved = true;
+            p.since = Instant::now();
+            p.scrolls = p.would_scroll(at);
+        }
+        o.press = Some(p);
+        if p.scrolls {
+            let panel = o.views.iter().filter_map(|v| v.panel).find(|r| r.to_f64().contains(p.at));
+            let Some(panel) = panel else { return };
+            let to = (p.scrolled - (at.y - p.at.y).round() as i32).clamp(0, o.most_scroll(panel));
+            if to != o.scroll {
+                o.scroll = to;
+                log_panel(o);
             }
         }
     }
@@ -1605,9 +2013,15 @@ impl State {
             let (desktop, shown) = front;
             let now: Vec<Window> = self.windows_for_tray(desktop).into_iter().map(|(w, _)| w).collect();
             let changed = desktop != shown || now.len() != o.tiles.len() || o.tiles.iter().any(|t| !now.contains(&t.window) || t.minimised != self.minimized.contains(&t.window));
+            let side = self.side_groups();
             // not under a press: what is being dragged stays in the hand
-            if changed && o.press.is_none() {
+            if o.press.is_none() && changed {
                 self.cube_tray(desktop);
+            } else if o.press.is_none() && o.side != side {
+                if let Some(o) = self.overview.as_mut() {
+                    o.side = side;
+                    log_panel(o);
+                }
             }
             return;
         }
