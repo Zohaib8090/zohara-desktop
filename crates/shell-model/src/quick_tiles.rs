@@ -157,7 +157,7 @@ pub fn shown(list: &[Entry]) -> Vec<Tile> {
 }
 
 /// Tiles in one row of the panel.
-const ROW: usize = 4;
+pub const ROW: usize = 3;
 
 /// The list with `tile` shown, as the panel draws it when the tile must show by itself. The Edit page keeps the list
 /// the person chose.
@@ -252,13 +252,13 @@ mod tests {
 
     #[test]
     fn the_default_rows_keep_their_first_places() {
-        // the second row starts where it did also where Bluetooth is missing: VM tests click these places
+        // three to a row, wide enough for a word like Performance
         assert_eq!(
             rows(&default_layout()),
             vec![
-                vec![Tile::Wifi, Tile::Bluetooth, Tile::Power, Tile::Quiet],
-                vec![Tile::Airplane, Tile::NightLight, Tile::Hotspot, Tile::Tablet],
-                vec![Tile::RotationLock],
+                vec![Tile::Wifi, Tile::Bluetooth, Tile::Power],
+                vec![Tile::Quiet, Tile::Airplane, Tile::NightLight],
+                vec![Tile::Hotspot, Tile::Tablet, Tile::RotationLock],
             ]
         );
         assert_eq!(Tile::from_id("rotation-lock"), Some(Tile::RotationLock));
