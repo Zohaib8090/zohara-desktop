@@ -794,7 +794,12 @@ impl State {
                     change(n);
                 }
             }
-            Some(Shortcut::Do(action)) => self.do_shortcut(action),
+            Some(Shortcut::Do(action)) => {
+                self.do_shortcut(action);
+                if key_state == KeyState::Pressed && action.repeats_when_held() {
+                    self.repeat_while_held(code, action);
+                }
+            }
             Some(Shortcut::Timed(press, can_hold)) => {
                 if can_hold {
                     self.wait_for_hold(press);
@@ -851,6 +856,30 @@ impl State {
             && self.overview.is_none()
             && self.switcher.is_none()
             && self.displays.is_none()
+    }
+
+    /// A level key that stays down goes on stepping: after the keyboard's delay, then ten times a second (each step
+    /// starts a program, so not at the typing rate). `repeat_rate = 0` turns it off, as for typing.
+    fn repeat_while_held(&mut self, code: smithay::backend::input::Keycode, action: Action) {
+        self.key_repeat += 1;
+        let mine = self.key_repeat;
+        if self.config.keyboard.repeat_rate == 0 {
+            return;
+        }
+        let wait = self.config.keyboard.repeat_delay.max(350);
+        let timer = Timer::from_duration(std::time::Duration::from_millis(u64::from(wait.unsigned_abs())));
+        let added = self.handle.insert_source(timer, move |_, _, state| {
+            // a key that was let go is no longer among the ones taken
+            let held = state.key_repeat == mine && state.suppressed_keys.contains(&code);
+            if !held || (state.lock.locked && !action.works_locked()) {
+                return TimeoutAction::Drop;
+            }
+            state.do_shortcut(action);
+            TimeoutAction::ToDuration(std::time::Duration::from_millis(100))
+        });
+        if let Err(e) = added {
+            eprintln!("zohara-session: a held key cannot be repeated: {e}");
+        }
     }
 
     fn wait_for_hold(&mut self, press: u64) {
