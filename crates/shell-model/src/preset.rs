@@ -547,6 +547,19 @@ fn default_celsius() -> WeatherUnit {
     WeatherUnit::Celsius
 }
 
+/// The bars without what the person switched off: the desktop view button, the desktop numbers.
+pub fn without_hidden(bars: &[BarConfig], task_view: bool, numbers: bool) -> Vec<BarConfig> {
+    let mut bars = bars.to_vec();
+    for bar in &mut bars {
+        bar.part.retain(|p| match p {
+            PartSpec::TaskView => task_view,
+            PartSpec::Workspaces { .. } => numbers,
+            _ => true,
+        });
+    }
+    bars
+}
+
 /// The bars with the start button and the programs in the middle: they are taken together, in the order they have,
 /// and put between two flexible spaces in place of the bar's own. What stood before the first of them stays at the start,
 /// all else at the end. A bar without a start button or a list of programs is left as it is.
@@ -695,6 +708,15 @@ mod drive_button_tests {
         // no start button on the bar: none is added
         let plain = [bar(vec![PartSpec::Spacer { flex: true }])];
         assert_eq!(with_task_view(&plain), plain.to_vec());
+    }
+
+    #[test]
+    fn a_switched_off_part_leaves_the_bar_and_no_other() {
+        let start = PartSpec::LauncherButton { icon: None };
+        let numbers = PartSpec::Workspaces { show_names: false };
+        let own = [bar(vec![start.clone(), PartSpec::TaskView, numbers.clone()])];
+        assert_eq!(without_hidden(&own, true, false)[0].part, vec![start.clone(), PartSpec::TaskView]);
+        assert_eq!(without_hidden(&own, false, true)[0].part, vec![start, numbers]);
     }
 
     #[test]
