@@ -45,6 +45,7 @@
 //! names = ["Work", "Home"]       # the first ones; shown on the taskbar and in the notice on a change
 //! dynamic = false                # true: empty desktops go when left, and one empty one is kept at the end
 //! switch_style = "slide"         # or "cube": the desktops turn as the sides of a cube
+//! cube_side_panel = true         # the cube's overview lists every open window down the left, by desktop
 //!
 //! [corners]                      # pushed into an outer corner of the screens: "none", "show-desktop",
 //! top_left = "none"              # "start-menu", "quick-settings", "overview" or "lock"; once per visit to the corner
@@ -1404,6 +1405,8 @@ pub struct Desktops {
     pub switch_style: SwitchStyle,
     /// Where the overview shows the desktops: "side" (down the left) or "top".
     pub overview_strip: StripAt,
+    /// With the cube: a panel down the left of the overview with the windows of every desktop.
+    pub cube_side_panel: bool,
 }
 
 /// `[desktops] overview_strip`.
@@ -1426,7 +1429,7 @@ pub enum SwitchStyle {
 
 impl Default for Desktops {
     fn default() -> Self {
-        Self { count: crate::desktops::DEFAULT, names: Vec::new(), dynamic: false, switch_style: SwitchStyle::Slide, overview_strip: StripAt::Side }
+        Self { count: crate::desktops::DEFAULT, names: Vec::new(), dynamic: false, switch_style: SwitchStyle::Slide, overview_strip: StripAt::Side, cube_side_panel: true }
     }
 }
 
