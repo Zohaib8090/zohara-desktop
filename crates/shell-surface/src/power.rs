@@ -130,6 +130,11 @@ fn css(look: &LookConfig) -> String {
     };
     format!(
         "window.zohara-power {{ background-color: rgba(0, 0, 0, 0.01); }} \
+         window.zohara-power.dialog {{ background-color: rgba(0, 0, 0, 0.45); }} \
+         box.zohara-power-card.dialog {{ border-radius: 18px; padding: 20px; }} \
+         box.zohara-power-card.dialog button {{ min-height: 40px; }} \
+         box.zohara-power-card .zohara-power-title {{ font-size: 1.35em; font-weight: bold; }} \
+         box.zohara-power-card .zohara-power-note {{ opacity: 0.7; margin-bottom: 10px; }} \
          box.zohara-power-card {{ background-color: rgba({r}, {g}, {b}, 0.97); color: {fg}; \
            border-radius: 12px; padding: 10px; border: 1px solid rgba(127, 127, 127, 0.30); }} \
          box.zohara-power-card button {{ background: rgba(127, 127, 127, 0.16); color: inherit; \
@@ -159,6 +164,10 @@ pub struct PowerMenu {
     scroll: ScrolledWindow,
     /// A question is shown, not the entries.
     asking: Cell<bool>,
+    /// The question stands alone in the middle of the screen (the start menu asked for it): Cancel closes it.
+    dialog: Cell<bool>,
+    /// Where the panel stands when it is the menu.
+    edge: Cell<Edge>,
     css: CssProvider,
     on_event: Option<SurfaceEventCallback>,
     /// The entries as they are shown.
@@ -201,7 +210,7 @@ impl PowerMenu {
         backdrop.append(&scroll);
         win.set_child(Some(&backdrop));
 
-        let this = Rc::new(Self { win, card, scroll, asking: Cell::new(false), css: provider, on_event, shown: RefCell::default() });
+        let this = Rc::new(Self { win, card, scroll, asking: Cell::new(false), dialog: Cell::new(false), edge: Cell::new(bar_edge), css: provider, on_event, shown: RefCell::default() });
         this.apply(look, bar_edge);
 
         // where the entries do not all fit (hibernate and the firmware restart on a low screen), the rows close up, so
@@ -264,12 +273,45 @@ impl PowerMenu {
     /// Takes on the look of the preset, and stands by the bar.
     pub fn apply(&self, look: &LookConfig, bar_edge: Edge) {
         self.css.load_from_string(&css(look));
-        self.scroll.set_halign(Align::Start);
-        self.scroll.set_valign(if matches!(bar_edge, Edge::Top) { Align::Start } else { Align::End });
+        self.edge.set(bar_edge);
+        self.place();
         self.scroll.set_margin_top(8);
         self.scroll.set_margin_bottom(8);
         self.scroll.set_margin_start(8);
         self.scroll.set_margin_end(8);
+    }
+
+    /// By the bar as a menu, in the middle of a darkened screen as a dialog.
+    fn place(&self) {
+        let dialog = self.dialog.get();
+        self.scroll.set_halign(if dialog { Align::Center } else { Align::Start });
+        self.scroll.set_valign(match (dialog, self.edge.get()) {
+            (true, _) => Align::Center,
+            (false, Edge::Top) => Align::Start,
+            (false, _) => Align::End,
+        });
+        self.card.set_width_request(if dialog { 340 } else { 220 });
+        if dialog {
+            self.win.add_css_class("dialog");
+            self.card.add_css_class("dialog");
+        } else {
+            self.win.remove_css_class("dialog");
+            self.card.remove_css_class("dialog");
+        }
+    }
+
+    /// Asks "Shut down?" (restart, sign out) in the middle of the screen. `action` is the word after `power:`.
+    pub fn confirm(self: &Rc<Self>, action: &str) {
+        let event = format!("power:{action}");
+        let have = Have { firmware: true, hibernate: true, ..have_now() };
+        let Some(item) = items(have).into_iter().find(|i| i.ask && i.event == event) else { return };
+        *self.shown.borrow_mut() = vec![item];
+        self.dialog.set(true);
+        self.tight(false);
+        self.place();
+        self.win.present();
+        self.ask(item);
+        self.event("power-menu:asked");
     }
 
     fn event(&self, what: &str) {
@@ -279,7 +321,7 @@ impl PowerMenu {
     }
 
     pub fn toggle(self: &Rc<Self>) {
-        if self.win.is_visible() {
+        if self.win.is_visible() && !self.dialog.get() {
             self.close();
         } else {
             self.open();
@@ -288,6 +330,8 @@ impl PowerMenu {
 
     pub fn open(self: &Rc<Self>) {
         *self.shown.borrow_mut() = items(have_now());
+        self.dialog.set(false);
+        self.place();
         self.tight(false);
         self.list();
         self.win.present();
@@ -366,24 +410,46 @@ impl PowerMenu {
     fn ask(self: &Rc<Self>, item: Item) {
         self.asking.set(true);
         clear(&self.card);
-        self.card.append(&Label::new(Some(&format!("{}?", item.label))));
+        let dialog = self.dialog.get();
+        let title = Label::new(Some(&format!("{}?", item.label)));
+        self.card.append(&title);
+        if dialog {
+            title.add_css_class("zohara-power-title");
+            let note = Label::new(Some("Open programs are asked to close first."));
+            note.add_css_class("zohara-power-note");
+            note.set_wrap(true);
+            self.card.append(&note);
+        }
         let cancel = Button::with_label("Cancel");
         let weak = Rc::downgrade(self);
         cancel.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
-                this.list();
-                this.focus_first();
+                if this.dialog.get() {
+                    this.close();
+                } else {
+                    this.list();
+                    this.focus_first();
+                }
             }
         });
         let yes = Button::with_label(item.label);
+        yes.add_css_class("on");
         let weak = Rc::downgrade(self);
         yes.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.run(item);
             }
         });
-        self.card.append(&cancel);
-        self.card.append(&yes);
+        if dialog {
+            let row = GtkBox::new(Orientation::Horizontal, SPACING);
+            row.set_homogeneous(true);
+            row.append(&cancel);
+            row.append(&yes);
+            self.card.append(&row);
+        } else {
+            self.card.append(&cancel);
+            self.card.append(&yes);
+        }
         cancel.grab_focus();
         // by a bar at the bottom this button can lie where the entry was: the second click of a double click must not
         // count
