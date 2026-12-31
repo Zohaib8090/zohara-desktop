@@ -63,7 +63,7 @@ try:
     check("the microphone slider moves the microphone", mic() != 'Volume: 1.00' and '0.' in mic(), mic())
     shot('861-moved')
 
-    click(995, 256, 4); shot('862-bluetooth')
+    press('qs-tile-bluetooth'); shot('862-bluetooth')
     # the page: a header with the switch, one row for each paired device, then the devices nearby
     press('qs-bt-connect-0')
     check("Disconnect reaches the headset", 'dev_AA_00_00_00_00_01 Disconnect' in bluez(), bluez())
