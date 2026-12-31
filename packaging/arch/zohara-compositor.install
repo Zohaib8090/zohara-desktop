@@ -1,0 +1,13 @@
+# A picture already chosen for the sign-in screen (Settings > Lock screen wrote it for Breeze) is kept.
+keep_picture() {
+    old=usr/share/sddm/themes/breeze/theme.conf.user
+    new=usr/share/sddm/themes/zohara/theme.conf.user
+    if [ -f "$old" ] && [ ! -e "$new" ] && [ -d "${new%/*}" ]; then
+        { echo '[General]'; grep -E '^(type|background|color)=' "$old"; } > "$new"
+        chmod 644 "$new"
+    fi
+    true
+}
+post_install() { keep_picture; }
+post_upgrade() { keep_picture; }
+post_remove() { rm -rf usr/share/sddm/themes/zohara; }

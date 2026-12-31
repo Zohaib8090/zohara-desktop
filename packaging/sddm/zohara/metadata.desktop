@@ -1,0 +1,12 @@
+[SddmGreeterTheme]
+Name=Zohara
+Description=Zohara's sign-in screen
+Author=Zohaib Baig
+License=AGPL-3.0-or-later
+Type=sddm-theme
+Version=1.0
+MainScript=Main.qml
+ConfigFile=theme.conf
+Theme-Id=zohara
+Theme-API=2.0
+QtVersion=6
