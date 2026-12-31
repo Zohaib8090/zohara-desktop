@@ -44,7 +44,7 @@ impl Places {
     }
 
     /// The theme that is on, while the main switch is. Settings keeps one on at a time; with more, the first by name that is good.
-    pub fn chosen(&self) -> Option<KeyboardTheme> {
+    pub fn chosen(&self) -> Option<(String, KeyboardTheme)> {
         let choices: Value = serde_json::from_str(&read(&self.choices, MOST_BYTES).ok()?).ok()?;
         if choices["format"] != 1 || choices["enabled"] != true {
             return None;
@@ -53,7 +53,7 @@ impl Places {
             choices["extensions"].as_object()?.iter().filter(|(_, choice)| choice["on"] == true).map(|(id, _)| id).collect();
         on.sort();
         on.into_iter().find_map(|id| match self.theme_of(id) {
-            Ok(theme) => theme,
+            Ok(theme) => theme.map(|theme| (id.clone(), theme)),
             Err(e) => {
                 eprintln!("zohara-shell: the keyboard theme {id:?} is not used: {e}");
                 None
@@ -78,6 +78,17 @@ impl Places {
         }
         let text = read(&folder.join(file), keyboard_theme::MOST_BYTES).map_err(|e| format!("{file}: {e}"))?;
         KeyboardTheme::parse(&text).map(Some).map_err(|e| format!("{file}: {e}"))
+    }
+}
+
+/// Tells Settings which theme the keyboard has on (its id), or `normal`. That the file is there says that the shell that runs knows themes at all: after an
+/// update the one from before runs until the person signs out.
+pub fn tell(id: Option<&str>) {
+    let Some(file) = crate::control::runtime_file("zohara-keyboard-theme") else { return };
+    let new = file.with_extension("new");
+    let written = std::fs::write(&new, format!("{}\n", id.unwrap_or("normal"))).and_then(|()| std::fs::rename(&new, &file));
+    if let Err(e) = written {
+        eprintln!("zohara-shell: Settings is not told which keyboard theme is on: {e}");
     }
 }
 
@@ -124,7 +135,7 @@ mod tests {
 
         fn choose(&self, text: &str) -> Option<KeyboardTheme> {
             std::fs::write(self.0.join("config/zohara/extensions.json"), text).unwrap();
-            self.places().chosen()
+            self.places().chosen().map(|(_, theme)| theme)
         }
 
         /// Installs a theme whose keys have this gap, to tell them apart.
@@ -152,6 +163,7 @@ mod tests {
         assert_eq!(w.places().stamp(), None);
         w.install("org.example.a", 3);
         assert_eq!(w.choose(ON).map(|t| t.keys.gap), Some(3));
+        assert_eq!(w.places().chosen().map(|(id, _)| id).as_deref(), Some("org.example.a"));
         assert!(w.places().stamp().is_some());
         assert_eq!(w.choose(&ON.replace("\"enabled\":true", "\"enabled\":false")), None);
         assert_eq!(w.choose(&ON.replace("\"on\":true", "\"on\":false")), None);

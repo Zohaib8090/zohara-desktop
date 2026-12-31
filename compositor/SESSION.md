@@ -945,6 +945,8 @@ Settings > Apps > Extensions > Keyboard theme. Without one the keyboard looks as
   Extensions being off all give the normal look. The reason goes to the shell's log.
 * **Read by the shell itself**, from `~/.config/zohara/extensions.json` and `/usr/share/zohara/extensions/<id>/` (`shell-services/src/osk_theme.rs`): when
   the keyboard is shown, and while it shows, when the choice was written again. The program that runs extensions has no part in it.
+* **Says what it wears.** The shell writes the theme's id, or `normal`, to `$XDG_RUNTIME_DIR/zohara-keyboard-theme-<display>`. Settings reads it: without that
+  file the shell that runs is from before the themes (it was updated, and nobody signed out since).
 * **The same size.** The keyboard takes 300 pixels with every theme, so nothing changes for the windows above it.
 * **Password fields** show no press with a theme either: it is the keyboard that leaves the press out, not the look.
 * **Not the lock screen.** Its keyboard is in `zohara-lock` and has no themes.

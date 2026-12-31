@@ -204,6 +204,7 @@ impl Keyboard {
         this.connect_handle();
         this.dress();
         this.lay_out();
+        this.sync_theme(true);
         this.watch();
         this
     }
@@ -237,7 +238,8 @@ impl Keyboard {
         if self.theme_stamp.replace(stamp) == stamp && !anyway {
             return;
         }
-        let theme = files.chosen();
+        let (id, theme) = files.chosen().unzip();
+        theme_file::tell(id.as_deref());
         if *self.theme.borrow() != theme {
             *self.theme.borrow_mut() = theme;
             self.dress();
@@ -457,11 +459,10 @@ impl Keyboard {
             Step::Hide => self.hide(),
             Step::Keep => {}
         }
-        if self.shown.get() {
-            self.sync_theme(false);
-            if self.sync_layout() {
-                self.refresh();
-            }
+        // also while it is hidden: Settings says at once whether the chosen theme is on
+        self.sync_theme(false);
+        if self.shown.get() && self.sync_layout() {
+            self.refresh();
         }
         glib::ControlFlow::Continue
     }
