@@ -34,7 +34,8 @@ optdepends=(
     'libva-mesa-driver: screen recordings encoded by an AMD graphics card'
     'intel-media-driver: screen recordings encoded by an Intel graphics card'
 )
-backup=('etc/pam.d/zohara-lock')
+backup=('etc/pam.d/zohara-lock' 'etc/sddm.conf.d/90-zohara-greeter.conf')
+install=zohara-compositor.install
 options=('!lto')
 
 build() {
@@ -70,6 +71,11 @@ package() {
     install -Dm644 "$root/packaging/zohara.desktop" "$pkgdir/usr/share/wayland-sessions/zohara.desktop"
     install -Dm644 "$root/packaging/zohara-portals.conf" "$pkgdir/usr/share/xdg-desktop-portal/zohara-portals.conf"
     install -Dm644 "$root/packaging/share-portal.conf" "$pkgdir/usr/share/zohara/share-portal.conf"
+    # the sign-in screen (SDDM)
+    for f in "$root"/packaging/sddm/zohara/*; do
+        install -Dm644 "$f" "$pkgdir/usr/share/sddm/themes/zohara/${f##*/}"
+    done
+    install -Dm644 "$root/packaging/sddm/90-zohara-greeter.conf" "$pkgdir/etc/sddm.conf.d/90-zohara-greeter.conf"
     install -Dm644 "$root/packaging/zohara-session.target" "$pkgdir/usr/lib/systemd/user/zohara-session.target"
     install -Dm644 "$root/compositor/SESSION.md" "$pkgdir/usr/share/doc/$pkgname/SESSION.md"
     install -Dm644 "$root/THIRD-PARTY-LICENSES.md" "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-LICENSES.md"
