@@ -1,12 +1,11 @@
 # session: start-zshell.sh
 # env: ZOHARA_BACKLIGHT_DIR=/tmp/nobacklight
 # Bluetooth pairing in quick settings, with a pretend org.bluez (guest/fake-devices.py bluez, which logs to
-# /tmp/fake-bluez.log). "Add a device" starts discovery and registers the agent; the speaker is found only while the page
+# /tmp/fake-bluez.log). The Bluetooth page starts discovery and registers the agent by itself; the speaker is found only while the page
 # is open. Stranger asks for a number to compare (Yes), Kitchen speaker asks for a PIN that is typed (its digits must not
 # reach the shell's log). A question that the person did not start from the page is refused. Cancel on the card stops
 # discovery and takes the agent away. Forget asks first, and only Forget removes the device.
-# The click positions were read from the pictures 100-*; the panel grows upwards from the bar. The checks read the logs, so they
-# do not depend on where a click lands, but a click that misses fails them.
+# The controls are clicked where the shell says they are (its `quick:at` line).
 from drive import HERE, ENV, vm
 import os
 RT = 'export XDG_RUNTIME_DIR=/run/user/1000; '
@@ -14,14 +13,23 @@ bluez = lambda: sh('cat /tmp/fake-bluez.log')
 shell_log = lambda: sh('cat /tmp/wmtest/shell.log')
 # the quick panel's card is right-aligned; rows below are those of test 86
 TILE_BLUETOOTH = (995, 514)
-# in the Bluetooth page's header, which stands 44 points higher for each paired device
-add_device = lambda paired: (1110, 712 - 44 * paired)
-PAIR_LAST = (1215, 711)        # the pairing page's last row: Stranger at first (a number), then Kitchen speaker (a PIN)
-YES = (974, 552)
-FORGET_OLD_PHONE = (1117, 669)  # Forget on Old phone: the third paired row once Kitchen speaker is paired too
-FORGET_YES = (984, 668)
 def click(x, y, wait=2):
     vm.move(x, y); nap(0.4); button(True); nap(0.1); button(False); nap(wait)
+events = lambda: sh('cat /tmp/wmtest/events.log').splitlines()
+def places():
+    lines = [e for e in events() if e.startswith('quick:at ')]
+    return {n: tuple(map(int, b.split(','))) for n, b in (w.split('=') for w in lines[-1].split()[1:])} if lines else {}
+def press(name, wait=2):
+    box = places().get(name)
+    if box is None:
+        check(f'the control {name} is on the panel', False, sorted(places()))
+        return
+    x, y, w, h = box
+    click(x + w // 2, y + h // 2, wait)
+# the last of the devices nearby: Stranger at first (a number), then Kitchen speaker (a PIN)
+def pair_last(wait):
+    rows = sorted(n for n in places() if n.startswith('qs-bt-pair-'))
+    press(rows[-1] if rows else 'qs-bt-pair-0', wait)
 def ask(line):
     sh(f'echo "{line}" >> /tmp/fake-bluez.cmd'); nap(2)
 # A folder with a light that says nothing: no brightness slider, neither the backlight's nor (the VM has no backlight)
@@ -38,15 +46,16 @@ try:
 
     key('meta_l', 'a'); nap(4); shot('100-panel')
     click(*TILE_BLUETOOTH, wait=4); shot('100-bluetooth')
-    click(*add_device(2), wait=4); shot('100-pairing')
+    shot('100-nearby')
+    check("devices nearby are offered without being asked for", any(n.startswith('qs-bt-pair-') for n in places()), sorted(places()))
     check("the search starts with the page", 'StartDiscovery' in bluez() and 'agent registered' in bluez(), bluez())
 
     ask('ask CC confirm')
     check("an agent question nobody started is refused", 'unsolicited CC confirm refused' in bluez() and
           'Rejected' in bluez(), bluez())
 
-    click(*PAIR_LAST, wait=4); shot('100-compare')
-    click(*YES, wait=4)
+    pair_last(4); shot('100-compare')
+    press('qs-bt-yes', 4)
     check("the number is confirmed and the device trusted and connected",
           'agent RequestConfirmation answered' in bluez() and 'Trusted=True' in bluez() and 'Connect ()' in bluez(), bluez())
     shot('100-paired')
@@ -55,20 +64,26 @@ try:
     check("closing the card stops the search and takes the agent away",
           'StopDiscovery' in bluez() and 'agent unregistered' in bluez(), bluez())
 
+    key('meta_l', 'a'); nap(4)
+    click(*TILE_BLUETOOTH, wait=4)
+    stops = bluez().count('StopDiscovery')
+    press('qs-back', 3)
+    check("going back stops the search too", bluez().count('StopDiscovery') == stops + 1, bluez())
+    key('esc'); nap(2)
+
     # a PIN: the digits are typed here, and must not reach the log
     key('meta_l', 'a'); nap(4)
     click(*TILE_BLUETOOTH, wait=4)
-    click(*add_device(3), wait=4)
-    click(*PAIR_LAST, wait=3); shot('100-pin')
+    pair_last(3); shot('100-pin')
     typ('1234'); key('ret'); nap(4)
     check("the PIN is handed to the device", 'agent RequestPinCode answered' in bluez(), bluez())
     key('esc'); nap(2)
 
     key('meta_l', 'a'); nap(4)
     click(*TILE_BLUETOOTH, wait=4)
-    click(*FORGET_OLD_PHONE, wait=3); shot('100-forget-question')
+    press('qs-bt-forget-2', 3); shot('100-forget-question')
     check("Forget asks first", 'RemoveDevice' not in bluez(), bluez())
-    click(*FORGET_YES, wait=3)
+    press('qs-bt-forget-yes', 3)
     check("and only then the device is removed", 'RemoveDevice' in bluez(), bluez())
 
     # the device takes back its question while it is open (Agent1.Cancel, no arguments), then BlueZ releases the agent
@@ -77,8 +92,7 @@ try:
     ask('unpair EE')
     key('meta_l', 'a'); nap(4)
     click(*TILE_BLUETOOTH, wait=4)
-    click(*add_device(2), wait=4)
-    click(*PAIR_LAST, wait=3); shot('100-cancel-question')
+    pair_last(3); shot('100-cancel-question')
     ask('cancel'); shot('100-cancelled')
     check("the shell answers the device's Cancel", 'agent Cancel answered' in bluez(), bluez())
     check("and the open question is refused", 'agent RequestPinCode refused' in bluez(), bluez())

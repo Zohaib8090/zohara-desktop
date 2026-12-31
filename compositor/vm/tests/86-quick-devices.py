@@ -19,6 +19,14 @@ def ask(words):
     sh(ENV + f' python3 -c "{code}" \'{words}\''); nap(2)
 def click(x, y, wait=2):
     vm.move(x, y); nap(0.4); button(True); nap(0.1); button(False); nap(wait)
+def press(name, wait=4):
+    lines = [e for e in events() if e.startswith('quick:at ')]
+    places = dict(w.split('=') for w in lines[-1].split()[1:]) if lines else {}
+    if name not in places:
+        check(f'the control {name} is on the panel', False, sorted(places))
+        return
+    x, y, w, h = map(int, places[name].split(','))
+    click(x + w // 2, y + h // 2, wait)
 source = sh(RT + 'pactl get-default-source').strip()
 # A folder with a light that says nothing: no brightness slider, neither the backlight's nor (the VM has no backlight)
 # the software one, so the rows stand where the clicks expect them.
@@ -56,12 +64,12 @@ try:
     shot('861-moved')
 
     click(995, 256, 4); shot('862-bluetooth')
-    # the page: a header with the switch, then one row for each paired device, each with its button at the right
-    click(1200, 667, 4)
+    # the page: a header with the switch, one row for each paired device, then the devices nearby
+    press('qs-bt-connect-0')
     check("Disconnect reaches the headset", 'dev_AA_00_00_00_00_01 Disconnect' in bluez(), bluez())
-    click(1211, 711, 4)
+    press('qs-bt-connect-1')
     check("Connect reaches the other one", 'dev_BB_00_00_00_00_01 Connect' in bluez(), bluez())
-    click(1230, 624, 4)
+    press('qs-bt-switch')
     check("the switch turns Bluetooth off", 'hci0 Powered=False' in bluez(), bluez())
     shot('863-bluetooth-off')
     key('esc'); nap(2)
