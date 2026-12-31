@@ -34,14 +34,14 @@ mod wifi_page;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
     Main,
-    /// The paired Bluetooth devices, and the Bluetooth switch.
+    /// The Bluetooth switch, the paired devices, and the ones nearby: the search runs while this page is open.
     Bluetooth,
-    /// The search for devices to pair, and the questions BlueZ asks while one is paired.
-    Pairing,
     /// The programs that play, each with its level and output; the outputs and microphones with their ports.
     Sound,
-    /// Every Wi-Fi network, a hidden one by name, the VPN connections and the hotspot.
+    /// Every Wi-Fi network, a hidden one by name, and the VPN connections.
     Network,
+    /// The hotspot this computer makes.
+    Hotspot,
     /// The tiles: which are shown, and in which order.
     Edit,
     /// The accessibility choices: keys, pointer, magnifier, colour filter, animations and the text size.
@@ -103,7 +103,7 @@ struct Now {
     tiles: Vec<Entry>,
     /// The VPN connections: read only while the network page is open.
     vpns: Vec<nm::Vpn>,
-    /// The hotspot, if there is one: read while the network page is open or a network is in use.
+    /// The hotspot, if there is one: read for its tile and its page, and to keep it out of the list of networks.
     hotspot: Option<nm::Hotspot>,
     /// The hotspot's password: read only when the person asked to see it.
     secret: Option<String>,
@@ -128,8 +128,7 @@ fn read(page: Page, reveal: bool) -> Now {
     } else {
         Vec::new()
     };
-    // asked for on the network page, and when a network is in use: that may be the hotspot itself
-    let hotspot = if page == Page::Network {
+    let hotspot = if matches!(page, Page::Main | Page::Network | Page::Hotspot) {
         nm::hotspot()
     } else {
         None
@@ -171,7 +170,7 @@ fn read(page: Page, reveal: bool) -> Now {
         tiles: shell_services::tiles::load(),
         vpns: if page == Page::Network { nm::vpns() } else { Vec::new() },
         hotspot,
-        secret: if page == Page::Network && reveal {
+        secret: if page == Page::Hotspot && reveal {
             nm::hotspot_password()
         } else {
             None
@@ -310,9 +309,9 @@ pub struct QuickSettings {
     media_view: RefCell<Option<MediaView>>,
     /// The paired device whose removal waits for the person's yes.
     forgetting: RefCell<Option<String>>,
-    /// The pairing page is told of BlueZ's changes once it is open.
+    /// The Bluetooth page is told of BlueZ's changes once it has been open.
     listening: Cell<bool>,
-    /// What the pairing page shows, so that it is drawn again only when that changes (a typed PIN is kept).
+    /// What the Bluetooth page showed of the search, so that it is drawn again only when that changes (a typed PIN is kept).
     drawn: RefCell<String>,
     /// The camera button was pressed: its choices are shown.
     shot_choices: Cell<bool>,
@@ -323,6 +322,8 @@ pub struct QuickSettings {
     reveal: Cell<bool>,
     /// The Wi-Fi network whose forgetting waits for the person's yes.
     net_forget: RefCell<Option<String>>,
+    /// The network page shows the fields of a hidden network: the person asked for them.
+    hidden_open: Cell<bool>,
     /// The tile moved last in the Edit page: it keeps the keyboard focus when the page is drawn again.
     focus_tile: Cell<Option<Tile>>,
     /// What the accessibility page showed last (see `access_page::access_key`): drawn again only when that changes.
@@ -428,6 +429,7 @@ impl QuickSettings {
             access_key: RefCell::default(),
             reveal: Cell::new(false),
             net_forget: RefCell::default(),
+            hidden_open: Cell::new(false),
             focus_tile: Cell::new(None),
             parts: RefCell::default(),
             drawn_page: Cell::new(None),
@@ -514,6 +516,9 @@ impl QuickSettings {
         self.forget_choices();
         self.stop_search();
         self.page.set(to);
+        if to == Page::Bluetooth {
+            self.start_search();
+        }
         self.shot_choices.set(false);
         self.win.present();
         self.event("quick:opened");
@@ -524,6 +529,7 @@ impl QuickSettings {
         self.session.set(session);
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
+            let mut ticks = 0u32;
             loop {
                 glib::timeout_future(std::time::Duration::from_secs(1)).await;
                 let Some(this) = weak.upgrade() else {
@@ -587,6 +593,16 @@ impl QuickSettings {
                         }
                         this.show_playing(track);
                     }
+                    // a device connected or disconnected elsewhere is followed; never while a question is answered
+                    Page::Bluetooth => {
+                        let Some(this) = weak.upgrade() else {
+                            return;
+                        };
+                        ticks += 1;
+                        if ticks % 3 == 0 && Bluez::get().question().is_none() {
+                            this.refresh();
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -648,7 +664,7 @@ impl QuickSettings {
         // what was typed or shown as a password does not stay in the panel, to be seen at its next opening
         let shown_password = self.reveal.replace(false);
         self.hot_step.set(HotStep::Shown);
-        if asked || shown_password || matches!(self.page.get(), Page::Network | Page::Pairing) {
+        if asked || shown_password || matches!(self.page.get(), Page::Network | Page::Hotspot) {
             self.clear();
         }
         self.event("quick:closed");
@@ -675,6 +691,7 @@ impl QuickSettings {
         }
         self.net_forget.borrow_mut().take();
         self.hot_step.set(HotStep::Shown);
+        self.hidden_open.set(false);
     }
 
     /// Starts a drawing of the page. Another page than the one drawn starts from an empty panel.
@@ -714,22 +731,18 @@ impl QuickSettings {
     /// Leaves the search for devices: discovery stops, BlueZ is no longer answered, and what is held is refused.
     fn stop_search(&self) {
         self.forgetting.borrow_mut().take();
-        if self.page.get() == Page::Pairing {
+        if self.page.get() == Page::Bluetooth {
             Bluez::get().scan_stop();
         }
     }
 
-    /// Opens the "Add a device" page: the search starts and stops with the page.
-    fn open_pairing(self: &Rc<Self>) {
-        self.forgetting.borrow_mut().take();
-        self.note.borrow_mut().take();
-        self.page.set(Page::Pairing);
+    /// Starts looking for devices nearby, and answering the questions BlueZ asks while one is paired.
+    fn start_search(self: &Rc<Self>) {
         self.listen();
         Bluez::get().scan_start();
-        self.draw_pairing();
     }
 
-    /// Once: BlueZ's changes redraw the pairing page (when what it shows changed) and the paired list.
+    /// Once: BlueZ's changes draw the Bluetooth page again, when what it shows of them changed.
     fn listen(self: &Rc<Self>) {
         if self.listening.replace(true) {
             return;
@@ -740,10 +753,8 @@ impl QuickSettings {
                 return false;
             };
             if this.win.is_visible() {
-                match this.page.get() {
-                    Page::Pairing if this.pairing_key() != *this.drawn.borrow() => this.draw_pairing(),
-                    Page::Bluetooth => this.refresh(),
-                    _ => {}
+                if this.page.get() == Page::Bluetooth && this.pairing_key() != *this.drawn.borrow() {
+                    this.refresh();
                 }
             }
             true
@@ -803,13 +814,6 @@ impl QuickSettings {
     }
 
     fn draw(self: &Rc<Self>, now: &Now) {
-        if self.page.get() == Page::Pairing {
-            // nothing of `now` is on this page: it follows BlueZ
-            if self.pairing_key() != *self.drawn.borrow() {
-                self.draw_pairing();
-            }
-            return;
-        }
         self.looking.set(
             self.page.get() == Page::Network
                 && now.network.wifi_on == Some(true)
@@ -821,9 +825,9 @@ impl QuickSettings {
             Page::Bluetooth => self.draw_bluetooth(&mut sheet, now),
             Page::Sound => self.draw_sound(&mut sheet, now),
             Page::Network => self.draw_network(&mut sheet, now),
+            Page::Hotspot => self.draw_hotspot(&mut sheet, now),
             Page::Edit => self.draw_tiles(&mut sheet, now),
             Page::Access => self.draw_access(&mut sheet, now),
-            Page::Pairing => {}
         }
         self.done(sheet);
         if self.page.get() == Page::Edit {
@@ -866,6 +870,7 @@ impl QuickSettings {
                 now.text.map(|t| t.factor),
                 now.access.as_ref().map(|a| a.any_on()),
                 now.tablet,
+                now.hotspot.as_ref().map(|spot| spot.on),
                 system::airplane_began(),
             )
         );
@@ -1067,7 +1072,7 @@ impl QuickSettings {
         battery.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         // at the left: the buttons on the right keep their places
         let nets = Button::from_icon_name("network-wireless-symbolic");
-        nets.set_tooltip_text(Some("Networks, VPN and hotspot"));
+        nets.set_tooltip_text(Some("Networks and VPN"));
         nets.set_widget_name("qs-net");
         let weak = Rc::downgrade(self);
         nets.connect_clicked(move |_| {
@@ -1252,8 +1257,12 @@ impl QuickSettings {
 
     /// Opens a page of the panel from another: nothing of the last page is kept.
     fn open_page(self: &Rc<Self>, to: Page) {
+        self.stop_search();
         self.forget_choices();
         self.page.set(to);
+        if to == Page::Bluetooth {
+            self.start_search();
+        }
         self.refresh();
         if to == Page::Network {
             self.look_for_networks();
@@ -1637,41 +1646,40 @@ impl QuickSettings {
         } else if now.devices.is_empty() {
             sheet.still("none", "", || Label::new(Some("No paired devices")));
         }
+        // the same question keeps its card, and what is typed in it
+        if let Some(question) = Bluez::get().question() {
+            let key = format!("{:?}@{}", question.ask, question.device);
+            sheet.still("question", &key, || self.question_card(&question));
+        }
         // nothing can be connected while it is off
         let reachable = if now.bluetooth == Some(false) { &[][..] } else { &now.devices[..] };
-        for device in reachable {
+        for (place, device) in reachable.iter().enumerate() {
             let forgetting = self.forgetting.borrow().as_deref() == Some(device.path.as_str());
             let battery = device.battery.filter(|_| device.connected);
-            let key = format!("{:?}", (&device.name, device.connected, battery, forgetting));
-            sheet.still(&format!("device-{}", device.path), &key, || self.device_row(device, forgetting));
+            let key = format!("{:?}", (place, &device.name, device.connected, battery, forgetting));
+            sheet.still(&format!("device-{}", device.path), &key, || self.device_row(place, device, forgetting));
+        }
+        if now.bluetooth != Some(false) {
+            self.nearby_parts(sheet);
         }
         self.note_part(sheet);
+        *self.drawn.borrow_mut() = self.pairing_key();
     }
 
     fn bluetooth_head(self: &Rc<Self>, state: Option<bool>) -> GtkBox {
         let back = Button::from_icon_name("go-previous-symbolic");
         back.set_tooltip_text(Some("Back"));
+        back.set_widget_name("qs-back");
         let weak = Rc::downgrade(self);
         back.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
-                this.page.set(Page::Main);
-                this.refresh();
+                this.open_page(Page::Main);
             }
         });
         let head = Self::head(&back, "Bluetooth");
         if let Some(on) = state {
-            // before the switch, so that the switch and the rows below keep their places
-            if on {
-                let add = Button::with_label("Add a device");
-                let weak = Rc::downgrade(self);
-                add.connect_clicked(move |_| {
-                    if let Some(this) = weak.upgrade() {
-                        this.open_pairing();
-                    }
-                });
-                head.append(&add);
-            }
             let switch = Button::with_label(if on { "On" } else { "Off" });
+            switch.set_widget_name("qs-bt-switch");
             if on {
                 switch.add_css_class("on");
             }
@@ -1687,7 +1695,7 @@ impl QuickSettings {
     }
 
     /// One paired device, with the question under it while its removal waits.
-    fn device_row(self: &Rc<Self>, device: &Device, forgetting: bool) -> GtkBox {
+    fn device_row(self: &Rc<Self>, place: usize, device: &Device, forgetting: bool) -> GtkBox {
         let card = GtkBox::new(Orientation::Vertical, 10);
         let row = GtkBox::new(Orientation::Horizontal, 8);
         row.append(&Image::from_icon_name("bluetooth-symbolic"));
@@ -1701,6 +1709,7 @@ impl QuickSettings {
         }
         let (path, connect) = (device.path.clone(), !device.connected);
         let button = Button::with_label(if connect { "Connect" } else { "Disconnect" });
+        button.set_widget_name(&format!("qs-bt-connect-{place}"));
         if device.connected {
             button.add_css_class("on");
         }
@@ -1716,6 +1725,7 @@ impl QuickSettings {
         });
         // before the connect button, so that the connect button keeps its place at the right
         let forget = Button::with_label("Forget");
+        forget.set_widget_name(&format!("qs-bt-forget-{place}"));
         let weak = Rc::downgrade(self);
         let path = device.path.clone();
         forget.connect_clicked(move |_| {
@@ -1742,6 +1752,7 @@ impl QuickSettings {
         card.append(&text);
         let row = GtkBox::new(Orientation::Horizontal, 8);
         let yes = Button::with_label("Forget");
+        yes.set_widget_name("qs-bt-forget-yes");
         let weak = Rc::downgrade(self);
         let device = path.to_owned();
         yes.connect_clicked(move |_| {
@@ -1776,29 +1787,10 @@ impl QuickSettings {
         });
     }
 
-    /// The "Add a device" page: the question BlueZ asks (if any), what is found, and a Pair button for each device.
-    fn draw_pairing(self: &Rc<Self>) {
+    /// The devices nearby that can be paired, with a Pair button each, under what the search says.
+    fn nearby_parts(self: &Rc<Self>, sheet: &mut Sheet) {
         let bluez = Bluez::get();
-        let mut sheet = self.sheet(None);
-        sheet.still("head", "", || {
-            let back = Button::from_icon_name("go-previous-symbolic");
-            back.set_tooltip_text(Some("Back"));
-            let weak = Rc::downgrade(self);
-            back.connect_clicked(move |_| {
-                if let Some(this) = weak.upgrade() {
-                    this.stop_search();
-                    this.page.set(Page::Bluetooth);
-                    this.refresh();
-                }
-            });
-            Self::head(&back, "Add a device")
-        });
-
-        // the same question keeps its card, and what is typed in it
-        if let Some(question) = bluez.question() {
-            let key = format!("{:?}@{}", question.ask, question.device);
-            sheet.still("question", &key, || self.question_card(&question));
-        }
+        sheet.still("nearby", "", || heading("Nearby devices"));
         let started = bluez.started();
         let status = match bluez.search() {
             _ if started.is_some() && bluez.stopped() => STOPPED,
@@ -1815,8 +1807,8 @@ impl QuickSettings {
                 label
             });
         }
-        for device in bluez.found() {
-            let key = format!("{:?}", (&device.name, icon_names(device.kind), started.is_some()));
+        for (place, device) in bluez.found().into_iter().enumerate() {
+            let key = format!("{:?}", (place, &device.name, icon_names(device.kind), started.is_some()));
             sheet.still(&format!("found-{}", device.path), &key, || {
                 let row = GtkBox::new(Orientation::Horizontal, 8);
                 row.append(&Image::from_gicon(&gio::ThemedIcon::from_names(icon_names(device.kind))));
@@ -1826,6 +1818,7 @@ impl QuickSettings {
                 name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 row.append(&name);
                 let pair = Button::with_label("Pair");
+                pair.set_widget_name(&format!("qs-bt-pair-{place}"));
                 pair.set_sensitive(started.is_none());
                 let weak = Rc::downgrade(self);
                 let path = device.path.clone();
@@ -1838,12 +1831,9 @@ impl QuickSettings {
                 row
             });
         }
-        self.note_part(&mut sheet);
-        self.done(sheet);
-        *self.drawn.borrow_mut() = self.pairing_key();
     }
 
-    /// What the pairing page shows, as text: a change in it draws the page again.
+    /// What the Bluetooth page shows of the search, as text: a change in it draws the page again.
     fn pairing_key(&self) -> String {
         let bluez = Bluez::get();
         let question = bluez.question().map(|q| format!("{:?}@{}", q.ask, q.device));
@@ -1870,6 +1860,7 @@ impl QuickSettings {
                 let row = GtkBox::new(Orientation::Horizontal, 8);
                 let yes = Button::with_label("Yes");
                 yes.add_css_class("on");
+                yes.set_widget_name("qs-bt-yes");
                 yes.connect_clicked(|_| {
                     Bluez::get().answer(true);
                 });
@@ -1928,11 +1919,11 @@ impl QuickSettings {
                 Ok(()) => "Paired and connected.".to_owned(),
                 Err(text) => text,
             });
-            if this.win.is_visible() && this.page.get() == Page::Pairing {
-                this.draw_pairing();
+            if this.win.is_visible() && this.page.get() == Page::Bluetooth {
+                this.refresh();
             }
         });
-        self.draw_pairing();
+        self.refresh();
     }
 
     /// The first `most` networks of a scan, and the one a password is typed for, whether the scan saw it or not.
