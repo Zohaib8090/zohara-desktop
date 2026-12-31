@@ -403,6 +403,23 @@ impl Action {
         matches!(self, Self::TouchpadToggle | Self::TouchpadOn | Self::TouchpadOff)
     }
 
+    /// The keys that step a level go on while they are held. The others act once a press.
+    pub fn repeats_when_held(self) -> bool {
+        matches!(
+            self,
+            Self::VolumeUp
+                | Self::VolumeDown
+                | Self::VolumeUpFine
+                | Self::VolumeDownFine
+                | Self::BrightnessUp
+                | Self::BrightnessDown
+                | Self::BrightnessUpFine
+                | Self::BrightnessDownFine
+                | Self::KeyboardLightUp
+                | Self::KeyboardLightDown
+        )
+    }
+
     /// What `zohara-shell --media` is told for this action.
     pub fn media(self) -> Option<&'static str> {
         Some(match self {
@@ -1949,6 +1966,12 @@ mod tests {
 
     fn mods(ctrl: bool, alt: bool, shift: bool, logo: bool) -> ModifiersState {
         ModifiersState { ctrl, alt, shift, logo, ..Default::default() }
+    }
+
+    #[test]
+    fn only_the_level_keys_repeat() {
+        assert!(Action::VolumeUp.repeats_when_held() && Action::BrightnessDown.repeats_when_held());
+        assert!(!Action::VolumeMute.repeats_when_held() && !Action::MediaNext.repeats_when_held() && !Action::Lock.repeats_when_held());
     }
 
     #[test]

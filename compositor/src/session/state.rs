@@ -198,6 +198,8 @@ pub struct State {
     pub popup_grab: Option<(WlSurface, PopupGrab<State>)>,
     /// Keys used as shortcuts, whose release programs must not see either.
     pub suppressed_keys: std::collections::HashSet<smithay::backend::input::Keycode>,
+    /// Which held key is repeating its action: a newer press counts on, and the older repeat stops.
+    pub key_repeat: u64,
     /// Super held: whether it is still pressed alone, so that its release opens the start menu.
     pub super_alone: crate::key_hints::Alone,
     /// A key with a release or hold shortcut that is down.
@@ -446,6 +448,7 @@ impl State {
             popups: PopupManager::default(),
             popup_grab: None,
             suppressed_keys: Default::default(),
+            key_repeat: 0,
             super_alone: Default::default(),
             timed_keys: Default::default(),
             tablet: Default::default(),
