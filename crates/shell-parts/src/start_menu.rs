@@ -556,7 +556,11 @@ pub fn build_start_menu(
                 close();
             }
             if let Some(cb) = &ev {
-                cb(&format!("power:{action}"));
+                // what ends the session is asked about first, in a box of its own
+                match action {
+                    "restart" | "shutdown" | "logout" => cb(&format!("power-ask:{action}")),
+                    _ => cb(&format!("power:{action}")),
+                }
             }
         });
         power_box.append(&act_btn);
