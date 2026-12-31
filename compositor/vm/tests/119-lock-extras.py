@@ -37,9 +37,9 @@ def differs(a, b, box):
     return float((r.stderr.split() or ['0'])[0])
 
 CORNER, LAYOUT, MESSAGE = '410x34+640+16', '200x36+1064+16', '700x30+290+142'
-BUTTONS, TITLE, FIELD = '268x48+506+736', '600x24+340+710', '340x52+470+475'
+BUTTONS, TITLE, FIELD = '184x48+548+736', '600x24+340+710', '340x52+470+475'
 BUTTON = '#2C3654'
-PREVIOUS, PLAY, NEXT = (548, 760), (640, 760), (732, 760)
+PREVIOUS, PLAY, NEXT = (572, 760), (640, 760), (708, 760)
 
 def settings(text):
     sh(f'mkdir -p ~/.config/zohara && cat > {CFG}', text.encode()); nap(3.5)
@@ -68,13 +68,13 @@ try:
     check("the desktop's wallpaper is behind it, darkened", all(near('1190-locked', x, y, c) for (x, y), c in corners), [pixel('1190-locked', *p) for p, _ in corners])
     check("the corner says the network and the battery", bright('1190-locked', CORNER) > 150, bright('1190-locked', CORNER))
     check("the person's own line is above the clock", bright('1190-locked', MESSAGE) > 200, bright('1190-locked', MESSAGE))
-    check("the player's three buttons are there", colour('1190-locked', BUTTONS, BUTTON) > 8000, colour('1190-locked', BUTTONS, BUTTON))
+    check("the player's three buttons are there", bright('1190-locked', BUTTONS) > 1200, bright('1190-locked', BUTTONS))
     check("with its title, as the settings ask", bright('1190-locked', TITLE) > 100, bright('1190-locked', TITLE))
 
     battery(7, 'Discharging'); nap(7); shot('1191-battery')
     check("the battery line follows the battery", differs('1190-locked', '1191-battery', CORNER) > 30, differs('1190-locked', '1191-battery', CORNER))
 
-    check("two layouts give a layout button", colour('1191-battery', LAYOUT, BUTTON) > 4000, colour('1191-battery', LAYOUT, BUTTON))
+    check("two layouts give a layout button", bright('1191-battery', LAYOUT) > 80, bright('1191-battery', LAYOUT))
     click(1164, 34); vm.move(300, 650); nap(1); shot('1192-german')
     check("a click on it takes the next layout", differs('1191-battery', '1192-german', LAYOUT) > 30, differs('1191-battery', '1192-german', LAYOUT))
     key('meta_l', 'spc'); nap(1); shot('1193-english')
@@ -82,7 +82,7 @@ try:
 
     finger(f'tap {PLAY[0]} {PLAY[1]}'); nap(2); shot('1194-paused')
     check("play or pause reaches the player", told() == ['PlayPause'], told())
-    check("and the button then says Play", differs('1193-english', '1194-paused', '84x48+598+736') > 30, differs('1193-english', '1194-paused', '84x48+598+736'))
+    check("and the button then says Play", differs('1193-english', '1194-paused', '48x48+616+736') > 30, differs('1193-english', '1194-paused', '48x48+616+736'))
     finger(f'tap {NEXT[0]} {NEXT[1]}'); nap(1); finger(f'tap {PREVIOUS[0]} {PREVIOUS[1]}'); nap(1)
     check("next and previous reach it too", told() == ['PlayPause', 'Next', 'Previous'], told())
 
@@ -92,16 +92,16 @@ try:
     check("the right password unlocks", running() == '', running())
 
     settings(WITH.replace('"full"', '"controls"')); lock('1197-controls')
-    check("`controls` shows the buttons and no title", colour('1197-controls', BUTTONS, BUTTON) > 8000 and bright('1197-controls', TITLE) < 20, (colour('1197-controls', BUTTONS, BUTTON), bright('1197-controls', TITLE)))
+    check("`controls` shows the buttons and no title", bright('1197-controls', BUTTONS) > 1200 and bright('1197-controls', TITLE) < 20, (bright('1197-controls', BUTTONS), bright('1197-controls', TITLE)))
     unlock()
     settings(WITH.replace('"full"', '"off"')); lock('1198-off')
-    check("`off` shows no buttons", running() != '' and colour('1198-off', BUTTONS, BUTTON) < 500, colour('1198-off', BUTTONS, BUTTON))
+    check("`off` shows no buttons", running() != '' and bright('1198-off', BUTTONS) < 100, bright('1198-off', BUTTONS))
     unlock()
 
     player('hang'); settings('[lock]\nmedia = "full"\n'); lock('1199-hang')
     typ('abc'); shot('1199b-dots')
     check("a player that answers nothing does not hold up typing", colour('1199b-dots', FIELD, '#FFFFFF') > 90, colour('1199b-dots', FIELD, '#FFFFFF'))
-    check("and gets no buttons", colour('1199b-dots', BUTTONS, BUTTON) < 500, colour('1199b-dots', BUTTONS, BUTTON))
+    check("and gets no buttons", bright('1199b-dots', BUTTONS) < 100, bright('1199b-dots', BUTTONS))
     key('esc'); unlock()
     check("nor the unlock", running() == '', running())
 

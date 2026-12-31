@@ -138,6 +138,9 @@ struct App {
     shaking: Option<Instant>,
     login: String,
     name: String,
+    home: String,
+    /// The person's picture once it is read (`background::watch_face`).
+    face: Option<Vec<u8>>,
     font: Option<FontVec>,
     answers: Sender<Result<(), String>>,
     /// Where the answer to "has the account no password?" goes (`look_at_account`).
@@ -202,6 +205,7 @@ impl App {
             time: time.map(|t| (t.hour, t.minute)),
             date: time.map(|t| (t.weekday, t.day, t.month)),
             name: &self.name,
+            face: self.face.as_deref(),
             characters: self.entry.characters(),
             revealed,
             status: &self.entry.status,
@@ -714,6 +718,8 @@ fn run() -> Result<u8, String> {
         shaking: None,
         login: user.login,
         name: user.shown,
+        home: user.home,
+        face: None,
         font: draw::load_font(),
         answers,
         account: None,
@@ -796,6 +802,18 @@ fn start_extras(app: &mut App) {
     match heard {
         Ok(_) => background::watch(&app.settings.wallpaper, picture),
         Err(e) => without("wallpaper", &e),
+    }
+
+    let (face, read) = channel();
+    let heard = handle.insert_source(read, |event, (), app: &mut App| {
+        if let Event::Msg(face) = event {
+            app.face = Some(face);
+            app.draw_all();
+        }
+    });
+    match heard {
+        Ok(_) => background::watch_face(&app.login, &app.home, face),
+        Err(e) => without("picture of the person", &e),
     }
 
     let (changes, told) = channel();

@@ -8,6 +8,7 @@ use crate::osk::Hold;
 use crate::{
     entry::Status,
     keys::Act,
+    background::FACE,
     layout::{Layout, MOST_DOTS, NOTES, Place, Rect, Target, dot_row},
     media::{Control, Playing},
 };
@@ -30,6 +31,8 @@ pub struct Show<'a> {
     /// Weekday (0 is Sunday), day, month (1 to 12).
     pub date: Option<(u8, u8, u8)>,
     pub name: &'a str,
+    /// The person's picture, `FACE` by `FACE` pixels, blue first; else their first letter is shown.
+    pub face: Option<&'a [u8]>,
     pub characters: usize,
     /// The characters typed, while the eye holds them open (only when the eye is offered); borrowed, never copied.
     pub revealed: Option<&'a str>,
@@ -159,6 +162,73 @@ impl Canvas<'_> {
         }
     }
 
+    /// A round spot.
+    fn disc(&mut self, (x, y): (f32, f32), r: f32, colour: Colour, alpha: f32) {
+        self.rounded(x - r, y - r, r * 2.0, r * 2.0, r, colour, alpha);
+    }
+
+    /// Every pixel near `(x0, y0)`..`(x1, y1)` gets the colour as far as `distance` from the shape says.
+    fn shape(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), colour: Colour, distance: impl Fn(f32, f32) -> f32) {
+        for py in y0.floor() as i32..y1.ceil() as i32 {
+            for px in x0.floor() as i32..x1.ceil() as i32 {
+                self.blend(px, py, colour, (0.5 - distance(px as f32 + 0.5, py as f32 + 0.5)).clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    /// A line with round ends.
+    fn stroke(&mut self, a: (f32, f32), b: (f32, f32), width: f32, colour: Colour) {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let length = (dx * dx + dy * dy).max(0.0001);
+        let half = width / 2.0;
+        let around = (a.0.min(b.0) - half, a.1.min(b.1) - half, a.0.max(b.0) + half + 1.0, a.1.max(b.1) + half + 1.0);
+        self.shape(around, colour, |x, y| {
+            let t = (((x - a.0) * dx + (y - a.1) * dy) / length).clamp(0.0, 1.0);
+            ((x - a.0 - t * dx).powi(2) + (y - a.1 - t * dy).powi(2)).sqrt() - half
+        });
+    }
+
+    /// A filled triangle, whichever way round its corners are given.
+    fn triangle(&mut self, corners: [(f32, f32); 3], colour: Colour) {
+        let [a, b, c] = corners;
+        let turn = if (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0) >= 0.0 { 1.0 } else { -1.0 };
+        let around = (
+            a.0.min(b.0).min(c.0),
+            a.1.min(b.1).min(c.1),
+            a.0.max(b.0).max(c.0) + 1.0,
+            a.1.max(b.1).max(c.1) + 1.0,
+        );
+        self.shape(around, colour, |x, y| {
+            [(a, b), (b, c), (c, a)]
+                .iter()
+                .map(|(p, q)| {
+                    let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+                    -turn * (dx * (y - p.1) - dy * (x - p.0)) / (dx * dx + dy * dy).max(0.0001).sqrt()
+                })
+                .fold(f32::MIN, f32::max)
+        });
+    }
+
+    /// The person: their picture cut round, or the first letter of their name.
+    fn person(&mut self, font: &FontVec, middle: (f32, f32), r: f32, face: Option<&[u8]>, name: &str) {
+        self.disc(middle, r + 2.0, WHITE, 0.35);
+        if let Some(face) = face.filter(|f| f.len() == FACE * FACE * 4) {
+            for py in (middle.1 - r).floor() as i32..(middle.1 + r).ceil() as i32 {
+                for px in (middle.0 - r).floor() as i32..(middle.0 + r).ceil() as i32 {
+                    let (dx, dy) = (px as f32 + 0.5 - middle.0, py as f32 + 0.5 - middle.1);
+                    let cover = (0.5 - ((dx * dx + dy * dy).sqrt() - r)).clamp(0.0, 1.0);
+                    let at = |d: f32| (((d / r + 1.0) / 2.0 * FACE as f32) as usize).min(FACE - 1);
+                    let p = &face[(at(dy) * FACE + at(dx)) * 4..];
+                    self.blend(px, py, [p[2], p[1], p[0]], cover);
+                }
+            }
+            return;
+        }
+        self.disc(middle, r, [44, 54, 84], 1.0);
+        let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+        self.text(font, &letter, r, middle.0, middle.1 + r * 0.35, WHITE);
+    }
+
     /// The shape of an eye: what two circles, one above and one below, have in common. `half_w` and `half_h` are its half
     /// width and half height around `middle`.
     fn almond(&mut self, middle: (f32, f32), half_w: f32, half_h: f32, colour: Colour) {
@@ -259,8 +329,8 @@ fn field_and_dots(canvas: &mut Canvas<'_>, font: Option<&FontVec>, field: &Rect,
         Status::Checking | Status::Unlocking => ACCENT,
         Status::Ready => SOFT,
     };
-    canvas.rounded(field.x - 2.0 * s, field.y - 2.0 * s, field.w + 4.0 * s, field.h + 4.0 * s, 28.0 * s, edge, 0.55);
-    canvas.rounded(field.x, field.y, field.w, field.h, 26.0 * s, [18, 22, 36], 1.0);
+    canvas.rounded(field.x - 1.5 * s, field.y - 1.5 * s, field.w + 3.0 * s, field.h + 3.0 * s, field.h, edge, 0.45);
+    canvas.rounded(field.x, field.y, field.w, field.h, field.h, [18, 22, 36], 0.82);
     // the eye moves with the field when it shakes
     let eye = show.layout.eye.map(|e| Rect { x: e.x + field.x - show.layout.field.x, ..e });
     match (show.revealed, font, eye) {
@@ -311,14 +381,15 @@ fn words(canvas: &mut Canvas<'_>, font: &FontVec, field: &Rect, show: &Show<'_>)
     let wide = canvas.width as f32 - 32.0 * s;
     let line = |baseline: f32| Place { middle, baseline: top + baseline * s, width: wide };
     if let Some((hour, minute)) = show.time {
-        canvas.text(font, &format!("{hour:02}:{minute:02}"), 112.0 * s, middle, top + 100.0 * s, WHITE);
+        canvas.text(font, &format!("{hour:02}:{minute:02}"), 132.0 * s, middle, top + 108.0 * s, WHITE);
     }
     if let Some((weekday, day, month)) = show.date {
         let weekday = WEEKDAYS.get(usize::from(weekday)).copied().unwrap_or("");
         let month = MONTHS.get(usize::from(month).wrapping_sub(1)).copied().unwrap_or("");
         canvas.text(font, &format!("{weekday}, {day} {month}"), 24.0 * s, middle, top + 146.0 * s, SOFT);
     }
-    canvas.placed(font, line(250.0), show.name, 28.0 * s, WHITE);
+    canvas.person(font, (middle, top + 200.0 * s), 34.0 * s, show.face, show.name);
+    canvas.placed(font, line(266.0), show.name, 22.0 * s, WHITE);
     if show.characters == 0 {
         let hint = match show.status {
             Status::Checking => "Checking…",
@@ -348,30 +419,90 @@ fn words(canvas: &mut Canvas<'_>, font: &FontVec, field: &Rect, show: &Show<'_>)
     canvas.text(font, &corner, 16.0 * s, right - width_of(font, &corner, 16.0 * s) / 2.0, baseline, SOFT);
 }
 
+/// A button of the power menu.
 fn button(canvas: &mut Canvas<'_>, font: &FontVec, rect: &Rect, text: &str, s: f32) {
-    canvas.rounded(rect.x, rect.y, rect.w, rect.h, 10.0 * s, [44, 54, 84], 1.0);
+    canvas.rounded(rect.x, rect.y, rect.w, rect.h, 14.0 * s, [44, 54, 84], 1.0);
     let text = fitted(font, text, 18.0 * s, rect.w - 8.0 * s);
     canvas.labelled(font, rect, &text, 18.0 * s, WHITE);
+}
+
+/// The pane of frosted glass behind a corner button, with round ends.
+fn glass(canvas: &mut Canvas<'_>, rect: &Rect) {
+    canvas.rounded(rect.x, rect.y, rect.w, rect.h, rect.h, WHITE, 0.16);
+}
+
+fn middle_of(rect: &Rect) -> (f32, f32) {
+    (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+}
+
+/// A small keyboard: its frame, two rows of keys and the space bar.
+fn keyboard_icon(canvas: &mut Canvas<'_>, (x, y): (f32, f32), s: f32) {
+    let at = |dx: f32, dy: f32| (x + dx * s, y + dy * s);
+    for (a, b) in [((-12.0, -8.0), (12.0, -8.0)), ((12.0, -8.0), (12.0, 8.0)), ((12.0, 8.0), (-12.0, 8.0)), ((-12.0, 8.0), (-12.0, -8.0))] {
+        canvas.stroke(at(a.0, a.1), at(b.0, b.1), 1.8 * s, WHITE);
+    }
+    for column in [-7.0, -2.5, 2.5, 7.0] {
+        canvas.disc(at(column, -3.5), 1.3 * s, WHITE, 1.0);
+        canvas.disc(at(column, 0.5), 1.3 * s, WHITE, 1.0);
+    }
+    canvas.stroke(at(-5.0, 4.5), at(5.0, 4.5), 2.0 * s, WHITE);
+}
+
+/// The power sign: a ring open at the top and a stroke through the opening.
+fn power_icon(canvas: &mut Canvas<'_>, (x, y): (f32, f32), s: f32) {
+    let (r, half) = (9.5 * s, 1.2 * s);
+    canvas.shape((x - r - half, y - r - half, x + r + half + 1.0, y + r + half + 1.0), WHITE, |px, py| {
+        let (dx, dy) = (px - x, py - y);
+        // the opening: about forty degrees to each side of straight up
+        if dy < 0.0 && dx.abs() < -dy * 0.75 {
+            return 1.0;
+        }
+        ((dx * dx + dy * dy).sqrt() - r).abs() - half
+    });
+    canvas.stroke((x, y - 11.0 * s), (x, y - 1.5 * s), 2.4 * s, WHITE);
+}
+
+/// Previous, play or pause, and next. The middle one is a white spot with a dark sign.
+fn media_icon(canvas: &mut Canvas<'_>, rect: &Rect, control: Control, playing: bool, s: f32) {
+    let (x, y) = middle_of(rect);
+    let at = |dx: f32, dy: f32| (x + dx * s, y + dy * s);
+    let dark = [18, 22, 36];
+    match control {
+        Control::Previous | Control::Next => {
+            let way = if control == Control::Next { 1.0 } else { -1.0 };
+            glass(canvas, rect);
+            canvas.triangle([at(-6.0 * way, -7.0), at(-6.0 * way, 7.0), at(5.0 * way, 0.0)], WHITE);
+            canvas.stroke(at(7.0 * way, -6.5), at(7.0 * way, 6.5), 2.6 * s, WHITE);
+        }
+        Control::PlayPause => {
+            canvas.disc((x, y), rect.h / 2.0, WHITE, 1.0);
+            if playing {
+                canvas.stroke(at(-4.0, -6.0), at(-4.0, 6.0), 3.6 * s, dark);
+                canvas.stroke(at(4.0, -6.0), at(4.0, 6.0), 3.6 * s, dark);
+            } else {
+                canvas.triangle([at(-4.5, -8.0), at(-4.5, 8.0), at(8.0, 0.0)], dark);
+            }
+        }
+    }
 }
 
 fn buttons(canvas: &mut Canvas<'_>, font: &FontVec, show: &Show<'_>) {
     let layout = show.layout;
     let s = layout.s;
-    button(canvas, font, &layout.keyboard_button, "Keyboard", s);
+    glass(canvas, &layout.keyboard_button);
+    keyboard_icon(canvas, middle_of(&layout.keyboard_button), s);
     if let Some(r) = layout.power_button {
-        button(canvas, font, &r, "Power", s);
+        glass(canvas, &r);
+        power_icon(canvas, middle_of(&r), s);
     }
     if let Some(r) = layout.layout_button {
-        button(canvas, font, &r, show.layout_name, s);
+        glass(canvas, &r);
+        let text = fitted(font, show.layout_name, 16.0 * s, r.w - 24.0 * s);
+        canvas.labelled(font, &r, &text, 16.0 * s, WHITE);
     }
+    let playing = show.playing.is_some_and(|p| p.playing);
     for (control, rect) in &layout.media {
-        let text = match control {
-            Control::Previous => "Previous",
-            Control::PlayPause if show.playing.is_some_and(|p| p.playing) => "Pause",
-            Control::PlayPause => "Play",
-            Control::Next => "Next",
-        };
-        button(canvas, font, rect, text, s);
+        media_icon(canvas, rect, *control, playing, s);
     }
 }
 
@@ -415,6 +546,7 @@ mod tests {
             time: Some((9, 5)),
             date: Some((2, 1, 12)),
             name: "A very long name indeed ".repeat(20).leak(),
+            face: None,
             characters,
             revealed: None,
             status,

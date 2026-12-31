@@ -92,8 +92,8 @@ const BAND_PAD: f32 = 8.0;
 const BLOCK: f32 = 430.0;
 /// The notes line's baseline below the top of the block.
 pub const NOTES: f32 = 450.0;
-const MEDIA_W: f32 = 84.0;
-const MEDIA_GAP: f32 = 8.0;
+const MEDIA_W: f32 = BUTTON_H;
+const MEDIA_GAP: f32 = 20.0;
 /// The unit is made smaller while the keyboard is open on a screen shorter than this many of them, so that the lines
 /// under the field stay above the keys.
 const WITH_KEYS: f32 = 800.0;
@@ -148,8 +148,8 @@ impl Layout {
         });
 
         let bottom = height - (EDGE + BUTTON_H) * s;
-        let keyboard_button = Rect { x: EDGE * s, y: bottom, w: 150.0 * s, h: BUTTON_H * s };
-        let power_button = power.enabled.then(|| Rect { x: width - (EDGE + 120.0) * s, y: bottom, w: 120.0 * s, h: BUTTON_H * s });
+        let keyboard_button = Rect { x: EDGE * s, y: bottom, w: BUTTON_H * s, h: BUTTON_H * s };
+        let power_button = power.enabled.then(|| Rect { x: width - (EDGE + BUTTON_H) * s, y: bottom, w: BUTTON_H * s, h: BUTTON_H * s });
 
         let layout_button = extras.layouts.then(|| Rect { x: width - (EDGE + 200.0) * s, y: EDGE * s, w: 200.0 * s, h: 36.0 * s });
         let corner = (layout_button.map_or(width - EDGE * s, |r| r.x - 12.0 * s), (EDGE + 24.0) * s);

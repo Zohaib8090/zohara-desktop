@@ -87,6 +87,26 @@ pub fn stretch(small: &Picture, width: usize, height: usize) -> Vec<u8> {
     out
 }
 
+/// The side of the person's picture as it is kept.
+pub const FACE: usize = 144;
+
+/// The person's picture: the one the system keeps for the account, else `~/.face`. Sent as `FACE` by `FACE` pixels, blue
+/// first; nothing is sent when there is none that can be read.
+pub fn watch_face(login: &str, home: &str, answers: Sender<Vec<u8>>) {
+    let mut paths = vec![std::path::Path::new("/var/lib/AccountsService/icons").join(login)];
+    if !home.is_empty() {
+        paths.extend([".face.icon", ".face"].map(|name| std::path::Path::new(home).join(name)));
+    }
+    let started = std::thread::Builder::new().name("face".into()).spawn(move || {
+        if let Some(picture) = paths.iter().filter(|p| p.is_file()).find_map(|p| load(p).ok()) {
+            let _ = answers.send(picture.cover(FACE, FACE));
+        }
+    });
+    if let Err(e) = started {
+        eprintln!("zohara-lock: no picture of the person: {e}");
+    }
+}
+
 /// Reads the wallpaper `chosen` names and sends it softened. Nothing is sent, and a line is written, when it is not used.
 pub fn watch(chosen: &str, answers: Sender<Picture>) {
     let chosen = chosen.trim();

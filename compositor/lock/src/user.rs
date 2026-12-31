@@ -5,17 +5,19 @@ pub struct User {
     pub login: String,
     /// The name to show.
     pub shown: String,
+    /// The home folder, where the person's picture may be; empty when not known.
+    pub home: String,
 }
 
 fn from_passwd(passwd: &str, uid: u32) -> Option<User> {
     passwd.lines().filter(|l| !l.starts_with('#')).find_map(|line| {
         let fields: Vec<&str> = line.split(':').collect();
-        let [login, _, id, _, about, ..] = fields[..] else { return None };
+        let [login, _, id, _, about, home, ..] = fields[..] else { return None };
         if id.parse::<u32>() != Ok(uid) || login.is_empty() {
             return None;
         }
         let full = about.split(',').next().unwrap_or("").trim();
-        Some(User { login: login.into(), shown: if full.is_empty() { login.into() } else { full.into() } })
+        Some(User { login: login.into(), shown: if full.is_empty() { login.into() } else { full.into() }, home: home.into() })
     })
 }
 
@@ -27,7 +29,7 @@ pub fn current() -> Option<User> {
     std::fs::read_to_string("/etc/passwd")
         .ok()
         .and_then(|p| from_passwd(&p, uid))
-        .or_else(|| std::env::var("USER").ok().filter(|u| !u.is_empty()).map(|u| User { login: u.clone(), shown: u }))
+        .or_else(|| std::env::var("USER").ok().filter(|u| !u.is_empty()).map(|u| User { login: u.clone(), shown: u, home: String::new() }))
 }
 
 /// Whether `passwd -S` says that the account has no password (`NP`). Anything else, or no answer, is no.

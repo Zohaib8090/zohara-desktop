@@ -32,7 +32,7 @@ def bright(name, box):
 FIELD_OPEN, FIELD_CLOSED = (640, 344), (640, 501)
 DOTS_OPEN, DOTS_CLOSED = '340x52+470+318', '340x52+470+475'
 Q, W, SHIFT, BACK, ENTER, HIDE = (64, 519), (169, 519), (90, 631), (1187, 631), (941, 687), (1165, 687)
-KEYBOARD_BUTTON, POWER_BUTTON = (91, 760), (1204, 760)
+KEYBOARD_BUTTON, POWER_BUTTON = (40, 760), (1240, 760)
 # the corner buttons and the menu's buttons share one colour (#2C3654); the keys of the band are #222A42
 BAND_BOX = '1280x300+0+480'
 KEY_FILL = '#222A42'
