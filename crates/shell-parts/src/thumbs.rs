@@ -28,6 +28,10 @@ const OPEN_AFTER: Duration = Duration::from_millis(350);
 /// How often, and how many times, an opening card looks for its first pictures.
 const FIRST_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
 const FIRST_LOOKS: u32 = 20;
+/// The card waits for its first pictures before it shows, looked for this often and at most so many times: it then opens
+/// with the windows in it, not as an empty box. A window that never gives a picture does not keep the card away.
+const PICTURE_WAIT: std::time::Duration = std::time::Duration::from_millis(40);
+const PICTURE_WAITS: u32 = 15;
 const ICON: i32 = 48;
 
 /// One window's row on the card: its picture, and the program's icon for when there is none.
@@ -62,6 +66,8 @@ struct Inner {
     timers: RefCell<Timers>,
     /// Set by a click on the button: the card stays shut until the pointer leaves it.
     suppressed: Cell<bool>,
+    /// Its pictures are asked for and it is not on the screen yet.
+    waiting: Cell<bool>,
     /// The window a picture is peeked at, while one is.
     peeking: RefCell<Option<String>>,
     /// Previous, play or pause, next: for a program that plays media.
@@ -116,6 +122,7 @@ pub fn attach(button: &gtk4::Button, app: Rc<RefCell<String>>, ctx: &PartContext
         app,
         timers: RefCell::default(),
         suppressed: Cell::new(false),
+        waiting: Cell::new(false),
         peeking: RefCell::new(None),
         media,
         media_shown: RefCell::new(None),
@@ -232,6 +239,32 @@ impl Inner {
         self.show_media(None);
         // the card names its windows: the button's name tag would lie over it
         self.tag(false);
+        self.waiting.set(true);
+        let weak = Rc::downgrade(self);
+        let mut waits = 0;
+        let id = glib::timeout_add_local(PICTURE_WAIT, move || {
+            let Some(inner) = weak.upgrade() else { return ControlFlow::Break };
+            waits += 1;
+            let all = inner.rows.borrow().iter().all(|row| inner.bus.picture(&row.window).is_some());
+            if !all && waits < PICTURE_WAITS {
+                return ControlFlow::Continue;
+            }
+            // the slot forgets this source first: it is gone, and must not be removed again
+            inner.timers.borrow_mut().open = None;
+            inner.show();
+            ControlFlow::Break
+        });
+        self.replace_timer(|t| &mut t.open, id);
+    }
+
+    /// Puts the card on the screen, with whatever pictures are in by now.
+    fn show(self: &Rc<Self>) {
+        self.waiting.set(false);
+        if shell_services::control::locked() || self.suppressed.get() || self.other_popover_open() {
+            self.tag(true);
+            self.bus.stop();
+            return;
+        }
         self.popover.popup();
         self.log("thumbs:opened");
         self.refresh();
@@ -290,6 +323,11 @@ impl Inner {
     fn close_now(&self) {
         self.stop_timers_but_close();
         self.unpeek();
+        // left while its pictures were waited for: the card never showed
+        if self.waiting.replace(false) {
+            self.tag(true);
+            self.bus.stop();
+        }
         // only the card that is open stops the pictures: the bus may be working for another button's card
         if self.popover.is_visible() {
             self.popover.popdown();
