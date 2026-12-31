@@ -328,6 +328,10 @@ pub enum Toggle {
     /// The lock has started: the pickers close.
     ClosePickers,
     PowerMenu,
+    /// The start menu's Restart, Shut down and Log out: asked about first.
+    AskRestart,
+    AskShutdown,
+    AskLogout,
     /// The on-screen keyboard shown or hidden.
     Keyboard,
     /// The accessibility page of quick settings (Super+Ctrl+A).
@@ -349,6 +353,9 @@ impl Toggle {
             "emoji" => Self::Emoji,
             "close-pickers" => Self::ClosePickers,
             "power-menu" => Self::PowerMenu,
+            "ask-restart" => Self::AskRestart,
+            "ask-shutdown" => Self::AskShutdown,
+            "ask-logout" => Self::AskLogout,
             "keyboard" => Self::Keyboard,
             "accessibility" => Self::Accessibility,
             "taskbar-keys" => Self::TaskbarKeys,
@@ -367,6 +374,9 @@ impl Toggle {
             Self::Emoji => "emoji",
             Self::ClosePickers => "close-pickers",
             Self::PowerMenu => "power-menu",
+            Self::AskRestart => "ask-restart",
+            Self::AskShutdown => "ask-shutdown",
+            Self::AskLogout => "ask-logout",
             Self::Keyboard => "keyboard",
             Self::Accessibility => "accessibility",
             Self::TaskbarKeys => "taskbar-keys",
@@ -790,6 +800,8 @@ pub fn menu_event(event: &str) {
         if let Ok(home) = std::env::var("HOME") {
             start(&["xdg-open".to_owned(), home]);
         }
+    } else if let Some(action @ ("restart" | "shutdown" | "logout")) = event.strip_prefix("power-ask:") {
+        toggle_key(&format!("ask-{action}"));
     } else if event == "power-menu:open" {
         // the Start button's right click: as Super+X
         toggle_key("power-menu");
@@ -940,6 +952,9 @@ mod tests {
             Toggle::Emoji,
             Toggle::ClosePickers,
             Toggle::PowerMenu,
+            Toggle::AskRestart,
+            Toggle::AskShutdown,
+            Toggle::AskLogout,
             Toggle::Keyboard,
             Toggle::Accessibility,
             Toggle::TaskbarKeys,

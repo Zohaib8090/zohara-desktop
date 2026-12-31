@@ -1143,7 +1143,8 @@ fn main() {
                         if toggle != system::Toggle::Emoji && !typing {
                             emoji_keys.close();
                         }
-                        if toggle != system::Toggle::PowerMenu && !typing {
+                        let asks = matches!(toggle, system::Toggle::AskRestart | system::Toggle::AskShutdown | system::Toggle::AskLogout);
+                        if toggle != system::Toggle::PowerMenu && !asks && !typing {
                             power_keys.close();
                         }
                         if toggle != system::Toggle::Shortcuts && !typing {
@@ -1170,6 +1171,9 @@ fn main() {
                             // the lock has started: the keyboard goes with the pickers
                             system::Toggle::ClosePickers => keyboard_keys.hide(),
                             system::Toggle::PowerMenu => power_keys.toggle(),
+                            system::Toggle::AskRestart => power_keys.confirm("restart"),
+                            system::Toggle::AskShutdown => power_keys.confirm("shutdown"),
+                            system::Toggle::AskLogout => power_keys.confirm("logout"),
                             system::Toggle::Keyboard => keyboard_keys.toggle(),
                             system::Toggle::TaskbarKeys => bar_keys.borrow().focus_keys(shell_surface::BarGroup::Tasks),
                             system::Toggle::TrayKeys => bar_keys.borrow().focus_keys(shell_surface::BarGroup::Status),
