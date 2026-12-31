@@ -56,5 +56,9 @@ import os; typ(open(os.path.join(D, 'password')).read().strip()); key('ret'); na
 check("the password opens it again", sh('pgrep -x zohara-lock | wc -l').strip() == '0', sh('pgrep -a zohara-lock'))
 
 # Log out ends the session, so it is last
-ctl('open'); nap(1); click(*POWER); nap(1); click(*LOGOUT); nap(4); shot('429-loggedout')
+ctl('open'); nap(1); click(*POWER); nap(1); click(*LOGOUT); nap(3); shot('428-asks')
+check("Log out asks first, in a box of its own", sh('pgrep -cx zohara-session').strip() == '1' and 'power-menu:asked' in events(), events()[-5:])
+key('ret'); nap(2)
+check("Enter is Cancel: still signed in", sh('pgrep -cx zohara-session').strip() == '1' and 'power:logout' not in events(), events()[-5:])
+ctl('open'); nap(1); click(*POWER); nap(1); click(*LOGOUT); nap(3); key('tab'); nap(0.5); key('ret'); nap(4); shot('429-loggedout')
 check("Log out ends the session", sh('pgrep -cx zohara-session').strip() == '0', (events()[-5:], sh('tail -5 /tmp/wmtest/shell.log')))
