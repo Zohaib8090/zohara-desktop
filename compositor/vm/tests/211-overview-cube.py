@@ -13,7 +13,8 @@ def drag(x0, x1, y):
         vm.move(x0 + (x1 - x0) * i // 8, y); nap(0.1)
     button(False); nap(1.5)
 try:
-    sh(f"mkdir -p /home/tester/.config/zohara; printf '[desktops]\\nswitch_style = \"cube\"\\n' > {CONF}"); nap(3)
+    # without the side panel (test 216 has it): the cube is in the middle of the screen
+    sh(f"mkdir -p /home/tester/.config/zohara; printf '[desktops]\\nswitch_style = \"cube\"\\ncube_side_panel = false\\n' > {CONF}"); nap(3)
     vm.move(640, 600); nap(1); shot('2110-desk')
     key('meta_l', 'w'); nap(2.5); shot('2111-cube')
     check("the cube stands back from the screen", pixel('2111-cube', 6, 6) != pixel('2110-desk', 6, 6) or pixel('2111-cube', 390, 178) != pixel('2110-desk', 390, 178),

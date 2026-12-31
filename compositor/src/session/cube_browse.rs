@@ -1,13 +1,13 @@
 //! The overview as a cube, when `[desktops] switch_style = "cube"`: every desktop is a side of a prism that stands back
-//! from the screen. It is turned by dragging with the mouse or a finger, by the wheel or a two-finger scroll, and by the
-//! arrow keys. A click or tap on the front side goes to that desktop, on another side turns to it, beside the prism
+//! from the screen, seen from a bit above. It is turned by dragging with the mouse or a finger, by the wheel or a
+//! two-finger scroll, and by the arrow keys; dragging up and down tips it. A click or tap on the front side goes to that desktop, on another side turns to it, beside the prism
 //! leaves. The geometry is in `cube.rs`, the drawing in `render/cube.rs`.
 
 use std::time::{Duration, Instant};
 
 use smithay::{
     reexports::calloop::timer::{TimeoutAction, Timer},
-    utils::{Logical, Point},
+    utils::{Logical, Point, Rectangle},
 };
 
 use crate::{animation, cube, frame::OverviewKey, state::State};
@@ -16,6 +16,8 @@ use crate::{animation, cube, frame::OverviewKey, state::State};
 const DRAG: f64 = 8.0;
 /// A drag across this part of the screen turns one side on.
 const ACROSS: f64 = 0.4;
+/// Degrees the cube tips for a point dragged up or down.
+const TIPPING: f64 = 0.15;
 /// Scrolled this far (in the points of a two-finger scroll, or 15 a wheel notch) is one side on.
 const SCROLL: f64 = 15.0;
 
@@ -23,6 +25,7 @@ const SCROLL: f64 = 15.0;
 struct Press {
     at: Point<f64, Logical>,
     pos: f64,
+    tip: f64,
     /// The width of the screen pressed on.
     width: f64,
     moved: bool,
@@ -43,6 +46,8 @@ pub struct Browse {
     leaving: Option<(Instant, usize)>,
     press: Option<Press>,
     scrolled: f64,
+    /// Degrees tipped by hand, on top of `cube::TILT`.
+    tip: f64,
 }
 
 fn ease(t: f64) -> f64 {
@@ -57,7 +62,7 @@ impl Browse {
     pub fn new(desktop: usize, count: usize) -> Self {
         let now = Instant::now();
         let at = desktop as f64;
-        Self { count, tray: desktop, glide_from: at, glide_to: at, glide_since: now, opened: now, leaving: None, press: None, scrolled: 0.0 }
+        Self { count, tray: desktop, glide_from: at, glide_to: at, glide_since: now, opened: now, leaving: None, press: None, scrolled: 0.0, tip: 0.0 }
     }
 
     fn part(since: Instant) -> f64 {
@@ -114,11 +119,18 @@ impl State {
         self.overview.as_ref().is_some_and(|o| o.cube.is_some())
     }
 
-    /// The screen under `at`: the point from -1 to 1 across and down it, and its width.
-    fn on_screen(&self, at: Point<f64, Logical>) -> Option<((f64, f64), f64)> {
-        let area = self.space.outputs().filter_map(|o| self.space.output_geometry(o)).find(|a| a.to_f64().contains(at))?.to_f64();
+    /// How the cube is looked at on the screen of `area`.
+    pub fn cube_camera(&self, area: Rectangle<i32, Logical>) -> cube::Camera {
+        let (zoom, tip) = self.overview.as_ref().and_then(|o| o.cube.as_ref()).map_or((1.0, 0.0), |b| (b.zoom(), b.tip));
+        cube::camera(zoom, tip, self.cube_panel_share(area))
+    }
+
+    /// The screen under `at`: the point from -1 to 1 across and down it, and its area.
+    fn on_screen(&self, at: Point<f64, Logical>) -> Option<((f64, f64), Rectangle<i32, Logical>)> {
+        let whole = self.space.outputs().filter_map(|o| self.space.output_geometry(o)).find(|a| a.to_f64().contains(at))?;
+        let area = whole.to_f64();
         let p = ((at.x - area.loc.x) / area.size.w * 2.0 - 1.0, (at.y - area.loc.y) / area.size.h * 2.0 - 1.0);
-        Some((p, area.size.w))
+        Some((p, whole))
     }
 
     /// Goes to `desktop`: the prism turns it to the front and comes forward, and `cube_browse_round` ends it.
@@ -191,11 +203,12 @@ impl State {
     }
 
     pub fn cube_press(&mut self, at: Point<f64, Logical>) {
-        let Some((_, width)) = self.on_screen(at) else { return };
+        let Some((_, area)) = self.on_screen(at) else { return };
+        let width = f64::from(area.size.w);
         let Some(browse) = self.browse().filter(|b| b.leaving.is_none()) else { return };
         let pos = browse.pos();
         browse.turn_to(pos);
-        browse.press = Some(Press { at, pos, width, moved: false, last: at });
+        browse.press = Some(Press { at, pos, tip: browse.tip, width, moved: false, last: at });
     }
 
     pub fn cube_motion(&mut self, at: Point<f64, Logical>) {
@@ -208,6 +221,7 @@ impl State {
             let to = press.pos - (at.x - press.at.x) / (press.width * ACROSS);
             browse.glide_from = to;
             browse.glide_to = to;
+            browse.tip = (press.tip + (at.y - press.at.y) * TIPPING).clamp(cube::TIP.0, cube::TIP.1);
         }
     }
 
@@ -218,18 +232,21 @@ impl State {
     }
 
     pub fn cube_release(&mut self, at: Point<f64, Logical>) {
-        let under = self.on_screen(at);
+        let under = self.on_screen(at).map(|(p, area)| (p, self.cube_camera(area)));
         let Some(browse) = self.browse() else { return };
         let Some(press) = browse.press.take() else { return };
         if press.moved {
             let to = browse.glide_to.round();
             browse.turn_to(to);
             eprintln!("overview: cube turned to desktop {}", cube::front(to, browse.count));
+            if browse.tip != press.tip {
+                eprintln!("overview: cube tipped to {:.0} degrees", cube::TILT + browse.tip);
+            }
             return;
         }
-        let Some((p, _)) = under else { return };
-        let (pos, count, zoom) = (browse.pos(), browse.count, browse.zoom());
-        match cube::hit(p, pos, count, zoom) {
+        let Some((p, camera)) = under else { return };
+        let (pos, count) = (browse.pos(), browse.count);
+        match cube::hit(p, pos, count, camera) {
             Some(desktop) if desktop == cube::front(pos, count) => self.cube_go(desktop),
             Some(desktop) => {
                 browse.turn_to(cube::nearest(pos, desktop, count));
