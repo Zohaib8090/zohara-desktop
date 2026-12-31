@@ -93,20 +93,52 @@ pub fn nearest(pos: f64, desktop: usize, count: usize) -> f64 {
     desktop as f64 + n * ((pos - desktop as f64) / n).round()
 }
 
+/// The overview's cube is seen from a bit above: this many degrees, when it stands all the way back.
+pub const TILT: f64 = 25.0;
+/// How far dragging up and down may tip it, in degrees more or less than `TILT`.
+pub const TIP: (f64, f64) = (-25.0, 20.0);
+
+/// How the overview's cube is looked at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Camera {
+    pub zoom: f64,
+    /// How far down the eye looks, in radians. It goes round the middle of the front side, which stays where it is.
+    pub tilt: f64,
+    /// The middle of the cube across the screen (0 the screen's, 1 its right edge) and its size: it makes room for the
+    /// side panel.
+    pub shift: f64,
+    pub scale: f64,
+}
+
+/// The camera for a cube standing `zoom` back, tipped `tip` degrees by hand, with `panel` of the screen's width taken on
+/// the left. A side that fills the screen (zoom 1) is looked at straight, over the whole screen.
+pub fn camera(zoom: f64, tip: f64, panel: f64) -> Camera {
+    let out = ((zoom - 1.0) / (AWAY - 1.0)).clamp(0.0, 1.0);
+    Camera { zoom, tilt: ((TILT + tip.clamp(TIP.0, TIP.1)) * out).to_radians(), shift: panel * out, scale: 1.0 - panel * out }
+}
+
+/// Whether the side at `angle` is turned towards the eye.
+pub fn seen(angle: f64, depth: f64, tilt: f64) -> bool {
+    (depth + 3.0 * tilt.cos()) * angle.cos() > depth
+}
+
 /// The desktop whose side is under a point of the screen, `p` from -1 to 1 across and down. The same lines as the shader
 /// in `render/cube.rs` follows.
-pub fn hit(p: (f64, f64), pos: f64, count: usize, zoom: f64) -> Option<usize> {
+pub fn hit(p: (f64, f64), pos: f64, count: usize, camera: Camera) -> Option<usize> {
     let depth = depth(count);
-    let eye = depth + 3.0;
-    let (x, y) = (p.0 * zoom, p.1 * zoom);
+    let (x, y) = ((p.0 - camera.shift) / camera.scale * camera.zoom, p.1 / camera.scale * camera.zoom);
+    let (st, ct) = camera.tilt.sin_cos();
+    // the eye, and the way from it through the point
+    let (oy, oz) = (-3.0 * st, depth + 3.0 * ct);
+    let (dy, dz) = (y * ct + 3.0 * st, y * st - 3.0 * ct);
     sides(pos, count).into_iter().find_map(|(desktop, angle)| {
         let (s, c) = angle.sin_cos();
-        let towards = x * s - 3.0 * c;
-        if eye * c <= depth || towards >= 0.0 {
+        let towards = x * s + dz * c;
+        if !seen(angle, depth, camera.tilt) || towards >= 0.0 {
             return None;
         }
-        let t = (depth - eye * c) / towards;
-        let (hx, hy, hz) = (x * t, y * t, eye - 3.0 * t);
+        let t = (depth - oz * c) / towards;
+        let (hx, hy, hz) = (x * t, oy + dy * t, oz + dz * t);
         ((hx * c - hz * s).abs() <= 1.0 && hy.abs() <= 1.0).then_some(desktop)
     })
 }
@@ -161,12 +193,49 @@ mod tests {
     #[test]
     fn a_point_of_the_screen_finds_the_side_under_it() {
         // the middle is the front side, at its edge the neighbours, and far out nothing
-        assert_eq!(hit((0.0, 0.0), 0.0, 4, AWAY), Some(0));
-        assert_eq!(hit((0.0, 0.0), 1.0, 4, AWAY), Some(1));
-        assert_eq!(hit((0.6, 0.0), 0.0, 4, AWAY), Some(1));
-        assert_eq!(hit((-0.6, 0.0), 0.0, 4, AWAY), Some(3));
-        assert_eq!(hit((0.0, 0.95), 0.0, 4, AWAY), None);
-        // standing close, the front side fills the screen
-        assert_eq!(hit((0.99, 0.99), 0.0, 4, 1.0), Some(0));
+        let flat = camera(AWAY, -TILT, 0.0);
+        assert_eq!(flat.tilt, 0.0);
+        assert_eq!(hit((0.0, 0.0), 0.0, 4, flat), Some(0));
+        assert_eq!(hit((0.0, 0.0), 1.0, 4, flat), Some(1));
+        assert_eq!(hit((0.6, 0.0), 0.0, 4, flat), Some(1));
+        assert_eq!(hit((-0.6, 0.0), 0.0, 4, flat), Some(3));
+        assert_eq!(hit((0.0, 0.95), 0.0, 4, flat), None);
+        // standing close, the front side fills the screen, however it was tipped
+        assert_eq!(hit((0.99, 0.99), 0.0, 4, camera(1.0, TIP.1, 0.3)), Some(0));
+    }
+
+    #[test]
+    fn a_tipped_cube_is_hit_where_it_is_seen() {
+        let tipped = camera(AWAY, 0.0, 0.0);
+        assert!((tipped.tilt - TILT.to_radians()).abs() < 1e-9);
+        // the middle of the front side stays in the middle of the screen
+        for tip in [TIP.0, 0.0, TIP.1] {
+            for count in [2, 4, 16] {
+                assert_eq!(hit((0.0, 0.0), 0.0, count, camera(AWAY, tip, 0.0)), Some(0), "{tip} {count}");
+            }
+        }
+        assert_eq!(hit((0.6, 0.0), 0.0, 4, tipped), Some(1));
+        assert_eq!(hit((-0.6, 0.0), 0.0, 4, tipped), Some(3));
+        // seen from above the near top edge is wide and low, the bottom edge narrow and higher than on a flat cube
+        let flat = camera(AWAY, -TILT, 0.0);
+        assert_eq!(hit((0.0, 0.48), 0.0, 4, flat), Some(0));
+        assert_eq!(hit((0.0, 0.48), 0.0, 4, tipped), None);
+        assert_eq!(hit((0.0, -0.54), 0.0, 4, flat), None);
+        assert_eq!(hit((0.0, -0.54), 0.0, 4, tipped), Some(0));
+        // the tip has limits
+        assert_eq!(camera(AWAY, 90.0, 0.0), camera(AWAY, TIP.1, 0.0));
+        assert_eq!(camera(AWAY, -90.0, 0.0), flat);
+    }
+
+    #[test]
+    fn the_cube_moves_over_and_shrinks_for_the_side_panel() {
+        let beside = camera(AWAY, 0.0, 0.25);
+        assert_eq!((beside.shift, beside.scale), (0.25, 0.75));
+        // its front side is in the middle of the room left of the panel, and not under the panel
+        assert_eq!(hit((0.25, 0.0), 0.0, 4, beside), Some(0));
+        assert_eq!(hit((0.25 - 0.75 * 0.6, 0.0), 0.0, 4, beside), Some(3));
+        assert_eq!(hit((0.25 + 0.75 * 0.6, 0.0), 0.0, 4, beside), Some(1));
+        let half = camera(1.0 + (AWAY - 1.0) / 2.0, 0.0, 0.2);
+        assert!((half.shift - 0.1).abs() < 1e-9 && (half.tilt - (TILT / 2.0).to_radians()).abs() < 1e-9);
     }
 }
