@@ -16,7 +16,7 @@ use shell_model::choices::BarWheel;
 use shell_model::marks::TaskMarks;
 use shell_model::preset::{
     BarAlign, BarConfig, BarLength, BarScreen, BarVisibility, Edge, LookConfig, PART_NAMES, with_drive_button, with_record_sign, with_share_sign,
-    centred, with_task_view,
+    centred, without_hidden, with_task_view,
 };
 
 use crate::apply_kwin_blur;
@@ -443,7 +443,10 @@ impl SurfaceManager {
 
         let mut new_active = Vec::new();
         let mut built = with_task_view(&with_record_sign(&with_share_sign(&with_drive_button(&self.bars))));
-        if shell_parts::choices::get().taskbar.centred {
+        // after the buttons the bar adds by itself: a switched off one stays off
+        let chosen = shell_parts::choices::get().taskbar;
+        built = without_hidden(&built, chosen.task_view, chosen.desktop_numbers);
+        if chosen.centred {
             built = centred(&built);
         }
         for cfg in &built {
