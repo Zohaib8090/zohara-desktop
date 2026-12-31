@@ -61,12 +61,14 @@ try:
 
     # the network page: a hidden network by name, first with a wrong password
     press('qs-net', wait=4); shot('1151-network')
-    press('qs-hidden-name', wait=1); typ('ZoharaHidden'); press('qs-hidden-password', wait=1); typ('wrongpassword')
+    check("the fields of a hidden network are closed until asked for", 'qs-hidden-open' in places() and 'qs-hidden-name' not in places(), sorted(places()))
+    check("and the network page has no hotspot", not any(n.startswith('qs-hotspot') for n in places()), sorted(places()))
+    press('qs-hidden-open'); press('qs-hidden-name', wait=1); typ('ZoharaHidden'); press('qs-hidden-password', wait=1); typ('wrongpassword')
     press('qs-hidden-join', wait=30); shot('1152-wrong')
     check("a wrong password does not join", 'ZoharaHidden' not in joined(), joined())
     check("and leaves no connection behind", 'ZoharaHidden' not in profiles(), profiles())
     reopen(); press('qs-net', wait=4)
-    press('qs-hidden-name', wait=1); typ('ZoharaHidden')
+    press('qs-hidden-open'); press('qs-hidden-name', wait=1); typ('ZoharaHidden')
     # two redraws while the name stands typed: it must still be there when Connect is pressed
     press('qs-vpn-0', wait=8); press('qs-vpn-0', wait=8)
     press('qs-hidden-password', wait=1); typ(PASSWORD)
@@ -113,10 +115,13 @@ try:
     press('qs-vpn-0', wait=8)
     check("and off again", 'testvpn' not in active(), active())
 
+    reopen(); press('qs-tile-hotspot', wait=4); shot('1156-hotspot-page')
     watch_commands()
     press('qs-hotspot-make', wait=20); shot('1156-hotspot')
     check("Make and turn on brings the hotspot up", 'Zohara hotspot' in active(), (profiles(), active()))
+    reopen(); press('qs-net', wait=4)
     check("and it is not listed as a network to leave or forget", 'qs-net-forget' not in places(), sorted(places()))
+    reopen(); press('qs-tile-hotspot', wait=4)
     secret = sh('nmcli -e no -s -g 802-11-wireless-security.psk connection show id "Zohara hotspot"').strip()
     check("it keeps a password of 8 to 63 characters", 8 <= len(secret) <= 63, len(secret))
     press('qs-hotspot-show'); shot('1157-password-shown')
@@ -141,7 +146,7 @@ try:
     check("New password changes it", new != old and 8 <= len(new) <= 63, len(new))
     if new:
         check("the new password was on no command line", leaks(new, ARGS) == '0')
-    press('qs-hotspot-show'); reopen(); press('qs-net', wait=4)
+    press('qs-hotspot-show'); reopen(); press('qs-tile-hotspot', wait=4)
     check("a shown password is not shown again after the panel was closed", 'qs-hotspot-hide' not in places() and 'qs-hotspot-show' in places(), sorted(places()))
     press('qs-hotspot-remove', wait=3); shot('1157-remove')
     check("Remove asks first", spot('connection.uuid') == uuid, spot('connection.uuid'))
@@ -149,7 +154,7 @@ try:
     check("and then the hotspot is gone", 'Zohara hotspot' not in profiles(), profiles())
     check("and the form to make one is back", 'qs-hotspot-make' in places(), sorted(places()))
     sh("sudo nmcli connection add type wifi ifname '*' con-name 'Zohara hotspot' ssid NotAHotspot autoconnect no")
-    reopen(); press('qs-net', wait=4)
+    reopen(); press('qs-tile-hotspot', wait=4)
     check("a connection to a network with the hotspot's name is not taken for the hotspot", 'qs-hotspot-make' in places(), sorted(places()))
 
     # the Edit page: a tick hides a tile, the arrows, Alt+Down and a drag move one

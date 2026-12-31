@@ -14,6 +14,8 @@ pub enum Tile {
     Quiet,
     Airplane,
     NightLight,
+    /// The hotspot this computer makes, on a page of its own.
+    Hotspot,
     StayAwake,
     BatterySaver,
     TextSize,
@@ -32,13 +34,14 @@ pub enum Tile {
 }
 
 /// Every tile, in the default order.
-pub const ALL: [Tile; 15] = [
+pub const ALL: [Tile; 16] = [
     Tile::Wifi,
     Tile::Bluetooth,
     Tile::Power,
     Tile::Quiet,
     Tile::Airplane,
     Tile::NightLight,
+    Tile::Hotspot,
     Tile::StayAwake,
     Tile::BatterySaver,
     Tile::TextSize,
@@ -65,6 +68,7 @@ impl Tile {
             Tile::Quiet => "quiet",
             Tile::Airplane => "airplane",
             Tile::NightLight => "night-light",
+            Tile::Hotspot => "hotspot",
             Tile::StayAwake => "stay-awake",
             Tile::BatterySaver => "battery-saver",
             Tile::TextSize => "text-size",
@@ -222,6 +226,7 @@ mod tests {
                 Tile::Quiet,
                 Tile::Airplane,
                 Tile::NightLight,
+                Tile::Hotspot,
                 // draws nothing without a touchscreen
                 Tile::Tablet,
                 // draws nothing without a sensor for the turn
@@ -246,13 +251,14 @@ mod tests {
     }
 
     #[test]
-    fn the_default_rows_are_the_two_there_were() {
-        // the second row stays the second row also where Bluetooth is missing: VM tests click these places
+    fn the_default_rows_keep_their_first_places() {
+        // the second row starts where it did also where Bluetooth is missing: VM tests click these places
         assert_eq!(
             rows(&default_layout()),
             vec![
                 vec![Tile::Wifi, Tile::Bluetooth, Tile::Power, Tile::Quiet],
-                vec![Tile::Airplane, Tile::NightLight, Tile::Tablet, Tile::RotationLock],
+                vec![Tile::Airplane, Tile::NightLight, Tile::Hotspot, Tile::Tablet],
+                vec![Tile::RotationLock],
             ]
         );
         assert_eq!(Tile::from_id("rotation-lock"), Some(Tile::RotationLock));
@@ -319,7 +325,7 @@ mod tests {
     fn a_tile_is_found_by_its_word() {
         let list = default_layout();
         assert_eq!(position(&list, "bluetooth"), Some(1));
-        assert_eq!(position(&list, "stay-awake"), Some(6));
+        assert_eq!(position(&list, "stay-awake"), Some(7));
         assert_eq!(position(&list, "nothing"), None);
         assert_eq!(position(&list, ""), None);
     }

@@ -21,6 +21,7 @@ fn tile_name(tile: Tile) -> &'static str {
         Tile::Quiet => "Quiet",
         Tile::Airplane => "Airplane",
         Tile::NightLight => "Night light",
+        Tile::Hotspot => "Hotspot",
         Tile::StayAwake => "Stay awake",
         Tile::BatterySaver => "Battery saver",
         Tile::TextSize => "Text size",
@@ -44,6 +45,14 @@ impl QuickSettings {
                 };
                 // opens the Wi-Fi page, where its switch and the networks are
                 self.page_tile(row, "network-wireless-signal-excellent-symbolic", "Wi-Fi", on, Page::Network);
+            }
+            Tile::Hotspot => {
+                // needs a Wi-Fi device to make one
+                if now.network.wifi_on.is_none() {
+                    return false;
+                }
+                let on = now.hotspot.as_ref().is_some_and(|spot| spot.on);
+                self.page_tile(row, "network-wireless-hotspot-symbolic", "Hotspot", on, Page::Hotspot);
             }
             Tile::Bluetooth => {
                 let Some(on) = now.bluetooth else {
