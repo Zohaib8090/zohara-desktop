@@ -1,12 +1,12 @@
-//! The network page of quick settings: every Wi-Fi network (the one in use with Disconnect and Forget), a hidden network
-//! by name, the VPN connections, and the hotspot with its password on request. The changes are asked of NetworkManager
+//! The network and hotspot pages of quick settings: every Wi-Fi network (the one in use with Disconnect and Forget), a
+//! hidden network by name, the VPN connections; and on its own page the hotspot with its password on request. The changes are asked of NetworkManager
 //! in `shell_services::network`; this page asks and draws.
 
 use std::{cell::RefCell, rc::Rc};
 
 use gtk4::{
     Box as GtkBox, Button, Entry as NameEntry, Image, Label, Orientation, PasswordEntry, PolicyType,
-    ScrolledWindow, prelude::*,
+    ScrolledWindow, glib, prelude::*,
 };
 use shell_parts::nm_bus;
 use shell_services::{network as nm, system, system::WifiNetwork};
@@ -35,7 +35,7 @@ fn details_label(lines: &str) -> Label {
 }
 
 impl QuickSettings {
-    /// The network page: the Wi-Fi networks, a hidden one by name, the VPN connections and the hotspot.
+    /// The network page: the Wi-Fi networks, a hidden one by name, and the VPN connections.
     pub(super) fn draw_network(self: &Rc<Self>, sheet: &mut Sheet, now: &Now) {
         sheet.still("head", "", || Self::head(&self.back(), "Networks"));
 
@@ -49,7 +49,11 @@ impl QuickSettings {
         } else {
             sheet.live("networks", "", || self.all_networks());
         }
-        sheet.still("hidden", "", || self.hidden_network());
+        // closed until asked for: the fields of a hidden network are seldom wanted
+        sheet.still("hidden-row", "", || self.hidden_row());
+        if self.hidden_open.get() {
+            sheet.still("hidden", "", || self.hidden_network());
+        }
 
         sheet.still("vpn", "", || heading("VPN"));
         if now.vpns.is_empty() {
@@ -66,8 +70,6 @@ impl QuickSettings {
             });
         }
 
-        sheet.still("hotspot", "", || heading("Hotspot"));
-        self.hotspot_parts(sheet, now);
         // last, so that no row above moves when a cable is in
         if !now.details.cable.is_empty() {
             let lines = now.details.cable.join("\n");
@@ -83,6 +85,27 @@ impl QuickSettings {
             nothing
         });
         self.note_part(sheet);
+    }
+
+    /// The hotspot's own page, opened by its tile.
+    pub(super) fn draw_hotspot(self: &Rc<Self>, sheet: &mut Sheet, now: &Now) {
+        sheet.still("head", "", || Self::head(&self.back(), "Hotspot"));
+        self.hotspot_parts(sheet, now);
+        self.note_part(sheet);
+    }
+
+    /// Opens and closes the fields of a hidden network.
+    fn hidden_row(self: &Rc<Self>) -> Button {
+        let row = Button::with_label("Hidden network…");
+        row.set_widget_name("qs-hidden-open");
+        let weak = Rc::downgrade(self);
+        row.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.hidden_open.set(!this.hidden_open.get());
+                this.refresh();
+            }
+        });
+        row
     }
 
     /// "Wi-Fi" and its switch; no switch on a computer without a Wi-Fi device.
@@ -287,8 +310,14 @@ impl QuickSettings {
     /// A network that does not show in the list: its name, and a password if it has one.
     fn hidden_network(self: &Rc<Self>) -> GtkBox {
         let card = GtkBox::new(Orientation::Vertical, 6);
-        card.append(&heading("Hidden network"));
         let name = NameEntry::new();
+        // it takes the keyboard once it is on the panel: before that there is no window to give it
+        name.connect_map(|name| {
+            let name = name.clone();
+            glib::idle_add_local_once(move || {
+                name.grab_focus();
+            });
+        });
         name.set_placeholder_text(Some("Network name"));
         name.set_max_length(NAME_CHARS);
         name.set_widget_name("qs-hidden-name");
@@ -313,8 +342,11 @@ impl QuickSettings {
             this.then_do(
                 move || nm_bus::connect_hidden(&ssid, secret.as_deref()),
                 "Could not join that network. Check its name and password.",
-                move |_, joined| {
+                move |this, joined| {
                     join.set_sensitive(true);
+                    if joined {
+                        this.hidden_open.set(false);
+                    }
                     // joined: nothing typed stays. Not joined: it stays, to be put right
                     if joined {
                         name.set_text("");
