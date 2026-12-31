@@ -750,7 +750,7 @@ mod tests {
 
     #[test]
     fn the_settings_say_how_many_and_the_state_file_wins_only_for_its_own_settings() {
-        let settings = config::Desktops { count: 6, names: names(&["Mail"]), dynamic: false, switch_style: Default::default(), overview_strip: Default::default() };
+        let settings = config::Desktops { count: 6, names: names(&["Mail"]), dynamic: false, switch_style: Default::default(), overview_strip: Default::default(), cube_side_panel: true };
         let plain = Layout::start(&settings, None);
         assert_eq!(plain.count(), 6);
         assert_eq!(plain.names, names(&["Mail", "", "", "", "", ""]));
