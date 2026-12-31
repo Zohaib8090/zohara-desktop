@@ -353,6 +353,7 @@ fn css(look: &LookConfig) -> String {
          box.zohara-quick-card button.tile label {{ font-size: 0.85em; }} \
          box.zohara-quick-card button:hover {{ background: rgba(127, 127, 127, 0.32); }} \
          box.zohara-quick-card button.on {{ background: {accent}; color: #ffffff; }} \
+         box.zohara-quick-card label.loud {{ color: #ff6b6b; font-weight: bold; }} \
          box.zohara-quick-card passwordentry {{ background: rgba(127, 127, 127, 0.16); color: inherit; }}",
         accent = look.accent
     )
@@ -886,6 +887,13 @@ impl QuickSettings {
                     }
                 }
                 line.set_visible(line.first_child().is_some());
+                // a short row keeps the width of the others: its tiles are not stretched over the gap
+                let drawn = std::iter::successors(line.first_child(), WidgetExt::next_sibling).count();
+                if drawn > 0 {
+                    for _ in drawn..quick_tiles::ROW {
+                        line.append(&GtkBox::new(Orientation::Horizontal, 0));
+                    }
+                }
                 line
             });
         }
@@ -1040,16 +1048,13 @@ impl QuickSettings {
         });
         let row = level.row.clone();
         row.append(&more);
-        let card = GtkBox::new(Orientation::Vertical, 2);
-        card.append(&row);
-        let warning = Label::new(Some(crate::LOUD));
-        warning.set_wrap(true);
-        warning.set_xalign(0.0);
-        warning.set_visible(false);
-        card.append(&warning);
+        // above 100% the number is red, as on the volume card: under the hand too
+        let number = level.number.clone();
+        level.scale.connect_value_changed(move |scale| mark_loud(&number, scale.value().round() > 100.0));
+        mark_loud(&level.number, false);
         let update: sheet::Update = Box::new(move |now: &Now| {
             if let Some((percent, muted)) = now.volume {
-                warning.set_visible(percent > 100);
+                mark_loud(&level.number, percent > 100);
                 mute.set_icon_name(if muted {
                     "audio-volume-muted-symbolic"
                 } else {
@@ -1059,7 +1064,7 @@ impl QuickSettings {
                 level.show(f64::from(percent), now.read);
             }
         });
-        (card.upcast(), update)
+        (row.upcast(), update)
     }
 
     /// The foot of the panel: the pages' buttons, the battery, the camera and Settings.
@@ -1125,8 +1130,9 @@ impl QuickSettings {
         });
         foot.append(&settings);
         let update: sheet::Update = Box::new(move |now: &Now| {
+            // short, so that it is not cut beside the buttons
             let text = now.battery.map(|b| {
-                format!("Battery {}%{}", b.percent, if b.charging { ", charging" } else { "" })
+                if b.charging { format!("{}%, charging", b.percent) } else { format!("Battery {}%", b.percent) }
             });
             battery.set_text(text.as_deref().unwrap_or_default());
         });
@@ -2138,6 +2144,15 @@ fn slider(
     set: impl Fn(u8) + Send + Clone + 'static,
 ) -> Level {
     level_slider(left, f64::from(level), PERCENT, move |value| set(value as u8))
+}
+
+/// The red of a level that is louder than the speakers are made for.
+fn mark_loud(number: &Label, loud: bool) {
+    if loud {
+        number.add_css_class("loud");
+    } else {
+        number.remove_css_class("loud");
+    }
 }
 
 /// A row with something on the left and a level to drag, shown as a percentage.
