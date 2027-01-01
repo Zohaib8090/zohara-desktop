@@ -96,7 +96,16 @@ impl State {
     /// Called every round: starts, changes or stops the slideshow when the settings do. True: what was chosen by hand
     /// is to be dropped, as the settings say something new about the wallpaper.
     pub fn sync_slideshow(&mut self) -> bool {
-        let wish = self.config.slideshow.clone();
+        let mut wish = self.config.slideshow.clone();
+        // Plasma's slideshow goes on here until the settings say something about the wallpaper
+        if wish.folder.is_none()
+            && self.config.wallpapers.every.picture.is_none()
+            && let Some(folder) = std::env::var_os("ZOHARA_WALLPAPER_SLIDES")
+        {
+            let every = std::env::var("ZOHARA_WALLPAPER_EVERY").ok().and_then(|e| e.parse().ok()).unwrap_or(USUAL_EVERY);
+            wish.folder = Some(crate::picture::path_of(&folder.to_string_lossy()));
+            wish.every = every.clamp(*EVERY.start(), *EVERY.end());
+        }
         if self.wallpaper.slides.wish == wish {
             return false;
         }
