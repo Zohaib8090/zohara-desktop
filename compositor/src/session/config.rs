@@ -815,8 +815,17 @@ impl Default for NightLight {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Appearance {
-    /// A PNG or JPEG file, or a Plasma wallpaper folder. Empty or not set: `ZOHARA_WALLPAPER`.
+    /// A PNG or JPEG file, a video (mp4, webm, mkv, mov, gif), or a Plasma wallpaper folder. Empty or not set:
+    /// `ZOHARA_WALLPAPER`.
     pub wallpaper: Option<String>,
+    /// The most frames a second of a video wallpaper, 5 to 60. Not set: 60, so a video plays at its own rate.
+    pub video_fps: Option<u8>,
+    /// How fast a video wallpaper plays, 0.25 to 2. Not set: as in Plasma, else its own speed.
+    pub video_speed: Option<f64>,
+    /// A video wallpaper stops while a maximised or full-screen window covers its screen. Not set: yes.
+    pub video_pause_covered: Option<bool>,
+    /// A video wallpaper stops while the computer runs on its battery. Not set: yes.
+    pub video_pause_on_battery: Option<bool>,
     /// How it lies on a screen of another shape. Not set: it covers the screen.
     pub wallpaper_fit: Option<Fit>,
     /// `#rrggbb`: the colour where the picture does not reach. Not set: black.
@@ -1662,6 +1671,12 @@ impl Config {
         let folder = file.appearance.slideshow.as_deref().map(str::trim).filter(|f| !f.is_empty());
         if folder.is_some_and(|f| f.len() > 4096 || !f.starts_with('/')) {
             return Err("appearance.slideshow is the full path of a folder".into());
+        }
+        if file.appearance.video_fps.is_some_and(|f| !(5..=60).contains(&f)) {
+            return Err("appearance.video_fps is 5 to 60".into());
+        }
+        if file.appearance.video_speed.is_some_and(|s| !(0.25..=2.0).contains(&s)) {
+            return Err("appearance.video_speed is 0.25 to 2".into());
         }
         let every_seconds = file.appearance.slideshow_every.unwrap_or(crate::slideshow::USUAL_EVERY);
         if !crate::slideshow::EVERY.contains(&every_seconds) {

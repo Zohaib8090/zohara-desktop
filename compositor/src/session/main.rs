@@ -95,6 +95,7 @@ mod state;
 mod unresponsive;
 mod slideshow;
 mod wallpaper;
+mod video_wallpaper;
 mod wallpaper_choice;
 mod wallpaper_fit;
 mod window_memory;
