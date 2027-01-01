@@ -738,12 +738,41 @@ pub fn run_power(action: &str, over: bool) {
     if action == "logout" && zohara && shell_services::control::end_session() {
         return;
     }
+    if action == "switch-user" {
+        return switch_user();
+    }
     let session = std::env::var("XDG_SESSION_ID").ok();
     let then_hibernate = action == "sleep" && shell_services::control::sleep_then_hibernates();
     match power_command(action, session.as_deref(), over, then_hibernate) {
         Some(words) => start(&words),
         None => eprintln!("zohara-shell: cannot do '{action}' here"),
     }
+}
+
+/// Locks this session and asks the display manager for its sign-in screen. If the lock does not stay up, nothing is
+/// switched: the session would be left open behind the other person's.
+fn switch_user() {
+    let seat = std::env::var("XDG_SEAT_PATH").ok().filter(|s| s.starts_with("/org/freedesktop/DisplayManager/Seat"));
+    let seat = seat.unwrap_or_else(|| "/org/freedesktop/DisplayManager/Seat0".to_owned());
+    let mut lock = Command::new("zohara-lock");
+    lock.stdin(Stdio::null());
+    shell_services::child_env::restore(&mut lock);
+    let mut lock = match lock.spawn() {
+        Ok(lock) => lock,
+        Err(e) => return eprintln!("zohara-shell: not switching user, the screen cannot be locked: {e}"),
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        // still running: it holds the lock, or it is already someone else's job to (a second one ends with an error)
+        if !matches!(lock.try_wait(), Ok(None)) {
+            return eprintln!("zohara-shell: not switching user, the lock screen did not stay up");
+        }
+        let words = ["--system", "call", "org.freedesktop.DisplayManager", &seat, "org.freedesktop.DisplayManager.Seat", "SwitchToGreeter"];
+        if let Err(e) = Command::new("busctl").args(words).stdin(Stdio::null()).status() {
+            eprintln!("zohara-shell: cannot switch user: {e}");
+        }
+        let _ = lock.wait();
+    });
 }
 
 fn start(words: &[String]) {

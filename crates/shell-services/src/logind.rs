@@ -112,6 +112,22 @@ fn data_strings(json: &str) -> Vec<String> {
     out
 }
 
+/// Whether `/etc/passwd` lists more than one person who can sign in: only then is Switch user offered.
+pub fn several_people(passwd: &str) -> bool {
+    let person = |line: &&str| {
+        let parts: Vec<&str> = line.split(':').collect();
+        let uid = parts.get(2).and_then(|u| u.parse::<u32>().ok()).unwrap_or(0);
+        let shell = parts.get(6).copied().unwrap_or_default();
+        (1000..60000).contains(&uid) && !shell.ends_with("/nologin") && !shell.ends_with("/false")
+    };
+    passwd.lines().filter(person).count() > 1
+}
+
+/// `several_people` of this computer.
+pub fn can_switch_user() -> bool {
+    std::fs::read_to_string("/etc/passwd").is_ok_and(|p| several_people(&p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

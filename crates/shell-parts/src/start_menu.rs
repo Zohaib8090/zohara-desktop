@@ -530,7 +530,12 @@ pub fn build_start_menu(
         ("Shut down", "shutdown"),
         ("Log out", "logout"),
         ("Lock", "lock"),
+        ("Switch user", "switch-user"),
     ] {
+        // only where there is someone to switch to
+        if action == "switch-user" && !shell_services::logind::can_switch_user() {
+            continue;
+        }
         let act_btn = Button::with_label(label);
         let ev = on_event.clone();
         let pop = power_pop.clone();

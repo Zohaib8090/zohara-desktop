@@ -36,6 +36,8 @@ pub struct Have {
     pub files: bool,
     pub tasks: bool,
     pub lock: bool,
+    /// More than one person can sign in.
+    pub switch: bool,
     /// `logind` says it can hibernate, and restart into the firmware's settings.
     pub hibernate: bool,
     pub firmware: bool,
@@ -77,6 +79,9 @@ pub fn items(have: Have) -> Vec<Item> {
     if have.lock {
         out.push(item("Lock", "power:lock", false));
     }
+    if have.switch {
+        out.push(item("Switch user", "power:switch-user", false));
+    }
     out.push(item("Sleep", "power:sleep", false));
     if have.hibernate {
         out.push(item("Hibernate", "power:hibernate", false));
@@ -114,6 +119,7 @@ pub fn have_now() -> Have {
         files: on_path("xdg-open"),
         tasks: task_manager().is_some(),
         lock: on_path("zohara-lock"),
+        switch: on_path("zohara-lock") && shell_services::logind::can_switch_user(),
     }
 }
 
@@ -486,6 +492,12 @@ mod tests {
         let asks: Vec<&str> = all.iter().filter(|i| i.ask).map(|i| i.label).collect();
         assert_eq!(asks, ["Sign out", "Restart", "Shut down"]);
         assert!(all.iter().filter(|i| !i.ask).all(|i| i.label != "Restart"));
+    }
+
+    #[test]
+    fn switch_user_stands_under_lock() {
+        let labels: Vec<&str> = items(Have { lock: true, switch: true, ..Have::default() }).iter().map(|i| i.label).collect();
+        assert_eq!(labels, ["Run...", "Lock", "Switch user", "Sleep", "Sign out", "Restart", "Shut down"]);
     }
 
     #[test]

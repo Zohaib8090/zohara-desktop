@@ -50,6 +50,8 @@ pub enum Target {
     Reveal,
     KeyboardButton,
     PowerButton,
+    /// The two people beside the power button: the sign-in screen, with this session left locked.
+    SwitchUser,
     Choice(Choice),
     Cancel,
     Confirm,
@@ -71,6 +73,8 @@ pub struct Extras {
     pub title: bool,
     /// The eye is offered: the setting is on and something is typed.
     pub reveal: bool,
+    /// The computer has more than one person.
+    pub switch: bool,
 }
 
 /// A line of text: centred on `middle`, its baseline at `baseline`, cut to `width`.
@@ -115,6 +119,7 @@ pub struct Layout {
     pub keys: Vec<(Act, Rect)>,
     pub keyboard_button: Rect,
     pub power_button: Option<Rect>,
+    pub switch_button: Option<Rect>,
     /// The panel of the power menu, when it is open or asks.
     pub panel: Option<Rect>,
     pub buttons: Vec<(Target, Rect)>,
@@ -150,6 +155,11 @@ impl Layout {
         let bottom = height - (EDGE + BUTTON_H) * s;
         let keyboard_button = Rect { x: EDGE * s, y: bottom, w: BUTTON_H * s, h: BUTTON_H * s };
         let power_button = power.enabled.then(|| Rect { x: width - (EDGE + BUTTON_H) * s, y: bottom, w: BUTTON_H * s, h: BUTTON_H * s });
+        // left of the power button, or in its place
+        let switch_button = extras.switch.then(|| {
+            let right = power_button.map_or(width - EDGE * s, |p| p.x - 12.0 * s);
+            Rect { x: right - BUTTON_H * s, y: bottom, w: BUTTON_H * s, h: BUTTON_H * s }
+        });
 
         let layout_button = extras.layouts.then(|| Rect { x: width - (EDGE + 200.0) * s, y: EDGE * s, w: 200.0 * s, h: 36.0 * s });
         let corner = (layout_button.map_or(width - EDGE * s, |r| r.x - 12.0 * s), (EDGE + 24.0) * s);
@@ -168,6 +178,7 @@ impl Layout {
             keys: Vec::new(),
             keyboard_button,
             power_button,
+            switch_button,
             panel: None,
             buttons: Vec::new(),
             layout_button,
@@ -216,7 +227,7 @@ impl Layout {
         let total = (3.0 * MEDIA_W + 2.0 * MEDIA_GAP) * s;
         let left = self.middle - total / 2.0;
         let between = left >= self.keyboard_button.x + self.keyboard_button.w + MEDIA_GAP * s
-            && self.power_button.is_none_or(|p| left + total + MEDIA_GAP * s <= p.x);
+            && self.switch_button.or(self.power_button).is_none_or(|p| left + total + MEDIA_GAP * s <= p.x);
         let raised = bottom - (BUTTON_H + MEDIA_GAP) * s;
         let y = match between {
             true => bottom,
@@ -284,6 +295,9 @@ impl Layout {
         }
         if self.power_button.is_some_and(|r| r.contains(x, y)) {
             return Some(Target::PowerButton);
+        }
+        if self.switch_button.is_some_and(|r| r.contains(x, y)) {
+            return Some(Target::SwitchUser);
         }
         if self.layout_button.is_some_and(|r| r.contains(x, y)) {
             return Some(Target::NextLayout);
@@ -372,7 +386,7 @@ mod tests {
         }
     }
 
-    const EVERYTHING: Extras = Extras { altgr: true, layouts: true, message: true, media: true, title: true, reveal: true };
+    const EVERYTHING: Extras = Extras { altgr: true, layouts: true, message: true, media: true, title: true, reveal: true, switch: true };
 
     fn overlap(a: Rect, b: Rect) -> bool {
         a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h

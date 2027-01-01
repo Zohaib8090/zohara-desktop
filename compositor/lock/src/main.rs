@@ -33,6 +33,7 @@ mod power;
 mod reveal;
 mod session;
 mod status;
+mod switch;
 mod user;
 
 use std::{
@@ -116,6 +117,8 @@ struct App {
     keyboard: Keyboard,
     /// The on-screen keyboard: shown or not, and its page and Shift.
     keys_shown: bool,
+    /// The computer has more than one person: the switch user button is there.
+    several: bool,
     board: Board,
     power: Power,
     entry: Entry,
@@ -246,6 +249,7 @@ impl App {
             media: self.playing.is_some(),
             title: self.playing.as_ref().is_some_and(|p| !p.title.is_empty()),
             reveal: self.settings.reveal && self.entry.characters() > 0,
+            switch: self.several,
         };
         Layout::new(width, height, scale, self.keys_shown.then_some(self.board.page), &self.power, extras)
     }
@@ -439,6 +443,7 @@ impl App {
                 }
             }
             Target::PowerButton => self.power.toggle(),
+            Target::SwitchUser => switch::run(),
             // the compositor changes it, and tells us as it tells any program
             Target::NextLayout => session::next_layout(),
             // never waits: a player that hangs has its presses dropped
@@ -703,6 +708,7 @@ fn run() -> Result<u8, String> {
         pointer: None,
         keyboard: Keyboard::new(),
         keys_shown: false,
+        several: std::fs::read_to_string("/etc/passwd").is_ok_and(|p| switch::several_people(&p)),
         board: Board::default(),
         power: Power::new(settings.power),
         entry: Entry::new(),

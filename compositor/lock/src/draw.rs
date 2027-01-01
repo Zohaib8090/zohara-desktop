@@ -462,6 +462,18 @@ fn power_icon(canvas: &mut Canvas<'_>, (x, y): (f32, f32), s: f32) {
     canvas.stroke((x, y - 11.0 * s), (x, y - 1.5 * s), 2.4 * s, WHITE);
 }
 
+/// Two people: heads and shoulders, one a little behind the other.
+fn people_icon(canvas: &mut Canvas<'_>, (x, y): (f32, f32), s: f32) {
+    let at = |dx: f32, dy: f32| (x + dx * s, y + dy * s);
+    for (dx, size, alpha) in [(5.5, 0.85, 0.6), (-3.5, 1.0, 1.0)] {
+        canvas.disc(at(dx, -5.0 * size), 4.2 * size * s, WHITE, alpha);
+        let (cx, cy, r) = (x + dx * s, y + 9.0 * s, 7.8 * size * s);
+        canvas.shape((cx - r, cy - r, cx + r + 1.0, cy + 1.0), WHITE, |px, py| {
+            if py > cy { 1.0 } else { ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r }
+        });
+    }
+}
+
 /// Previous, play or pause, and next. The middle one is a white spot with a dark sign.
 fn media_icon(canvas: &mut Canvas<'_>, rect: &Rect, control: Control, playing: bool, s: f32) {
     let (x, y) = middle_of(rect);
@@ -494,6 +506,10 @@ fn buttons(canvas: &mut Canvas<'_>, font: &FontVec, show: &Show<'_>) {
     if let Some(r) = layout.power_button {
         glass(canvas, &r);
         power_icon(canvas, middle_of(&r), s);
+    }
+    if let Some(r) = layout.switch_button {
+        glass(canvas, &r);
+        people_icon(canvas, middle_of(&r), s);
     }
     if let Some(r) = layout.layout_button {
         glass(canvas, &r);
@@ -532,7 +548,7 @@ mod tests {
     use crate::layout::Extras;
     use crate::osk::Page;
 
-    const EVERYTHING: Extras = Extras { altgr: true, layouts: true, message: true, media: true, title: true, reveal: true };
+    const EVERYTHING: Extras = Extras { altgr: true, layouts: true, message: true, media: true, title: true, reveal: true, switch: true };
 
     fn label(act: Act) -> String {
         match act {
