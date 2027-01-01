@@ -4,7 +4,7 @@
 //! picture never holds up the screen. A shell's own background surface covers it.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -21,7 +21,7 @@ use crate::{
     picture::{Picture, is_video, load, path_of, picture_file},
     slideshow::Slideshow,
     state::State,
-    video_wallpaper::{Frame, Player, USUAL_FPS},
+    video_wallpaper::{Frame, LOW_FPS, Player, Power, USUAL_FPS, power_step},
     wallpaper_choice::{self as choice, Ask, Choices, Wanted},
     wallpaper_fit::{Fit, arrange},
     windows,
@@ -79,6 +79,24 @@ fn make(jobs: &[Job]) -> Vec<Result<Vec<u8>, String>> {
 pub struct Loaded {
     jobs: Vec<Job>,
     made: Vec<Result<Vec<u8>, String>>,
+    /// For each job that is a video, the still picture of a very low battery.
+    rests: Vec<Option<Vec<u8>>>,
+}
+
+/// What stands in for a video when the battery is very low: Zohara's picture for it, else the usual one.
+const RESTING: [&str; 2] = ["/usr/share/wallpapers/ZoharaResting", "/usr/share/wallpapers/Next"];
+
+fn resting(jobs: &[Job]) -> Vec<Option<Vec<u8>>> {
+    jobs.iter()
+        .map(|job| {
+            if !is_video(&picture_file(&path_of(&job.wanted.picture), job.size)) {
+                return None;
+            }
+            let file = RESTING.iter().map(Path::new).find(|p| p.exists())?;
+            let picture = load(&picture_file(file, job.size)).ok()?;
+            Some(arrange(&picture, Fit::Fill, job.wanted.colour, job.size))
+        })
+        .collect()
 }
 
 /// A picture ready to draw, for these screens.
@@ -89,6 +107,7 @@ pub struct Ready {
     pub picture: MemoryRenderBuffer,
     /// When the picture is a video: what it was made for, and what plays it.
     job: (Wanted, Option<Player>),
+    rest: Option<MemoryRenderBuffer>,
 }
 
 #[derive(Default)]
@@ -109,8 +128,10 @@ pub struct Wallpaper {
     /// What Plasma was last given (`zohara_greeter::back`).
     given: Option<Shown>,
     players: u64,
-    /// Whether the computer runs on its battery, and when that was looked at.
-    battery: Option<(Instant, bool)>,
+    /// The battery's level while it drains, and when that was looked at.
+    battery: Option<(Instant, Option<u8>)>,
+    /// What that level lets a video do.
+    power: Power,
 }
 
 impl Wallpaper {
@@ -129,7 +150,10 @@ impl Wallpaper {
 
     /// The picture ready for a screen of this many pixels.
     pub fn on(&self, screen: &str, size: (i32, i32)) -> Option<&MemoryRenderBuffer> {
-        self.ready.iter().find(|r| r.size == size && r.screens.iter().any(|s| s == screen)).map(|r| &r.picture)
+        self.ready.iter().find(|r| r.size == size && r.screens.iter().any(|s| s == screen)).map(|r| match &r.rest {
+            Some(still) if self.power == Power::Rest => still,
+            _ => &r.picture,
+        })
     }
 
     /// Takes in what was made. The picture in use stays on the screens whose new one could not be read; those pictures
@@ -142,12 +166,15 @@ impl Wallpaper {
         let mut failed: Vec<String> = Vec::new();
         let mut unread: Vec<String> = Vec::new();
         let mut next = Vec::new();
+        let mut rests = loaded.rests.into_iter();
         for (job, made) in loaded.jobs.into_iter().zip(loaded.made) {
+            let rest = rests.next().flatten();
             match made {
                 Ok(pixels) => {
                     let size = (job.size.0 as i32, job.size.1 as i32);
                     let picture = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, size, 1, Transform::Normal, None);
-                    next.push(Ready { screens: job.screens, size, picture, job: (job.wanted, None) });
+                    let rest = rest.map(|pixels| MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, size, 1, Transform::Normal, None));
+                    next.push(Ready { screens: job.screens, size, picture, job: (job.wanted, None), rest });
                 }
                 Err(e) => {
                     eprintln!("zohara-session: wallpaper not used. {e}");
@@ -241,11 +268,22 @@ impl State {
         let settings = &self.config.appearance;
         let fps = settings.video_fps.map_or(USUAL_FPS, u32::from);
         let speed = settings.video_speed.or_else(|| std::env::var("ZOHARA_WALLPAPER_SPEED").ok()?.parse().ok()).map_or(1.0, |s| s.clamp(0.25, 2.0));
-        let (pause_covered, pause_on_battery) = (settings.video_pause_covered != Some(false), settings.video_pause_on_battery != Some(false));
+        let (pause_covered, pause_on_battery) = (settings.video_pause_covered != Some(false), settings.video_pause_on_battery == Some(true));
+        let (half, rest) = (settings.video_battery_half.unwrap_or(30), settings.video_battery_rest.unwrap_or(20));
         if self.wallpaper.battery.is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(5)) {
-            self.wallpaper.battery = Some((Instant::now(), crate::sleep::on_battery(&crate::critical::supplies_dir())));
+            let dir = crate::critical::supplies_dir();
+            let level = crate::critical::read(&dir).filter(|r| !r.charger && r.draining).map(|r| r.percent);
+            self.wallpaper.battery = Some((Instant::now(), level));
         }
-        let still = pause_on_battery && self.wallpaper.battery.is_some_and(|(_, on)| on);
+        let level = self.wallpaper.battery.and_then(|(_, level)| level);
+        let power = power_step(level, half, rest);
+        if power == Power::Rest && self.wallpaper.power != Power::Rest {
+            let words = format!("Battery at {}%. A still picture is shown until the charger is in.", level.unwrap_or_default());
+            self.spawn(&format!("exec notify-send -a 'Zohara' -i battery-low 'Live wallpaper stopped' '{words}'"));
+        }
+        self.wallpaper.power = power;
+        let fps = if power == Power::Half { fps.min(LOW_FPS) } else { fps };
+        let still = power == Power::Rest || (pause_on_battery && level.is_some());
         // the overview shows the wallpaper behind whatever covers it on the desktop
         let overview = self.overview.is_some();
         let seen: Vec<String> = self
@@ -267,6 +305,10 @@ impl State {
                 continue;
             }
             let shown = !still && ready.screens.iter().any(|s| seen.contains(s));
+            // another frame rate is another start of ffmpeg
+            if ready.job.1.as_ref().is_some_and(|p| p.most_fps != fps) {
+                ready.job.1 = None;
+            }
             if ready.job.1.is_none() && shown {
                 *players += 1;
                 let size = (ready.size.0 as usize, ready.size.1 as usize);
@@ -409,9 +451,10 @@ impl State {
         }
         let started = std::thread::Builder::new().name("wallpaper".into()).spawn(move || {
             let made = make(&jobs);
+            let rests = resting(&jobs);
             // only a picture that could be read is passed on
             let readable = made.first().is_some_and(Result::is_ok);
-            let _ = answers.send(Loaded { jobs, made });
+            let _ = answers.send(Loaded { jobs, made, rests });
             if let Some(shown) = plasma.filter(|_| readable)
                 && let Err(e) = zohara_greeter::back::give_to_plasma(&shown)
             {
@@ -464,14 +507,14 @@ mod tests {
     fn a_picture_that_cannot_be_read_leaves_the_old_one_on_its_screen_only() {
         let job = |name: &str| Job { screens: vec![name.to_owned()], size: (2, 1), wanted: wanted(name, Fit::Fill) };
         let mut w = Wallpaper { asked: vec![job("A"), job("B")], ..Wallpaper::default() };
-        w.take(Loaded { jobs: vec![job("A"), job("B")], made: vec![Ok(vec![1; 8]), Ok(vec![2; 8])] });
+        w.take(Loaded { jobs: vec![job("A"), job("B")], made: vec![Ok(vec![1; 8]), Ok(vec![2; 8])], rests: Vec::new() });
         assert!(w.on("A", (2, 1)).is_some() && w.on("B", (2, 1)).is_some() && w.on("A", (3, 1)).is_none());
-        w.take(Loaded { jobs: vec![job("A"), job("B")], made: vec![Ok(vec![3; 8]), Err("broken".into())] });
+        w.take(Loaded { jobs: vec![job("A"), job("B")], made: vec![Ok(vec![3; 8]), Err("broken".into())], rests: Vec::new() });
         assert!(w.on("A", (2, 1)).is_some() && w.on("B", (2, 1)).is_some());
         assert_eq!(w.ready.len(), 2);
         // an answer that a later choice overtook is dropped
         w.asked = vec![job("C")];
-        w.take(Loaded { jobs: vec![job("A")], made: vec![Ok(vec![4; 8])] });
+        w.take(Loaded { jobs: vec![job("A")], made: vec![Ok(vec![4; 8])], rests: Vec::new() });
         assert_eq!(w.ready.len(), 2);
     }
 }
