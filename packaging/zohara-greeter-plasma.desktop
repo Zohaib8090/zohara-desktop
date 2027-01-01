@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Sign-in wallpaper
+Comment=Keeps the sign-in screen's wallpaper the same as Plasma's
+Exec=zohara-greeter plasma
+OnlyShowIn=KDE;
+NoDisplay=true

@@ -90,9 +90,15 @@ Rectangle {
     Image {
         id: wallpaper
         anchors.fill: parent
-        source: config.type === "image" && config.background ? config.background : ""
+        // the chosen person's own, left there by the desktop they used last (zohara-greeter); else the theme's
+        readonly property string theirs: root.userName ? "file:///var/lib/zohara-greeter/" + encodeURIComponent(root.userName) + "/wallpaper" : ""
+        readonly property string usual: config.type === "image" && config.background ? config.background : ""
+        property string without: ""
+        source: theirs && theirs !== without ? theirs : usual
+        onStatusChanged: if (status === Image.Error && String(source) === theirs) without = theirs
         fillMode: Image.PreserveAspectCrop
         asynchronous: true
+        cache: false
     }
     Rectangle {
         anchors.fill: parent

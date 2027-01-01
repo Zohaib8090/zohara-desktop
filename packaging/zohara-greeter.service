@@ -1,0 +1,7 @@
+[Unit]
+Description=Folders for the sign-in screen's wallpaper
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/zohara-greeter prepare

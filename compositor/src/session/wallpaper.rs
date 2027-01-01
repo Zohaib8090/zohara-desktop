@@ -260,13 +260,25 @@ impl State {
         self.wallpaper.ready.retain(|r| r.screens.iter().any(|s| jobs.iter().any(|j| j.screens.contains(s))));
         if jobs.is_empty() {
             self.wallpaper.asked = jobs;
+            if self.space.outputs().next().is_some()
+                && let Some(folder) = zohara_greeter::own_folder()
+            {
+                let _ = zohara_greeter::publish(&folder, None);
+            }
             return;
         }
         let Some(answers) = self.wallpaper.answers.clone() else { return };
         self.wallpaper.asked = jobs.clone();
+        // the sign-in screen shows the picture of the built-in screen, else of the first
+        let at_sign_in = jobs.iter().find(|j| j.screens.iter().any(|s| s.starts_with("eDP") || s.starts_with("LVDS"))).or(jobs.first()).map(|j| (j.wanted.picture.clone(), j.size));
         let started = std::thread::Builder::new().name("wallpaper".into()).spawn(move || {
             let made = make(&jobs);
             let _ = answers.send(Loaded { jobs, made });
+            if let (Some((picture, size)), Some(folder)) = (at_sign_in, zohara_greeter::own_folder())
+                && let Err(e) = zohara_greeter::publish(&folder, Some(&picture_file(&path_of(&picture), size)))
+            {
+                eprintln!("zohara-session: the wallpaper is not kept for the sign-in screen: {e}");
+            }
         });
         if let Err(e) = started {
             eprintln!("zohara-session: no wallpaper: {e}");

@@ -1,0 +1,12 @@
+[package]
+name = "zohara-greeter"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[dependencies]
+# who may own a folder made at boot, and no following of links. No unsafe
+rustix = { version = "1", features = ["fs"] }
