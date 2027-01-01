@@ -5,6 +5,8 @@
 //! Plasma `zohara-greeter plasma`, which starts with the session. The folders are made at boot by
 //! `zohara-greeter prepare` (as root), one for each person and writable only by them.
 
+pub mod back;
+
 use std::{
     fs,
     io::{Read, Write},

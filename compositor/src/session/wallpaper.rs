@@ -3,21 +3,28 @@
 //! from Plasma). A PNG or JPEG, or a Plasma wallpaper folder. It is read and sized in a thread of its own, so a large
 //! picture never holds up the screen. A shell's own background surface covers it.
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
     output::Output,
-    reexports::calloop::channel::{self, Sender},
-    utils::Transform,
+    reexports::calloop::channel::{self, Sender, SyncSender},
+    utils::{Rectangle, Transform},
 };
 
+use zohara_greeter::back::Shown;
+
 use crate::{
-    picture::{Picture, load, path_of, picture_file},
+    picture::{Picture, is_video, load, path_of, picture_file},
     slideshow::Slideshow,
     state::State,
+    video_wallpaper::{Frame, Player, USUAL_FPS},
     wallpaper_choice::{self as choice, Ask, Choices, Wanted},
-    wallpaper_fit::arrange,
+    wallpaper_fit::{Fit, arrange},
+    windows,
 };
 
 /// One picture to make: the same for every screen that wants the same at the same size.
@@ -80,6 +87,8 @@ pub struct Ready {
     /// In pixels.
     pub size: (i32, i32),
     pub picture: MemoryRenderBuffer,
+    /// When the picture is a video: what it was made for, and what plays it.
+    job: (Wanted, Option<Player>),
 }
 
 #[derive(Default)]
@@ -96,9 +105,28 @@ pub struct Wallpaper {
     pub slides: Slideshow,
     /// What the shell was last told (`state_text`).
     said: Option<String>,
+    frames: Option<SyncSender<Frame>>,
+    /// What Plasma was last given (`zohara_greeter::back`).
+    given: Option<Shown>,
+    players: u64,
+    /// Whether the computer runs on its battery, and when that was looked at.
+    battery: Option<(Instant, bool)>,
 }
 
 impl Wallpaper {
+    /// Puts a video's frame into its wallpaper. True if it was still wanted.
+    fn frame(&mut self, frame: &Frame) -> bool {
+        let Some(ready) = self.ready.iter_mut().find(|r| r.job.1.as_ref().is_some_and(|p| p.id == frame.player)) else { return false };
+        let whole = Rectangle::from_size(ready.size.into());
+        let drawn = ready.picture.render().draw(|buffer| {
+            if buffer.len() == frame.pixels.len() {
+                buffer.copy_from_slice(&frame.pixels);
+            }
+            Ok::<_, std::convert::Infallible>(vec![whole])
+        });
+        drawn.is_ok()
+    }
+
     /// The picture ready for a screen of this many pixels.
     pub fn on(&self, screen: &str, size: (i32, i32)) -> Option<&MemoryRenderBuffer> {
         self.ready.iter().find(|r| r.size == size && r.screens.iter().any(|s| s == screen)).map(|r| &r.picture)
@@ -119,7 +147,7 @@ impl Wallpaper {
                 Ok(pixels) => {
                     let size = (job.size.0 as i32, job.size.1 as i32);
                     let picture = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, size, 1, Transform::Normal, None);
-                    next.push(Ready { screens: job.screens, size, picture });
+                    next.push(Ready { screens: job.screens, size, picture, job: (job.wanted, None) });
                 }
                 Err(e) => {
                     eprintln!("zohara-session: wallpaper not used. {e}");
@@ -165,6 +193,92 @@ impl State {
             Ok(_) => self.wallpaper.answers = Some(answers),
             Err(e) => eprintln!("zohara-session: no wallpaper: {e}"),
         }
+        // one frame waits at most: a player is never ahead of the screen
+        let (frames, coming) = channel::sync_channel(1);
+        let added = self.handle.insert_source(coming, |event: channel::Event<Frame>, (), state| {
+            if let channel::Event::Msg(frame) = event {
+                state.wallpaper.frame(&frame);
+            }
+        });
+        match added {
+            Ok(_) => self.wallpaper.frames = Some(frames),
+            Err(e) => eprintln!("zohara-session: video wallpapers stay still: {e}"),
+        }
+    }
+
+    /// What Plasma is to be given for the first screen: only what was chosen here (a wallpaper that came from Plasma
+    /// and was not changed is Plasma's already).
+    fn for_plasma(&self, wanted: &Wanted, size: (usize, usize)) -> Option<Shown> {
+        let settings = &self.config.wallpapers;
+        let chosen = self.wallpaper.hand.as_ref().is_some_and(|h| h.every.picture.is_some() || h.every.fit.is_some() || !h.screens.is_empty())
+            || settings.every.picture.is_some()
+            || settings.every.fit.is_some()
+            || self.config.slideshow.folder.is_some()
+            || self.wallpaper.given.is_some();
+        if !chosen {
+            return None;
+        }
+        let fit = wanted.fit.word();
+        // a slideshow is given as a whole, not one picture after another
+        let by_hand = self.wallpaper.hand.as_ref().is_some_and(|h| h.every.picture.is_some());
+        if let Some(folder) = self.config.slideshow.folder.clone().filter(|_| !by_hand) {
+            return Some(Shown::Slides { folder, fit, every: self.config.slideshow.every });
+        }
+        let path = path_of(&wanted.picture);
+        let file = if path.is_dir() { path } else { picture_file(&path, size) };
+        Some(match is_video(&file) && !file.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif")) {
+            true => Shown::Video { file, fit, speed: self.config.appearance.video_speed.unwrap_or(1.0) },
+            // a GIF moves in Plasma's picture plugin
+            false => Shown::Picture { file, fit },
+        })
+    }
+
+    /// Starts a player for each video that has none, and stops those nobody can see from working.
+    fn play_wallpapers(&mut self) {
+        if self.wallpaper.ready.iter().all(|r| !is_video(&path_of(&r.job.0.picture))) {
+            return;
+        }
+        let settings = &self.config.appearance;
+        let fps = settings.video_fps.map_or(USUAL_FPS, u32::from);
+        let speed = settings.video_speed.or_else(|| std::env::var("ZOHARA_WALLPAPER_SPEED").ok()?.parse().ok()).map_or(1.0, |s| s.clamp(0.25, 2.0));
+        let (pause_covered, pause_on_battery) = (settings.video_pause_covered != Some(false), settings.video_pause_on_battery != Some(false));
+        if self.wallpaper.battery.is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(5)) {
+            self.wallpaper.battery = Some((Instant::now(), crate::sleep::on_battery(&crate::critical::supplies_dir())));
+        }
+        let still = pause_on_battery && self.wallpaper.battery.is_some_and(|(_, on)| on);
+        // the overview shows the wallpaper behind whatever covers it on the desktop
+        let overview = self.overview.is_some();
+        let seen: Vec<String> = self
+            .space
+            .outputs()
+            .filter(|o| !self.idle.screens_off && !self.power.off.contains(&o.name()) && !self.lock.locked)
+            .filter(|o| {
+                let covers = |w: &smithay::desktop::Window| matches!(windows::mode(w), windows::Mode::Fullscreen | windows::Mode::Maximized);
+                overview || !pause_covered || !self.space.elements_for_output(o).any(covers)
+            })
+            .map(|o| o.name())
+            .collect();
+        let Some(frames) = self.wallpaper.frames.clone() else { return };
+        let players = &mut self.wallpaper.players;
+        for ready in &mut self.wallpaper.ready {
+            let wanted = &ready.job.0;
+            let file = picture_file(&path_of(&wanted.picture), (ready.size.0 as usize, ready.size.1 as usize));
+            if !is_video(&file) {
+                continue;
+            }
+            let shown = !still && ready.screens.iter().any(|s| seen.contains(s));
+            if ready.job.1.is_none() && shown {
+                *players += 1;
+                let size = (ready.size.0 as usize, ready.size.1 as usize);
+                match Player::new(*players, file, wanted.fit, wanted.colour, size, (fps, speed), frames.clone()) {
+                    Ok(player) => ready.job.1 = Some(player),
+                    Err(e) => eprintln!("zohara-session: the video wallpaper does not play: {e}"),
+                }
+            }
+            if let Some(player) = &ready.job.1 {
+                player.set_paused(!shown);
+            }
+        }
     }
 
     /// The picture for every screen: chosen by hand, else the settings file's, else the one the login script names. The
@@ -174,6 +288,20 @@ impl State {
     }
 
     fn wallpaper_for(&self, names: &[String]) -> Option<Wanted> {
+        let mut wanted = self.wallpaper_said(names)?;
+        // Plasma's picture, shown because nothing was said here, lies as it did there
+        let settings = &self.config.wallpapers;
+        let said_fit = self.wallpaper.hand.as_ref().is_some_and(|h| h.every.fit.is_some()) || settings.every.fit.is_some();
+        if !said_fit
+            && std::env::var("ZOHARA_WALLPAPER").is_ok_and(|usual| usual.trim() == wanted.picture)
+            && let Some(fit) = std::env::var("ZOHARA_WALLPAPER_FIT").ok().and_then(|word| Fit::from_word(&word))
+        {
+            wanted.fit = fit;
+        }
+        Some(wanted)
+    }
+
+    fn wallpaper_said(&self, names: &[String]) -> Option<Wanted> {
         let usual = std::env::var("ZOHARA_WALLPAPER").ok();
         let hand = self.wallpaper.hand.as_ref();
         match self.wallpaper.slides.current() {
@@ -228,6 +356,7 @@ impl State {
 
     /// Called every round: asks for the pictures again when the choice or the screens changed.
     pub fn sync_wallpaper(&mut self) {
+        self.play_wallpapers();
         // another folder to take pictures from is a new word of the settings about the wallpaper
         let new_folder = self.sync_slideshow();
         if new_folder || self.wallpaper.settings != self.config.wallpapers {
@@ -252,14 +381,13 @@ impl State {
         if self.wallpaper.said.as_ref() != Some(&said) {
             self.write_file("zohara-wallpaper", &said);
             self.wallpaper.said = Some(said);
-            // Plasma's video is not what this desktop shows, also when it has no picture of its own
-            if self.space.outputs().next().is_some()
+            // with no picture here, Plasma's picture or video must not stay on the sign-in screen
+            if jobs.is_empty()
+                && self.space.outputs().next().is_some()
                 && let Some(folder) = zohara_greeter::own_folder()
             {
                 let _ = zohara_greeter::publish_video(&folder, None);
-                if jobs.is_empty() {
-                    let _ = zohara_greeter::publish(&folder, None);
-                }
+                let _ = zohara_greeter::publish(&folder, None);
             }
         }
         if self.wallpaper.asked == jobs {
@@ -275,13 +403,28 @@ impl State {
         self.wallpaper.asked = jobs.clone();
         // the sign-in screen shows the picture of the built-in screen, else of the first
         let at_sign_in = jobs.iter().find(|j| j.screens.iter().any(|s| s.starts_with("eDP") || s.starts_with("LVDS"))).or(jobs.first()).map(|j| (j.wanted.picture.clone(), j.size));
+        let plasma = jobs.first().and_then(|j| self.for_plasma(&j.wanted, j.size)).filter(|shown| self.wallpaper.given.as_ref() != Some(shown));
+        if plasma.is_some() {
+            self.wallpaper.given = plasma.clone();
+        }
         let started = std::thread::Builder::new().name("wallpaper".into()).spawn(move || {
             let made = make(&jobs);
+            // only a picture that could be read is passed on
+            let readable = made.first().is_some_and(Result::is_ok);
             let _ = answers.send(Loaded { jobs, made });
-            if let (Some((picture, size)), Some(folder)) = (at_sign_in, zohara_greeter::own_folder())
-                && let Err(e) = zohara_greeter::publish(&folder, Some(&picture_file(&path_of(&picture), size)))
+            if let Some(shown) = plasma.filter(|_| readable)
+                && let Err(e) = zohara_greeter::back::give_to_plasma(&shown)
             {
-                eprintln!("zohara-session: the wallpaper is not kept for the sign-in screen: {e}");
+                eprintln!("zohara-session: Plasma does not get the wallpaper: {e}");
+            }
+            if let (Some((picture, size)), Some(folder)) = (at_sign_in, zohara_greeter::own_folder()) {
+                let file = picture_file(&path_of(&picture), size);
+                // a video goes as it is; the sign-in screen's own background shows until it plays
+                let (still, video) = if is_video(&file) { (None, Some(&file)) } else { (Some(&file), None) };
+                let done = zohara_greeter::publish_video(&folder, video.map(|v| v.as_path())).and(zohara_greeter::publish(&folder, still.map(|s| s.as_path())));
+                if let Err(e) = done {
+                    eprintln!("zohara-session: the wallpaper is not kept for the sign-in screen: {e}");
+                }
             }
         });
         if let Err(e) = started {
