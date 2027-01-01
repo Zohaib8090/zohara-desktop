@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = [".", "shm-write", "lock", "lock-sys", "gl-probe", "record"]
+members = [".", "shm-write", "lock", "lock-sys", "gl-probe", "record", "greeter"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -15,7 +15,7 @@ license = "AGPL-3.0-or-later"
 default = []
 test-ctl = []
 # The compositor with a real screen path (src/session): `nested` runs in a window on another desktop, `drm` on a real screen.
-session = ["smithay/desktop", "dep:bitflags", "dep:xcursor", "dep:zohara-shm-write", "dep:serde", "dep:toml", "dep:png", "dep:zune-jpeg", "dep:ui-sizes", "dep:ab_glyph", "dep:zbus", "dep:rustix"]
+session = ["smithay/desktop", "dep:bitflags", "dep:xcursor", "dep:zohara-shm-write", "dep:serde", "dep:toml", "dep:png", "dep:zune-jpeg", "dep:ui-sizes", "dep:ab_glyph", "dep:zbus", "dep:rustix", "dep:zohara-greeter"]
 nested = ["session", "smithay/backend_winit", "smithay/backend_drm", "smithay/renderer_gl"]
 drm = [
   "session", "smithay/backend_drm", "smithay/backend_gbm", "smithay/backend_libinput", "smithay/backend_udev",
@@ -55,6 +55,10 @@ optional = true
 
 [dependencies.zohara-shm-write]
 path = "shm-write"
+optional = true
+
+[dependencies.zohara-greeter]
+path = "greeter"
 optional = true
 
 [dependencies.serde]

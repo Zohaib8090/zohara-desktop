@@ -2670,6 +2670,7 @@ dependencies = [
  "xcursor",
  "zbus",
  "zohara-gl-probe",
+ "zohara-greeter",
  "zohara-shm-write",
  "zune-jpeg",
 ]
@@ -2679,6 +2680,13 @@ name = "zohara-gl-probe"
 version = "0.1.0"
 dependencies = [
  "smithay",
+]
+
+[[package]]
+name = "zohara-greeter"
+version = "0.1.0"
+dependencies = [
+ "rustix 1.1.6",
 ]
 
 [[package]]
