@@ -23,6 +23,7 @@ login zohara; shot 150-package-session
 out=$($V ssh 'pgrep -a -x zohara-session; head -5 ~/.local/state/zohara/session.log'); case "$out" in *"zohara-session --drm"*) r=0 ;; *) r=1 ;; esac; check $r "the login screen starts the Zohara session" "$out"
 out=$($V ssh 'pgrep -a foot | head -2'); [ -n "$out" ]; check $? "and a terminal opens in it" "no terminal"
 out=$($V ssh 'sleep 3; pgrep -a -x zohara-shell; grep -i "zohara-shell\|not a layer surface" ~/.local/state/zohara/session.log | head -5'); case "$out" in *"not a layer surface"*|*"no window list"*) r=1 ;; *zohara-shell*) r=0 ;; *) r=1 ;; esac; check $r "the shell runs, as a bar" "$out"
+out=$($V ssh 'sleep 3; ls -ld /var/lib/zohara-greeter/$USER; ls -l /var/lib/zohara-greeter/$USER'); case "$out" in *wallpaper*) r=0 ;; *) r=1 ;; esac; check $r "the sign-in screen gets the session's wallpaper" "$out"
 out=$($V ssh 'test -x /usr/bin/zohara-lock && test -f /etc/pam.d/zohara-lock && echo ok'); [ "$out" = ok ]; check $? "the lock screen and its password rules are there" "$out"
 # Sign out, pressed in the power menu as a person does it: the sign-in screen must come back, not a black screen
 python3 -B -c "
