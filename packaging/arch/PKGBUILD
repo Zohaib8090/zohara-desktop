@@ -43,6 +43,7 @@ build() {
     CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked --features drm --bin zohara-session
     CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked -p zohara-lock
     CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked -p zohara-record
+    CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked -p zohara-greeter
     cd "$startdir/../.."
     CARGO_TARGET_DIR="$srcdir/target-shell" cargo build --release --locked -p zohara-shell
 }
@@ -50,7 +51,7 @@ build() {
 check() {
     cd "$startdir/../../compositor"
     CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked --no-fail-fast --features drm --bin zohara-session
-    CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked --no-fail-fast -p zohara-lock -p zohara-lock-sys -p zohara-record
+    CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked --no-fail-fast -p zohara-lock -p zohara-lock-sys -p zohara-record -p zohara-greeter
     cd "$startdir/../.."
     CARGO_TARGET_DIR="$srcdir/target-shell" cargo test --release --locked --no-fail-fast --workspace
 }
@@ -76,6 +77,12 @@ package() {
         install -Dm644 "$f" "$pkgdir/usr/share/sddm/themes/zohara/${f##*/}"
     done
     install -Dm644 "$root/packaging/sddm/90-zohara-greeter.conf" "$pkgdir/etc/sddm.conf.d/90-zohara-greeter.conf"
+    # the sign-in wallpaper: folders made at boot, and kept up to date while Plasma runs (Zohara does its own)
+    install -Dm755 "$srcdir/target/release/zohara-greeter" "$pkgdir/usr/bin/zohara-greeter"
+    install -Dm644 "$root/packaging/zohara-greeter.service" "$pkgdir/usr/lib/systemd/system/zohara-greeter.service"
+    install -d "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
+    ln -s ../zohara-greeter.service "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/zohara-greeter.service"
+    install -Dm644 "$root/packaging/zohara-greeter-plasma.desktop" "$pkgdir/etc/xdg/autostart/zohara-greeter-plasma.desktop"
     install -Dm644 "$root/packaging/zohara-session.target" "$pkgdir/usr/lib/systemd/user/zohara-session.target"
     install -Dm644 "$root/compositor/SESSION.md" "$pkgdir/usr/share/doc/$pkgname/SESSION.md"
     install -Dm644 "$root/THIRD-PARTY-LICENSES.md" "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-LICENSES.md"
