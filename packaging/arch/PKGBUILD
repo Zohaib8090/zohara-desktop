@@ -1,8 +1,10 @@
 # Zohara's own Wayland compositor as a package: it adds a "Zohara (experimental)" entry to the login screen and nothing
 # else; Plasma stays the default. Build with build.sh (it uses the build container).
 pkgname=zohara-compositor
-pkgver=${ZOHARA_PKGVER:-0.1.0}
-pkgrel=1
+# Version: pkgver is the Zohara release in VERSION (top folder); pkgrel is the time of the commit (UTC), so it shows as
+# 1.2.0-202701010600. Change VERSION only after that release has gone to stable.
+pkgver=${ZOHARA_PKGVER:-$(cat "$startdir/../../VERSION")}
+pkgrel=${ZOHARA_PKGREL:-1}
 pkgdesc="Zohara's own desktop session (experimental), next to Plasma"
 arch=('x86_64')
 url='https://github.com/Zohaib8090/zohara'
