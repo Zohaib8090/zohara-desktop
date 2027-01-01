@@ -21,6 +21,30 @@ use crate::wallpaper_fit::Fit;
 /// The frames a second when the settings say nothing.
 pub const USUAL_FPS: u32 = 60;
 
+/// What the battery lets a video wallpaper do.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Power {
+    /// On the charger, without a battery, or with enough in it.
+    #[default]
+    Full,
+    /// Low: half the frames.
+    Half,
+    /// Very low: no video, a still picture in its place.
+    Rest,
+}
+
+/// The step for a battery at `percent` (None: on the charger, or no battery). A threshold of 0 is never reached.
+pub fn power_step(percent: Option<u8>, half: u8, rest: u8) -> Power {
+    match percent {
+        Some(p) if rest > 0 && p <= rest => Power::Rest,
+        Some(p) if half > 0 && p <= half => Power::Half,
+        _ => Power::Full,
+    }
+}
+
+/// The frames a second of a low battery.
+pub const LOW_FPS: u32 = 30;
+
 /// One frame for the picture of this number: blue, green, red, opaque.
 pub struct Frame {
     pub player: u64,
@@ -75,6 +99,8 @@ fn start(file: &Path, filter: &str) -> std::io::Result<(Child, ChildStdout)> {
 /// A video that is playing for one wallpaper. Dropping it ends it.
 pub struct Player {
     pub id: u64,
+    /// The most frames a second it was started with.
+    pub most_fps: u32,
     paused: Arc<AtomicBool>,
     gone: Arc<AtomicBool>,
 }
@@ -111,7 +137,7 @@ impl Player {
             let _ = child.kill();
             let _ = child.wait();
         })?;
-        Ok(Self { id, paused, gone })
+        Ok(Self { id, most_fps, paused, gone })
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -136,6 +162,15 @@ mod tests {
         assert!(f(Fit::Fit).contains("pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=0x102030"));
         assert_eq!(f(Fit::Tile), f(Fit::Center));
         assert!(filter((60.0, 2.0), Fit::Fill, [0; 3], (640, 480)).starts_with("setpts=PTS/2.000,fps=60.000,"));
+    }
+
+    #[test]
+    fn a_low_battery_halves_and_then_rests() {
+        assert_eq!(power_step(None, 30, 20), Power::Full);
+        assert_eq!(power_step(Some(31), 30, 20), Power::Full);
+        assert_eq!(power_step(Some(30), 30, 20), Power::Half);
+        assert_eq!(power_step(Some(20), 30, 20), Power::Rest);
+        assert_eq!(power_step(Some(5), 0, 0), Power::Full);
     }
 
     #[test]
