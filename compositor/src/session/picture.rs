@@ -184,10 +184,35 @@ pub fn picture_file(path: &Path, screen: (usize, usize)) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
+/// The names a video wallpaper may end in.
+const VIDEOS: [&str; 6] = ["mp4", "webm", "mkv", "mov", "m4v", "gif"];
+
+pub fn is_video(file: &Path) -> bool {
+    file.extension().and_then(|e| e.to_str()).is_some_and(|e| VIDEOS.iter().any(|v| e.eq_ignore_ascii_case(v)))
+}
+
+/// The first frame of a video: what is seen before it plays, and wherever a still picture is wanted.
+fn first_frame(file: &Path) -> Result<Vec<u8>, String> {
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-i"])
+        .arg(file)
+        .args(["-map", "0:v:0", "-frames:v", "1", "-pix_fmt", "rgb24", "-c:v", "png", "-f", "image2pipe", "pipe:1"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("ffmpeg: {e}"))?;
+    match made.status.success() && !made.stdout.is_empty() {
+        true => Ok(made.stdout),
+        false => Err("not a video that can be read".into()),
+    }
+}
+
 pub fn load(file: &Path) -> Result<Picture, String> {
     let named = |e: String| format!("{}: {e}", file.display());
     let metadata = std::fs::metadata(file).map_err(|e| named(e.to_string()))?;
     // a pipe or device would never end
+    if metadata.is_file() && is_video(file) {
+        return first_frame(file).and_then(|bytes| Picture::read(&bytes)).map_err(named);
+    }
     if !metadata.is_file() || metadata.len() > MOST_BYTES {
         return Err(named("not a picture file of a usable size".into()));
     }

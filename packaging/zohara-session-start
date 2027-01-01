@@ -44,31 +44,69 @@ fi
 
 appletsrc="$kde/plasma-org.kde.plasma.desktop-appletsrc"
 if [ -r "$appletsrc" ]; then
-    # the picture of the desktop on the first screen (in the current activity), only if that desktop shows a picture
+    # what the desktop on the first screen shows (in the current activity): a picture (a GIF too), Zohara's live video or
+    # a slideshow, with how it lies and how fast it plays. One line each: what, file or folder, fit, speed or seconds.
     activity=""
     command -v kreadconfig6 >/dev/null 2>&1 && activity=$(kreadconfig6 --file kactivitymanagerdrc --group main --key currentActivity 2>/dev/null)
-    picture=$(awk -v current="$activity" '
+    carried=$(awk -v current="$activity" '
         /^\[/ {
             id = ""; kind = ""
             if ($0 ~ /^\[Containments\]\[[0-9]+\]$/) { id = $0; kind = "desk" }
-            else if ($0 ~ /^\[Containments\]\[[0-9]+\]\[Wallpaper\]\[org\.kde\.image\]\[General\]$/) { id = $0; sub(/\[Wallpaper\].*/, "", id); kind = "image" }
+            else if ($0 ~ /^\[Containments\]\[[0-9]+\]\[Wallpaper\]\[org\.(kde\.image|kde\.slideshow|zohara\.livewallpaper)\]\[General\]$/) {
+                id = $0; sub(/\[Wallpaper\].*/, "", id)
+                kind = index($0, "[org.kde.image]") ? "image" : index($0, "[org.kde.slideshow]") ? "slides" : "video"
+            }
             if (kind == "desk") ids[id] = 1
             next
         }
         kind == "desk" && /^lastScreen=/ { screen[id] = substr($0, 12) }
         kind == "desk" && /^wallpaperplugin=/ { plugin[id] = substr($0, 17) }
         kind == "desk" && /^activityId=/ { act[id] = substr($0, 12) }
-        kind == "image" && /^Image=/ { image[id] = substr($0, 7) }
+        kind != "" && kind != "desk" && index($0, "=") { key[id, kind, substr($0, 1, index($0, "=") - 1)] = substr($0, index($0, "=") + 1) }
         END {
             for (i in ids) {
-                if (screen[i] != "0" || plugin[i] != "org.kde.image" || image[i] == "") continue
-                if (current == "" || act[i] == current) { print image[i]; exit }
-                other = image[i]
+                if (plugin[i] == "org.kde.image") k = "image"
+                else if (plugin[i] == "org.kde.slideshow") k = "slides"
+                else if (plugin[i] == "org.zohara.livewallpaper") k = "video"
+                else continue
+                if (screen[i] != "0") continue
+                if (k == "image") {
+                    if (key[i, k, "Image"] == "") continue
+                    f = key[i, k, "FillMode"]
+                    fit = f == "0" ? "stretch" : f == "1" ? "fit" : f == "3" ? "tile" : f == "6" ? "center" : "fill"
+                    found = k "\n" key[i, k, "Image"] "\n" fit "\n1"
+                } else if (k == "video") {
+                    if (key[i, k, "VideoPath"] == "") continue
+                    f = key[i, k, "FillMode"]
+                    fit = f == "1" ? "fit" : f == "2" ? "stretch" : "fill"
+                    speed = key[i, k, "Speed"]
+                    found = k "\n" key[i, k, "VideoPath"] "\n" fit "\n" (speed == "" ? "1" : speed)
+                } else {
+                    split(key[i, k, "SlidePaths"], folders, ",")
+                    if (folders[1] == "") continue
+                    f = key[i, k, "FillMode"]
+                    fit = f == "0" ? "stretch" : f == "1" ? "fit" : f == "3" ? "tile" : f == "6" ? "center" : "fill"
+                    every = key[i, k, "SlideInterval"]
+                    found = k "\n" folders[1] "\n" fit "\n" (every == "" ? "900" : every)
+                }
+                if (current == "" || act[i] == current) { print found; done = 1; exit }
+                other = found
             }
-            if (other != "") print other
+            if (!done && other != "") print other
         }' "$appletsrc" 2>/dev/null)
+    if [ -n "$carried" ]; then
+        { read -r what; read -r where; read -r fit; read -r number; } <<EOF
+$carried
+EOF
+        export ZOHARA_WALLPAPER_FIT="$fit"
+        case "$what" in
+            image) picture=$where ;;
+            video) picture=$where; export ZOHARA_WALLPAPER_SPEED="$number" ;;
+            slides) export ZOHARA_WALLPAPER_SLIDES="$where" ZOHARA_WALLPAPER_EVERY="$number" ;;
+        esac
+    fi
 fi
-# none chosen there (the usual picture, a slideshow or a video): Plasma's usual picture, not a bare screen
+# none chosen there: Plasma's usual picture, not a bare screen
 [ -z "${picture:-}" ] && [ -d /usr/share/wallpapers/Next ] && picture=/usr/share/wallpapers/Next
 [ -n "${picture:-}" ] && export ZOHARA_WALLPAPER="$picture"
 
@@ -138,7 +176,7 @@ plasma_instead() {
     plasma=$(sed -n 's/^Exec=//p' "${ZOHARA_FALLBACK:-/usr/share/wayland-sessions/plasma.desktop}" 2>/dev/null | head -n 1)
     [ -n "$plasma" ] || return 1
     echo "$1: starting Plasma instead" >>"$LOG/session.log"
-    unset ZOHARA_WALLPAPER XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XKB_DEFAULT_OPTIONS ZOHARA_DEFAULT_SCALE QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME SDL_VIDEODRIVER ELECTRON_OZONE_PLATFORM_HINT _JAVA_AWT_WM_NONREPARENTING XCURSOR_THEME XCURSOR_SIZE ZOHARA_TERMINAL
+    unset ZOHARA_WALLPAPER ZOHARA_WALLPAPER_FIT ZOHARA_WALLPAPER_SPEED ZOHARA_WALLPAPER_SLIDES ZOHARA_WALLPAPER_EVERY XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XKB_DEFAULT_OPTIONS ZOHARA_DEFAULT_SCALE QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME SDL_VIDEODRIVER ELECTRON_OZONE_PLATFORM_HINT _JAVA_AWT_WM_NONREPARENTING XCURSOR_THEME XCURSOR_SIZE ZOHARA_TERMINAL
     export XDG_CURRENT_DESKTOP=KDE XDG_SESSION_DESKTOP=KDE DESKTOP_SESSION=plasma
     # unquoted on purpose: the line is a program and its arguments
     exec $plasma

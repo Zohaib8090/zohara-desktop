@@ -109,7 +109,7 @@ impl Window {
             let (this, path, name) = (Rc::clone(self), path.clone(), name.clone());
             gtk4::glib::timeout_add_local_once(SETTLE * times, move || {
                 if this.choices.get() == choice && !control::wallpapers().iter().any(|w| w.picture == path) {
-                    this.note.set_text(&format!("{name} cannot be read as a picture."));
+                    this.note.set_text(&format!("{name} cannot be read as a picture or video."));
                 }
             });
         }
@@ -191,9 +191,10 @@ fn build(app: &Application) {
 /// The file chooser, with the pictures the compositor can show.
 fn ask(this: &Rc<Window>) {
     let pictures = FileFilter::new();
-    pictures.set_name(Some("Pictures (PNG, JPEG)"));
-    pictures.add_mime_type("image/png");
-    pictures.add_mime_type("image/jpeg");
+    pictures.set_name(Some("Pictures and videos"));
+    for kind in ["image/png", "image/jpeg", "image/gif", "video/mp4", "video/webm", "video/x-matroska", "video/quicktime"] {
+        pictures.add_mime_type(kind);
+    }
     let filters = gio::ListStore::new::<FileFilter>();
     filters.append(&pictures);
     let dialog = FileDialog::builder().title("Choose a wallpaper").modal(true).filters(&filters).build();
