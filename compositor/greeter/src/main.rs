@@ -34,6 +34,7 @@ fn prepare(root: &Path, passwd: &str) -> std::io::Result<()> {
         if fs::symlink_metadata(&folder)?.uid() != uid {
             // a name used again by someone new does not keep the old picture
             let _ = fs::remove_file(folder.join("wallpaper"));
+            let _ = fs::remove_file(folder.join("video"));
             chown(&folder, Some(uid), Some(gid))?;
         }
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
@@ -55,18 +56,20 @@ fn main() {
             let mut said = String::new();
             let mut last = None;
             loop {
-                let picture = plasma::wallpaper();
+                let (picture, video) = plasma::wallpaper();
                 // also when the file behind the same name changed
-                let now = picture.as_ref().map(|p| (p.clone(), fs::metadata(p).and_then(|m| m.modified()).ok()));
-                if now != last {
-                    if let Err(e) = zohara_greeter::publish(&folder, picture.as_deref()) {
+                let stamped = |p: &Option<std::path::PathBuf>| p.as_ref().map(|p| (p.clone(), fs::metadata(p).and_then(|m| m.modified()).ok()));
+                let now = (stamped(&picture), stamped(&video));
+                if last.as_ref() != Some(&now) {
+                    let done = zohara_greeter::publish(&folder, picture.as_deref()).and(zohara_greeter::publish_video(&folder, video.as_deref()));
+                    if let Err(e) = done {
                         let e = format!("zohara-greeter: the wallpaper is not kept for the sign-in screen: {e}");
                         if e != said {
                             eprintln!("{e}");
                             said = e;
                         }
                     }
-                    last = now;
+                    last = Some(now);
                 }
                 std::thread::sleep(Duration::from_secs(5));
             }

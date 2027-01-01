@@ -100,9 +100,16 @@ Rectangle {
         asynchronous: true
         cache: false
     }
+    // the moving wallpaper, over the picture. In a file of its own: without Qt Multimedia only this part is missing
+    Loader {
+        id: motion
+        anchors.fill: parent
+        source: "Motion.qml"
+        onLoaded: item.file = Qt.binding(function () { return root.userName ? "file:///var/lib/zohara-greeter/" + encodeURIComponent(root.userName) + "/video" : "" })
+    }
     Rectangle {
         anchors.fill: parent
-        visible: wallpaper.status === Image.Ready
+        visible: wallpaper.status === Image.Ready || (motion.item !== null && motion.item.playing)
         color: "#8c000000"
     }
     MouseArea {
