@@ -22,6 +22,8 @@ depends=('glibc' 'libgcc' 'libglvnd' 'libinput>=1.28' 'libxkbcommon' 'mesa' 'pam
     'xdg-desktop-portal-wlr'
     # screen recording and instant replay: ffmpeg writes the file, the sounds come from the PulseAudio side of PipeWire
     'ffmpeg' 'pipewire-pulse'
+    # a video wallpaper on the sign-in screen
+    'qt6-multimedia' 'qt6-multimedia-ffmpeg'
     # "Copy text" on the screenshot card
     'tesseract' 'tesseract-data-eng')
 makedepends=('cargo')
