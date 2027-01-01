@@ -824,8 +824,12 @@ pub struct Appearance {
     pub video_speed: Option<f64>,
     /// A video wallpaper stops while a maximised or full-screen window covers its screen. Not set: yes.
     pub video_pause_covered: Option<bool>,
-    /// A video wallpaper stops while the computer runs on its battery. Not set: yes.
+    /// A video wallpaper stops whenever the computer runs on its battery. Not set: no, it goes by the two below.
     pub video_pause_on_battery: Option<bool>,
+    /// At this battery level and below a video wallpaper has 30 frames a second at most. Not set: 30; 0: never.
+    pub video_battery_half: Option<u8>,
+    /// At this level and below it stops, with a message, and a still picture is shown. Not set: 20; 0: never.
+    pub video_battery_rest: Option<u8>,
     /// How it lies on a screen of another shape. Not set: it covers the screen.
     pub wallpaper_fit: Option<Fit>,
     /// `#rrggbb`: the colour where the picture does not reach. Not set: black.
@@ -1677,6 +1681,9 @@ impl Config {
         }
         if file.appearance.video_speed.is_some_and(|s| !(0.25..=2.0).contains(&s)) {
             return Err("appearance.video_speed is 0.25 to 2".into());
+        }
+        if file.appearance.video_battery_half.max(file.appearance.video_battery_rest).is_some_and(|p| p > 100) {
+            return Err("appearance.video_battery_half and video_battery_rest are 0 to 100".into());
         }
         let every_seconds = file.appearance.slideshow_every.unwrap_or(crate::slideshow::USUAL_EVERY);
         if !crate::slideshow::EVERY.contains(&every_seconds) {
