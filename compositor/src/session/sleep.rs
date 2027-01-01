@@ -123,7 +123,7 @@ fn blocked(list: &str) -> bool {
 }
 
 /// Running from the machine's own battery: one is draining and no charger is in.
-fn on_battery(supplies: &Path) -> bool {
+pub fn on_battery(supplies: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(supplies) else { return false };
     let mut draining = false;
     for entry in entries.flatten() {
