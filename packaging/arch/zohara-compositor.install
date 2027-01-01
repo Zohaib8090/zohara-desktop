@@ -8,6 +8,8 @@ keep_picture() {
     fi
     true
 }
-post_install() { keep_picture; }
-post_upgrade() { keep_picture; }
-post_remove() { rm -rf usr/share/sddm/themes/zohara; }
+# the folders of the sign-in wallpaper, without waiting for the next start
+folders() { usr/bin/zohara-greeter prepare || true; }
+post_install() { keep_picture; folders; }
+post_upgrade() { keep_picture; folders; }
+post_remove() { rm -rf usr/share/sddm/themes/zohara var/lib/zohara-greeter; }
